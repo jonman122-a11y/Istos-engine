@@ -1,0 +1,59 @@
+// The MTP draft layer: the model's own multi-token-prediction layer, used to guess the next few tokens so that a
+// verify window can check several at once. Cell i pairs the main model's final residual at position i with the
+// token at position i + 1; its output predicts the token at position i + 2, and its own residual feeds the next
+// draft step.
+//
+//   e = fc_embedding(rms(embed(tok)))        h = fc_hidden per stream(rms(R))
+//   R = h + e -> attention hyper-connection -> attention over its own K/V (dense, last `window` cells)
+//     -> MLP hyper-connection -> MoE (512 experts in VRAM, top-10, shared expert) -> write -> final mixer -> head
+//
+// The kernel sequence follows Strata's core/mtp.cpp (record_front / record_rest / the round and step graphs), on
+// the runtime files its tools/mtp_rt.py writes (dense.txt, dense.bin, experts.bin, draft_vocab.bin). The engine's
+// own parts: the state layout, plain launches on the caller's stream, and a synchronous chain. A draft only decides
+// what a verify window checks; every emitted token comes from the main model.
+#pragma once
+
+#include <cstdint>
+#include <memory>
+#include <string>
+
+namespace strata::core {
+struct ModelGeometry;
+class NativeEmbed;
+class NativeHead;
+}  // namespace strata::core
+
+namespace qe::model {
+
+class MtpDraft {
+public:
+    // max_cells: the context capacity (as the main layers' K/V); max_t: the largest verify window. stream: the
+    // CUDA stream every launch goes to (the replay's own, so a round is ordered after the window it reads).
+    static std::unique_ptr<MtpDraft> create(const std::string& rt_dir, const strata::core::ModelGeometry& g,
+                                            const strata::core::NativeEmbed* embed, const strata::core::NativeHead* head,
+                                            int64_t max_cells, int max_t, void* stream, std::string& err);
+    ~MtpDraft();
+    MtpDraft(const MtpDraft&) = delete;
+    MtpDraft& operator=(const MtpDraft&) = delete;
+
+    // Cells [cell0, cell0 + n) of a prompt: R_rows (device, n rows of hc * n_embd: the main model's final residual
+    // at each position), next_tokens[t] = the token at position cell0 + t + 1. Appends the cells' K/V. n <= max_t.
+    bool prefill(const float* R_rows, const int32_t* next_tokens, int n, int64_t cell0, std::string& err);
+
+    // One round after a verify window at position p whose first a + 1 rows were kept: the catch-up over cells
+    // p .. p + T - 1 (R_rows and tokens as in prefill; tokens[t] = the window's pick at row t), then the chain from
+    // row a: drafts[j] guesses the token at position p + a + 2 + j. Stops after max_steps drafts or after the first
+    // draft whose probability is below min_p. n: the drafts made.
+    bool draft(const float* R_rows, int T, const int32_t* tokens, int64_t p, int a, int max_steps, float min_p,
+               int32_t* drafts, float* probs, int& n, std::string& err);
+
+    uint64_t vram_bytes() const;
+    int max_t() const;
+
+private:
+    MtpDraft();
+    struct Impl;
+    std::unique_ptr<Impl> p_;
+};
+
+}  // namespace qe::model

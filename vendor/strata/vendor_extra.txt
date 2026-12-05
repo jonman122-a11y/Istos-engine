@@ -1,0 +1,23 @@
+# Added because the subset does not link without them (WHOLEARCHIVE link check, 2026-11-26): run-time dispatch
+# rungs that native_expert.cpp / expert_layout.cpp reference but this CPU (Zen 5, AVX-512) never takes for our
+# formats. Strata's own strata.exe link map pulls the same objects.
+src/kernels/cpu/iq_avx1.cpp
+src/kernels/cpu/q2_avx1.cpp
+src/kernels/cpu/kq_avx2.cpp
+src/kernels/cpu/nvfp4_avx2.cpp
+src/kernels/cpu/nvfp4_avx512.cpp
+# GPU side (same check): shared_expert.cu and ple.cu call s2_gemv_q8 / s_gemv_*_split (fallback paths), and
+# moe_mmq.cu's type switch references the NVFP4 prompt kernels. The inventory had marked s_gemv / s2_gemv_q8 as
+# inferred unused; the link says otherwise (strata.exe's map also keeps them).
+src/kernels/cuda/s2_gemv_q8.cu
+src/kernels/cuda/s_gemv.cu
+src/prefill/mmq_nvfp4_w4a8.cu
+src/prefill/mmq_nvfp4_w4a4.cu
+# Loaders (the task's "GGUF loader and pack reader"): the native pack's dense projections and output head go to the
+# device through these, in the engine forms Strata's kernels read. Needed by the owned layer graph to load weights
+# exactly as Strata does.
+src/core/native_dense.cpp
+src/core/native_head.cpp
+# gr_write / gr_write_multi (the residual write after a layer's FFN, and the capture snapshot) live in gr.cu, which
+# verify.cpp calls; the inventory had listed gr.cu as canonical-pack only.
+src/kernels/cuda/gr.cu
