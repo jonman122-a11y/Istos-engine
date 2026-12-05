@@ -13,13 +13,37 @@ The project began with Qwen3.8-Flash-Next on a 24 GB RTX 3090.
 
 Istos is a native backend. Strata’s Python server supplies the HTTP API and communicates with the executable over standard input and output. This repository also includes the Flash-Next residual-adapter trainer and an experimental Chatterbox Nano speech implementation. [Model setup and serving](docs/MODEL_AREAS.md) · [Native trainer](tools/training/qe_fit) · [Nano source](src/nano)
 
-## What we tested
+## Benchmarks on one RTX 3090
 
-- **Flash-Next agreement.** With fixed expert placement, all 12,644 target-token log probabilities across 36 sequences matched Strata to the nine decimal places reported. Separate serving checks covered generation, tool calls, adapters and image input.
-- **Flash-Next reasoning.** On two passes over 24 questions, Istos IQ3_S finished in 118.7 and 128.3 seconds, Istos Pack A in 130.8 and 131.6 seconds, and Strata IQ3_S in 146.0 and 151.3 seconds. All three scored 24/24 on each pass. Under a 6,144-token cap on seven harder questions, Istos IQ3_S submitted one correct final answer and Pack A submitted zero.
-- **Qwen4 throughput.** On a 4,096-token input, Istos processed 997.3 prompt tokens/s with 8,000 expert slots and generated 73.0 tokens/s on a separate decode workload. With slots for all 10,240 experts the results were 908.4 and 76.3 tokens/s. A llama.cpp configuration on the same checkpoint and machine reached 1,283.1 and 73.0 tokens/s.
+Measured on Windows 11 with a Ryzen 7 9800X3D and one 24 GB RTX 3090. Prompt processing measures how fast the engine reads input. Generation measures how fast it writes new tokens. Time to finish a question also depends on how many tokens the model writes.
 
-These are measurements from Windows development builds on one Ryzen 7 9800X3D and RTX 3090. The benchmark record gives the workload, placement, scoring method and limits on reproducing the results. [Benchmark record](docs/BENCHMARKS.md)
+### Flash-Next on Istos and Strata
+
+Each configuration answered the same 24 reasoning questions twice, reversing engine order on the second pass. All three scored **24/24 on both passes**. The time column is the mean of the two panel totals. Host RAM is the peak working set of the serving processes in each pass.
+
+| Engine and expert weights | Time for 24 answers ↓ | Generation after first token ↑ | Peak host RAM |
+| --- | ---: | ---: | ---: |
+| Istos · native IQ3_S | **123.5 s** | **56.2 tok/s** | 28.54–29.29 GiB |
+| Istos · mixed-bit Pack A | 131.2 s | 50.1 tok/s | **21.55 GiB** |
+| Strata · native IQ3_S | 148.7 s | 50.1 tok/s | 28.10–28.46 GiB |
+
+With the same IQ3_S weights, Istos finished the panel **16.9% sooner** than Strata. Pack A finished **11.7% sooner** than Strata at the same pooled generation rate. Its first tokens arrived earlier, and it wrote 767 fewer tokens per pass on average. Both Istos configurations used four-token speculative drafting. Strata also used its suffix drafter.
+
+- **Broader workloads.** On 329 reasoning, Python and planning questions with tokens reserved for the final answer, Istos IQ3_S and adaptive Pack A both scored 329/329. IQ3_S finished in 1,877.6 s using 33.9 GiB peak host RAM. Pack A took 2,184.5 s using 21.9 GiB. On seven harder questions under a 6,144-token cap, IQ3_S submitted one correct answer and Pack A submitted zero.
+- **Conversation reuse.** On a 21-request synthetic conversation test with a roughly 12,000-token shared prompt, checkpoint-enabled Istos reused 11,849–12,099 tokens on the 20 follow-ups. Time to first token on those requests was **0.42–0.98 s**.
+- **Numerical agreement.** With fixed expert placement, Istos matched Strata on all 12,644 target-token log probabilities across 36 sequences, to the nine decimal places reported.
+
+### Qwen4-35B-A3B on Istos and llama.cpp
+
+The public-snapshot benchmarks used the same UD-Q4_K_M checkpoint and token IDs. Prompt speed used a 4,096-token input. Generation speed is the median across eight separate prompts generating 256 tokens each.
+
+| Engine and expert placement | Prompt processing ↑ | Generation ↑ |
+| --- | ---: | ---: |
+| Istos · 8,000 expert slots | 997.3 tok/s | 73.0 tok/s |
+| Istos · all 10,240 experts in VRAM | 908.4 tok/s | **76.3 tok/s** |
+| llama.cpp · experts in the first 10 layers on CPU | **1,283.1 tok/s** | 73.0 tok/s |
+
+**Later development build.** With the model’s n-gram table in a separate file, Istos processed a freshly shuffled 4,096-token input at **3,639–3,677 prompt tok/s** across two rounds, with zero prefix tokens reused. Generation was **73.1–73.5 tok/s**. Those rounds used an Istos build newer than the public snapshot and covered Istos only. [Benchmark methods, individual runs and limits](docs/BENCHMARKS.md)
 
 ## Build on Windows
 
