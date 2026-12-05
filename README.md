@@ -2,7 +2,7 @@
 
 Istos runs large Qwen mixture-of-experts models on a single NVIDIA GPU. Each layer chooses a few experts for the current token. Istos keeps frequently used experts in VRAM, holds others within a configurable host RAM budget and reads the rest from SSD on demand. Its scheduler can run an expert whose weights have arrived while other transfers are still in flight.
 
-The project began with Qwen3.8-Flash-Next on a 24 GB RTX 3090. *Istos* is Greek for a loom.
+The project began with Qwen3.8-Flash-Next on a 24 GB RTX 3090.
 
 ## Supported models
 
