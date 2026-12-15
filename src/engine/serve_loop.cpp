@@ -74,6 +74,11 @@ void start_stdin_reader(LineQueue& q) {
 #endif
         if (fd < 0) { std::fprintf(stderr, "QE_SERVE_INPUT: cannot open %s\n", f); fd = 0; }
     }
+#if defined(_WIN32)
+    // A text-mode _read ending in CR can issue a second OS read to peek for LF. Keep redirected
+    // input one read per call for watchdog accounting. push_line already removes the trailing CR.
+    if (fd == 0 && !_isatty(fd)) _setmode(fd, _O_BINARY);
+#endif
     std::thread([&q, fd] {
         std::string buf;
         char chunk[65536];
@@ -85,6 +90,7 @@ void start_stdin_reader(LineQueue& q) {
             if (n < 0 && errno == EINTR) continue;
 #endif
             if (n <= 0) break;
+            hang::note_aux_read();
             buf.append(chunk, (size_t) n);
             size_t start = 0, nl;
             while ((nl = buf.find('\n', start)) != std::string::npos) {

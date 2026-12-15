@@ -15,7 +15,7 @@ This update expands Qwen4 decoding and adds a standalone vision encoder, CPU mod
 
 The engine now reports its effective settings and flags options it ignores. It refuses to promise fixed expert placement when the configured backend can move experts. The working-set manager can release file-backed pages in response to RAM pressure.
 
-On Windows the watchdog checks the driving thread, read activity and explicit scoring or protocol output. A blocked model can have a healthy diagnostics thread. The process regression test keeps that thread writing while the worker sleeps and checks for exit 75. The same test checks that a worker waiting for a new request stays alive. File journaling and stderr capture each require explicit opt-in.
+On Windows the watchdog checks the driving thread, read activity and explicit scoring or protocol output. A blocked model can have a healthy diagnostics thread. The watchdog discounts reads by the input queue and the diagnostic pipe. The Windows process tests check exit 75 during journal writes, repeated input, split line endings, copied stderr and a blocked diagnostic stream. Separate checks keep workers alive during idle waits, file reads and explicit output. File journaling and stderr capture each require explicit opt-in.
 
 A second regression sends a valid adapter request, a second request carrying an incompatible draft option, then a valid continuation. The serving loop rejects the incompatible request before backend dispatch, so it cannot change the adapter associated with a cached prefix. The CPU fixture checks call counts and protocol order. It does not exercise GPU cache contents.
 

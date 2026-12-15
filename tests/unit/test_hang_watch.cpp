@@ -10,7 +10,7 @@ namespace {
 Sample at(uint64_t cpu, uint64_t io, bool idle = false) {
     Sample s;
     s.thread_cpu_100ns = cpu;
-    s.io_bytes = io;
+    s.read_ops = io;
     s.idle = idle;
     return s;
 }
@@ -52,6 +52,29 @@ TEST(hang_watch_output_alone_restarts_the_clock) {
     CHECK(!st.update(s, 29));
     CHECK(!st.update(s, 58));
     CHECK(st.update(s, 59));
+}
+
+TEST(hang_watch_counts_work_reads_even_during_input_traffic) {
+    Stall st(10.0);
+    Sample s = at(0, 100);
+    CHECK(!st.update(s, 0));
+    s.read_ops += 5;
+    s.aux_reads += 4;
+    CHECK(!st.update(s, 9));    // one model read
+    s.read_ops += 7;
+    s.aux_reads += 7;
+    CHECK(!st.update(s, 18));
+    CHECK(st.update(s, 19));
+}
+
+TEST(hang_watch_late_pipe_accounting_does_not_look_like_new_work) {
+    Stall st(10.0);
+    Sample s = at(0, 100);
+    CHECK(!st.update(s, 0));
+    ++s.aux_reads;
+    CHECK(!st.update(s, 8));
+    ++s.read_ops;
+    CHECK(st.update(s, 10));   // back at 100, no further progress
 }
 
 TEST(hang_watch_limit_zero_never_fires) {

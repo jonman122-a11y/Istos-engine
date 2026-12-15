@@ -5,7 +5,8 @@
 // was killed by hand. A watched engine instead notices and exits, so its caller sees a failed run, not a stuck one.
 //
 // "Progress" is the CPU time of the thread that drives the engine (the serve or score thread), plus the process's
-// read bytes and explicit protocol or score output. Background journal writes must not reset the clock.
+// read operations and explicit protocol or score output. Subtract the stdin and diagnostic readers.
+// Count operations rather than bytes because Windows text mode can translate CRLF on input.
 // Time spent waiting for a request does not count as a stall.
 //
 // QE_HANG_SECONDS: the limit, default 300; 0 turns the watch off. At the limit the engine prints one line,
@@ -21,7 +22,8 @@ constexpr int kExitCode = 75;   // distinct from 1 (start failure) and 2 (bad ar
 // One reading of the progress counters.
 struct Sample {
     uint64_t thread_cpu_100ns = 0;   // the driving thread's user + kernel time
-    uint64_t io_bytes = 0;           // process read bytes
+    uint64_t read_ops = 0;           // process reads including auxiliary readers
+    uint64_t aux_reads = 0;          // stdin and diagnostic pipe reads
     uint64_t outputs = 0;            // completed protocol lines and scoring rows
     bool idle = false;               // waiting for a request: not a hang however long
 };
@@ -39,11 +41,14 @@ private:
     bool started_ = false;
     double since_ = 0.0;
     Sample last_{};
+    uint64_t max_work_reads_ = 0;
 };
 
 // Phase names for the exit line; the pointer must stay valid (string literals).
 void set_phase(const char* phase);
 void note_output();
+// Report successful reads by background consumers, even when the model thread is blocked.
+void note_aux_read();
 // The serve loop's request wait.
 void set_idle(bool idle);
 // Starts the watch thread for the calling thread (the one that drives the engine). Reads QE_HANG_SECONDS. No-op off

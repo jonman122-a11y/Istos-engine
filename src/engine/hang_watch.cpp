@@ -17,8 +17,12 @@
 namespace qe::hang {
 
 bool Stall::update(const Sample& s, double now) {
+    // The kernel and the auxiliary readers update their counters separately. A late reader
+    // increment must not restart the timer when the corrected count catches up or goes down.
+    const uint64_t work_reads = s.read_ops > s.aux_reads ? s.read_ops - s.aux_reads : 0;
     const bool moved = !started_ || s.idle || last_.idle || s.thread_cpu_100ns != last_.thread_cpu_100ns ||
-                       s.io_bytes != last_.io_bytes || s.outputs != last_.outputs;
+                       work_reads > max_work_reads_ || s.outputs != last_.outputs;
+    if (work_reads > max_work_reads_) max_work_reads_ = work_reads;
     last_ = s;
     if (moved) {
         started_ = true;
@@ -33,9 +37,11 @@ std::atomic<const char*> g_phase{"starting"};
 std::atomic<bool> g_idle{false};
 std::atomic<bool> g_started{false};
 std::atomic<uint64_t> g_outputs{0};
+std::atomic<uint64_t> g_aux_reads{0};
 }  // namespace
 
 void note_output() { g_outputs.fetch_add(1, std::memory_order_relaxed); }
+void note_aux_read() { g_aux_reads.fetch_add(1, std::memory_order_relaxed); }
 void set_phase(const char* phase) { g_phase.store(phase); }
 void set_idle(bool idle) { g_idle.store(idle); }
 
@@ -64,16 +70,22 @@ void start(const char* phase) {
             }
             IO_COUNTERS io{};
             // Diagnostic writes continue even during a stall. Count model reads and explicit output only.
-            if (GetProcessIoCounters(GetCurrentProcess(), &io)) s.io_bytes = io.ReadTransferCount;
+            if (GetProcessIoCounters(GetCurrentProcess(), &io)) s.read_ops = io.ReadOperationCount;
+            s.aux_reads = g_aux_reads.load(std::memory_order_relaxed);
             s.outputs = g_outputs.load(std::memory_order_relaxed);
             s.idle = g_idle.load();
             const double now = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
             if (stall.update(s, now)) {
                 // Bound the diagnostic grace period even if a pipe or disk has stopped responding.
-                std::thread([] {
-                    Sleep(2000);
+                try {
+                    std::thread([] {
+                        Sleep(2000);
+                        TerminateProcess(GetCurrentProcess(), (UINT) kExitCode);
+                    }).detach();
+                } catch (...) {
                     TerminateProcess(GetCurrentProcess(), (UINT) kExitCode);
-                }).detach();
+                    return;
+                }
                 std::fprintf(stderr, "istos: no progress for %.0f s while %s (no CPU time on the engine thread, no "
                              "reads or engine output); exiting with code %d (QE_HANG_SECONDS=0 turns this watch off)\n",
                              stall.stalled_for(now), g_phase.load(), kExitCode);

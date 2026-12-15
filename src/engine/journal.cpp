@@ -1,5 +1,6 @@
 // src/engine/journal.cpp - see journal.hpp.
 #include "engine/journal.hpp"
+#include "engine/hang_watch.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -188,6 +189,7 @@ void stderr_pump() {
     for (;;) {
         DWORD n = 0;
         if (!ReadFile(st.err_read, buf, sizeof buf, &n, nullptr) || n == 0) return;
+        hang::note_aux_read();
         st.err_busy = true;
         DWORD w = 0;
         WriteFile(st.err_orig, buf, n, &w, nullptr);
