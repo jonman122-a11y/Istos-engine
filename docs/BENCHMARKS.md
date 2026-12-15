@@ -1,6 +1,6 @@
 # Benchmark record
 
-The project measured these builds on Windows 11 with a Ryzen 7 9800X3D and one 24 GB RTX 3090. The December 5 snapshot and subsequent development runs used different builds. The final section covers the newer Qwen4 decoding experiments. The tables preserve aggregate results. Exact replay of the reasoning scores requires the original held-out prompts, grading keys and experimental Pack A weights.
+The project measured these builds on Windows 11 with a Ryzen 7 9800X3D and one 24 GB RTX 3090. The December 5 snapshot and subsequent development runs used different builds. Jump to the [Qwen4 decode experiments](#qwen4-decode-experiments), [code and prose test](#qwen4-code-and-prose) or [serving checks](#qwen4-serving-checks) for the recent IQ3_XXS results. The tables preserve aggregate results. Exact replay of the reasoning scores requires the original held-out prompts, grading keys and experimental Pack A weights.
 
 ## Flash-Next correctness and time to answer
 
@@ -14,7 +14,7 @@ On November 29, each configuration answered the same 24 reasoning questions twic
 | Istos · native IQ3_S | 118.67 s / 5,618 tokens | 128.28 s / 5,618 tokens | 24/24 |
 | Istos · mixed-bit trellis Pack A with recent-use cache | 130.84 s / 5,310 tokens | 131.62 s / 5,310 tokens | 24/24 |
 
-The comparison held prompt order, greedy sampling and output limit fixed. Both Istos configurations used four-token speculative drafting. Strata also used its suffix drafter. The README averages each engine’s two panel totals. Its pooled generation rate follows the client’s convention of dividing all generated tokens by summed time after the first token. Peak host RAM is the sampled resident working set of the serving process tree. The energy figures below use GPU board power samples and exclude CPU power.
+The comparison held prompt order, greedy sampling and output limit fixed. Both Istos configurations used four-token speculative drafting. Strata also used its suffix drafter. The time comparison averages each engine’s two panel totals. The pooled generation rate follows the client’s convention of dividing all generated tokens by summed time after the first token. Peak host RAM is the sampled resident working set of the serving process tree. The energy figures below use GPU board power samples and exclude CPU power.
 
 | Engine and weights | Time to first token, summed over 24 requests (passes 1 / 2) | Pooled generation | GPU energy per correct answer |
 | --- | ---: | ---: | ---: |
@@ -22,7 +22,13 @@ The comparison held prompt order, greedy sampling and output limit fixed. Both I
 | Istos · IQ3_S | 22.18 / 24.75 s | 56.2 tok/s | 1.201 kJ |
 | Istos · Pack A | 25.23 / 25.12 s | 50.1 tok/s | 1.321 kJ |
 
-Pack A saved 17.4 seconds per pass against Strata. Of that difference, its 767 fewer generated tokens account for about 15.3 seconds at Strata’s pooled generation rate. The rest comes from earlier first tokens. A single additional pass of Istos with uniform trellis experts and recent-use caching scored 24/24 in 124.92 s at 54.6 pooled tok/s.
+| Engine and expert weights | Time for 24 answers ↓ | Generation after first token ↑ | Peak host RAM |
+| --- | ---: | ---: | ---: |
+| Istos · native IQ3_S | **123.5 s** | **56.2 tok/s** | 28.54–29.29 GiB |
+| Istos · mixed-bit Pack A | 131.2 s | 50.1 tok/s | **21.55 GiB** |
+| Strata · native IQ3_S | 148.7 s | 50.1 tok/s | 28.10–28.46 GiB |
+
+Istos IQ3_S finished the panel 16.9% sooner than Strata on average. Pack A saved 17.4 seconds per pass against Strata. Of that difference, its 767 fewer generated tokens account for about 15.3 seconds at Strata’s pooled generation rate. The rest comes from earlier first tokens. A single additional pass of Istos with uniform trellis experts and recent-use caching scored 24/24 in 124.92 s at 54.6 pooled tok/s.
 
 On a separate 49-question Python semantics panel, both Istos and Strata scored 49/49 using the same IQ3_S weights, a 24 GiB host expert budget and a 3,800-slot cache setting. Across paired prompts, Istos had 13.4% higher prompt throughput and 12.9% lower time to first token. The generation-rate ratio was 1.022, with a 95% interval of 0.991–1.051.
 
@@ -83,7 +89,11 @@ These are paired development measurements on one RTX 3090 under Windows. The har
 
 **Method.** Warm each process first. Alternate the arm order across repetitions. Each measured repetition used two greedy and two sampled requests with up to 256 generated tokens each. Pool generated tokens over decode time. Compare output IDs, draft acceptance, expert placement and early stops within each pair. The paired estimates use the percentage change in each matched repetition. The tables report aggregate data. The original inputs and weight packs are separate from the source.
 
-**Native experts.** The sign and head test kept all output IDs and 62.82% draft acceptance across four arms. With just the faster sign operation it reached 210.1 tok/s. With just the split head it reached 211.8 tok/s. The head required another 403.6 MiB. The combined gain remained 4.65% on the seven repetitions with outside load below 15% for every arm. The router comparison used a prepared IQ3_XXS target with the split head enabled in both arms. The new router won all eight repetitions with unchanged IDs and 62.82% acceptance. These results do not imply identical peak memory.
+**Native experts.** The sign and head test kept all output IDs and 62.82% draft acceptance across four arms. With just the faster sign operation it reached 210.1 tok/s. With just the split head it reached 211.8 tok/s. The head required another 403.6 MiB. The combined gain remained 4.65% on the seven repetitions with outside load below 15% for every arm. The router comparison used a prepared IQ3_XXS target with the split head enabled in both arms. The new router won all eight repetitions with unchanged IDs and 62.82% acceptance.
+
+The direct router test on December 12 used prepared SC117 Qwen4-35B-A3B IQ3_XXS weights, the December 7 MTP draft at `--spec 3`, a 73,728-token context, int8 KV, a 9,400-slot cache setting and a 28 GiB host expert budget. Each process generated eight warm-up tokens. For each of two fixed inputs, it then generated up to 256 tokens once greedily and once with temperature 0.6, top-p 0.95 and seed 11. The 229.0 tok/s rate pools all timed requests across eight repetitions and excludes prompt processing. The 2.38% gain averages the eight paired percentage changes.
+
+A separate serving check found 14 of 14 replies identical. The candidate exceeded the planned 64 MiB memory tolerance on one step. Peak whole-GPU use on prose was 18,796 MiB against 18,634 MiB. These samples include other processes. The engine reported the same peak allocation for both builds.
 
 To test these choices on the same build, restart between arms and hold the model, prepared draft directory, context, KV type, sampling, seed and cache layout fixed.
 
@@ -97,4 +107,25 @@ To test these choices on the same build, restart between arms and hold the model
 
 **Choosing the drafter.** On an earlier all-resident IQ3_XXS build, replacing the embedded MTP layer with the December 7 draft at `--spec 3` raised median sampled throughput from 167.9 to 174.5 tok/s on prose and from 200.0 to 213.3 on code. The three runs used seed 7. Generated text hashes matched plain decoding on those inputs. A later test of a cumulative acceptance threshold reduced sampled throughput on both workloads at that width. A higher acceptance rate alone is a poor way to select a drafter.
 
-**Keeping CUDA graphs.** Re-selecting an already active adapter reduced uncaptured steps from 15 to 4 on the native test and from 13 to 1 on the Trellis test. All 14 served replies matched. The timing ranges overlapped and the load criterion failed, so the evidence supports fewer recaptures without establishing a throughput gain.
+**Keeping CUDA graphs.** Re-selecting an already active adapter reduced uncaptured steps from 15 to 4 on the native test and from 13 to 1 on the Trellis test. All 14 served replies matched. The first speed test exceeded its background CPU limit. A six-pair repeat met the load limit and measured 220.4 versus 214.7 tok/s. The slowest candidate repetition was 0.09 tok/s below the fastest control, so the measured ranges overlapped. The test required complete separation to claim a speedup.
+
+## Qwen4 code and prose
+
+On December 8 an earlier IQ3_XXS build ran a Python quicksort prompt and an essay prompt through a streaming client with thinking off, all experts in VRAM and MTP at `--spec 3`. The client divided completion tokens by elapsed time after the first content chunk. The code cap was 800 tokens and the prose cap was 1,000. The Python responses reached the cap. This measures generation speed. The test did not grade or execute the code.
+
+| Mode | Baseline prose | Baseline Python | Optional shortcut, prose | Optional shortcut, Python |
+| --- | ---: | ---: | ---: | ---: |
+| Sampled | 199.3 tok/s | 243.8 tok/s | 199.6 tok/s | 243.8 tok/s |
+| Greedy | 209.2 tok/s | 258.6 tok/s | 208.8 tok/s | 259.9 tok/s |
+
+Sampling used temperature 0.6, top-p 0.95, top-k 20, min-p 0 and seed 7. The sampled rates average two three-run medians per setting in baseline, shortcut, shortcut, baseline order. Greedy rates are two-run medians. The shortcut (`QE_COMMIT_FULL_SKIP=1`) skips rebuilding an index when the target accepts the entire draft. Generated text hashes matched within each mode. The timing differences were within run-to-run variation. The README reports the sampled baseline.
+
+## Qwen4 serving checks
+
+On December 13 a later development build retained CUDA graphs when a request selected the active adapter again. It used the December 12 IQ3_XXS and MTP configuration above. These checks used a development HTTP front end and report the engine’s own rates. They measure separate stages of a request.
+
+- **Prose decode.** Two requests for an essay with thinking off and a 1,000-token cap measured 206.7 and 211.6 output tok/s.
+- **Long prompt.** A single 64,862-token synthetic lookup request measured 3,302 input tok/s. The model returned the planted fact. One successful lookup gives no accuracy estimate for other long documents.
+- **Output checks.** All 14 replies matched the previous serving build across seven tasks, each run greedily and with sampling. A separate eight-pair direct check measured 229.5 versus 227.7 tok/s with matching token IDs. This timing was observational. The [controlled graph comparison](#qwen4-decode-experiments) above determined the speed verdict.
+
+The [source release checks](ENGINE_UPDATE.md#evidence-and-contributors) covered compilation and offline tests. The rates here come from development hardware and builds. The original prompts, prepared weights and serving configuration are separate from the source release.

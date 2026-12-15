@@ -1,59 +1,53 @@
-# Istos Engine
+<h1 align="center">
+  <img src="docs/istos.svg" width="72" height="72" alt=""><br>
+  Istos Engine
+</h1>
 
-Istos runs large Qwen mixture-of-experts models on a single NVIDIA GPU. Each layer chooses a few experts for the current token. Istos keeps frequently used experts in VRAM, holds others within a configurable host RAM budget and reads the rest from SSD on demand. Its scheduler can run an expert whose weights have arrived while other transfers are still in flight.
+<p align="center">
+  Run Qwen mixture-of-experts models on a single NVIDIA GPU with C++ and CUDA.
+</p>
 
-The project began with Qwen3.8-Flash-Next on a 24 GB RTX 3090.
+<p align="center">
+  <a href="#build-on-windows">Build</a> ·
+  <a href="docs/MODEL_AREAS.md#serve-a-prepared-qwen4-pack">Run Qwen4</a> ·
+  <a href="tools/mtp/README.md">MTP</a> ·
+  <a href="docs/BENCHMARKS.md#qwen4-decode-experiments">Benchmarks</a> ·
+  <a href="docs/ENGINE_UPDATE.md">Updates</a>
+</p>
 
-[What changed](docs/ENGINE_UPDATE.md) · [Qwen4 draft setup](tools/mtp/README.md) · [Image encoder](tools/vision/README.md) · [Paired performance tests](docs/BENCHMARKS.md#qwen4-decode-experiments)
+<a name="qwen4-decoding-with-speculative-verification"></a>
+
+## Qwen4-35B-A3B · RTX 3090
+
+Istos generated **229.0 tokens/s** with IQ3_XXS weights and native multi-token prediction (MTP). The grouped router lifted throughput from 223.6 tokens/s. It was faster in **all eight paired runs**, with identical output tokens.
+
+| Workload | Tokens/s | Test |
+| --- | ---: | --- |
+| [Decode](docs/BENCHMARKS.md#qwen4-decode-experiments) | **229.0** | Two greedy and two sampled requests per run, 256-token cap |
+| [Python](docs/BENCHMARKS.md#qwen4-code-and-prose) | **243.8** | One quicksort prompt, fixed seed, 800-token cap |
+| [Prose](docs/BENCHMARKS.md#qwen4-serving-checks) | **206.7–211.6** | Two essay requests through the server, thinking off |
+| [Prefill](docs/BENCHMARKS.md#qwen4-serving-checks) | **3,302** | One 64,862-token prompt, correct recall of a planted fact |
+
+Measured in separate development runs on **one 24 GB RTX 3090**, a Ryzen 7 9800X3D and Windows 11. Prefill measures input speed. The other rows measure generation. [Test settings and limitations](docs/BENCHMARKS.md#qwen4-decode-experiments)
 
 ## Supported models
 
-| Model | Tested capabilities |
+Qwen4 selects eight of 256 experts per layer for each token. Istos keeps frequently used experts in VRAM, holds others in a configurable host RAM budget and loads the rest from SSD. The scheduler can run an expert as soon as its weights arrive while other transfers continue.
+
+With `--spec 3`, the MTP draft layer proposes up to two additional tokens. Qwen4 checks them together with the current token. Both builds in the router comparison accepted 62.82% of proposals.
+
+| Model | What Istos supports |
 | --- | --- |
-| Qwen3.8-Flash-Next | Text generation with native IQ3_S, uniform trellis and Pack A, an experimental pack with bit widths assigned per expert. Supports speculative decoding, conversation checkpoints, image embeddings and residual adapters. |
-| Qwen4-35B-A3B | Text generation and batched prompts with prepared UD-Q4_K_M and IQ3_XXS packs, native multi-token prediction, and selected Trellis expert layouts. Uses a separately compiled executable sized for Qwen4. |
+| **Qwen4-35B-A3B** | Batched prompt processing, prepared IQ3_XXS and UD-Q4_K_M packs, [native MTP](tools/mtp/README.md), optional [DFlash2 verification](docs/MODEL_AREAS.md#qwen4-draft-and-decode-settings) and [GPU-resident Trellis experts](docs/BENCHMARKS.md#qwen4-decode-experiments) |
+| **Qwen3.8-Flash-Next** | IQ3_S and experimental Trellis packs, speculative decoding, conversation checkpoints, [image embeddings](tools/vision/README.md) and [residual adapters](tools/training/qe_fit) |
 
-Istos is a native backend. Strata’s Python server supplies the HTTP API and communicates with the executable over standard input and output. This repository also includes the Flash-Next residual-adapter trainer and an experimental Chatterbox Nano speech implementation. [Model setup and serving](docs/MODEL_AREAS.md) · [Native trainer](tools/training/qe_fit) · [Nano source](src/nano)
-
-## Benchmarks on one RTX 3090
-
-Measured on Windows 11 with a Ryzen 7 9800X3D and one 24 GB RTX 3090. Prompt processing measures how fast the engine reads input. Generation measures how fast it writes new tokens. Time to finish a question also depends on how many tokens the model writes.
-
-### Flash-Next on Istos and Strata
-
-Each configuration answered the same 24 reasoning questions twice, reversing engine order on the second pass. All three scored **24/24 on both passes**. The time column is the mean of the two panel totals. Host RAM is the peak working set of the serving processes in each pass.
-
-| Engine and expert weights | Time for 24 answers ↓ | Generation after first token ↑ | Peak host RAM |
-| --- | ---: | ---: | ---: |
-| Istos · native IQ3_S | **123.5 s** | **56.2 tok/s** | 28.54–29.29 GiB |
-| Istos · mixed-bit Pack A | 131.2 s | 50.1 tok/s | **21.55 GiB** |
-| Strata · native IQ3_S | 148.7 s | 50.1 tok/s | 28.10–28.46 GiB |
-
-With the same IQ3_S weights, Istos finished the panel **16.9% sooner** than Strata. Pack A finished **11.7% sooner** than Strata at the same pooled generation rate. Its first tokens arrived earlier, and it wrote 767 fewer tokens per pass on average. Both Istos configurations used four-token speculative drafting. Strata also used its suffix drafter.
-
-- **Broader workloads.** On 329 reasoning, Python and planning questions with tokens reserved for the final answer, Istos IQ3_S and adaptive Pack A both scored 329/329. IQ3_S finished in 1,877.6 s using 33.9 GiB peak host RAM. Pack A took 2,184.5 s using 21.9 GiB. On seven harder questions under a 6,144-token cap, IQ3_S submitted one correct answer and Pack A submitted zero.
-- **Conversation reuse.** On a 21-request synthetic conversation test with a roughly 12,000-token shared prompt, checkpoint-enabled Istos reused 11,849–12,099 tokens on the 20 follow-ups. Time to first token on those requests was **0.42–0.98 s**.
-- **Numerical agreement.** With fixed expert placement, Istos matched Strata on all 12,644 target-token log probabilities across 36 sequences, to the nine decimal places reported.
-
-### Qwen4-35B-A3B on Istos and llama.cpp
-
-The December 5 snapshot benchmarks used the same UD-Q4_K_M checkpoint and token IDs. Prompt speed used a 4,096-token input. Generation speed is the median across eight separate prompts generating 256 tokens each.
-
-| Engine and expert placement | Prompt processing ↑ | Generation ↑ |
-| --- | ---: | ---: |
-| Istos · 8,000 expert slots | 997.3 tok/s | 73.0 tok/s |
-| Istos · all 10,240 experts in VRAM | 908.4 tok/s | **76.3 tok/s** |
-| llama.cpp · experts in the first 10 layers on CPU | **1,283.1 tok/s** | 73.0 tok/s |
-
-**Later development build.** With the model’s n-gram table in a separate file, Istos processed a freshly shuffled 4,096-token input at **3,639–3,677 prompt tok/s** across two rounds, with zero prefix tokens reused. Generation was **73.1–73.5 tok/s**. Those rounds used an Istos build newer than the December 5 snapshot and covered Istos only. [Benchmark methods, individual runs and limits](docs/BENCHMARKS.md)
-
-### Qwen4 decoding with speculative verification
-
-In a separate matched test with prepared IQ3_XXS weights and the split head enabled, the grouped router raised pooled decode throughput from **223.6 to 229.0 tok/s** across eight paired runs. All generated IDs matched. With three-bit Trellis experts on the GPU, device-side planning and a two-word decoder each improved throughput in separate comparisons. Native IQ experts were still faster. See the [measurement conditions and limitations](docs/BENCHMARKS.md#qwen4-decode-experiments) for the differences in weights, generation length and settings.
+Istos also includes [DeepSeek CPU inspection and routing tools](docs/MODEL_AREAS.md#deepseek-cpu-tools) and experimental [Chatterbox Nano speech code](src/nano).
 
 ## Build on Windows
 
-Start an x64 Developer PowerShell for Visual Studio 2022 with C++ build tools, Git, CMake 3.26 or newer, and Ninja. Clone the two repositories as siblings and check out the pinned llama.cpp revision. The following commands build and run the CPU tests.
+**For inference**, bring a compatible model, prepared expert pack, tokenizer and expert profile. The source release omits model weights, pack exporters and evaluation inputs. A stock GGUF alone is insufficient. [Check the Qwen4 input requirements](docs/MODEL_AREAS.md#serve-a-prepared-qwen4-pack) before building.
+
+Open an x64 Developer PowerShell for Visual Studio 2022 with C++ build tools, Git, CMake 3.26 or newer and Ninja. For the RTX 3090 build below, install CUDA Toolkit 13.0 with `nvcc` on `PATH`. Keep both repositories in the same parent directory.
 
 ```powershell
 git clone https://github.com/jonman122-a11y/Istos-engine.git
@@ -61,25 +55,49 @@ git clone https://github.com/ggml-org/llama.cpp.git
 git -C llama.cpp switch --detach 3cf03257f219afbe7334045ff7c6a06ac68c627d
 Set-Location Istos-engine
 $ggmlSource = (Resolve-Path ../llama.cpp).Path
-cmake -S . -B build-cpu -G Ninja "-DQE_GGML_DIR=$ggmlSource" -DQE_CUDA=OFF -DQE_TESTS=ON
-cmake --build build-cpu --parallel 2
-ctest --test-dir build-cpu --output-on-failure
 ```
 
-The CPU tests exercise the engine with synthetic inputs. Install Python 3.11 or later before configuring to include the CLI and process tests. Add `-DQE_VISION=ON` to include the vision preprocessing test in a CPU build. Serving uses CUDA. The tested RTX 3090 configuration uses CUDA Toolkit 13.0 with `nvcc` on `PATH` and compute capability 8.6. In the same shell, build the Flash-Next backend with the following commands.
+### Qwen4
+
+```powershell
+cmake -S . -B build-qwen4 -G Ninja "-DQE_GGML_DIR=$ggmlSource" -DQE_CUDA=ON -DQE_CUDA_ARCH=86 -DQE_MODEL=QWEN4_35B
+cmake --build build-qwen4 --parallel 2
+```
+
+Run `build-qwen4/istos-qwen4.exe` with the [prepared pack example](docs/MODEL_AREAS.md#serve-a-prepared-qwen4-pack). The example uses UD-Q4_K_M. For the IQ3_XXS path, supply the matching assets and [draft runtime](tools/mtp/README.md), then follow the [MTP and split-head settings](docs/MODEL_AREAS.md#qwen4-draft-and-decode-settings).
+
+The native executable speaks the Strata protocol over standard input and output. Use the [Strata front end](https://github.com/Niko1221/Strata) for HTTP.
+
+### Flash-Next
+
+Each model uses a separate executable. To build `build-flash/istos.exe`, run these commands in the same shell.
 
 ```powershell
 cmake -S . -B build-flash -G Ninja "-DQE_GGML_DIR=$ggmlSource" -DQE_CUDA=ON -DQE_CUDA_ARCH=86 -DQE_MODEL=FLASH_NEXT
 cmake --build build-flash --parallel 2
 ```
 
-This produces `build-flash/istos.exe`. To serve a model, supply compatible weights, a prepared expert pack and an expert profile. The public source snapshot ships separately from the weights, pack exporters and evaluation fixtures. The model guide includes the Qwen4 build and a serving example. [Model guide](docs/MODEL_AREAS.md) · [Unit tests](tests/unit)
+### CPU tests
+
+The [unit tests](tests/unit) use synthetic inputs and run without a GPU or model weights. Install Python 3.11 or later before configuring to include the CLI and process tests. Add `-DQE_VISION=ON` to include vision preprocessing.
+
+```powershell
+cmake -S . -B build-cpu -G Ninja "-DQE_GGML_DIR=$ggmlSource" -DQE_CUDA=OFF -DQE_TESTS=ON
+cmake --build build-cpu --parallel 2
+ctest --test-dir build-cpu --output-on-failure
+```
+
+## Earlier comparisons
+
+- **Qwen4 and llama.cpp.** With the same UD-Q4_K_M weights, Istos generated 76.3 tok/s with all experts in VRAM and llama.cpp generated 73.0 tok/s with ten expert layers on CPU. A later Istos build processed **3,639–3,677 input tok/s** on shuffled 4,096-token prompts with no prefix reuse. Only Istos ran that later test. [Placement and prompt benchmarks](docs/BENCHMARKS.md#qwen4-prompt-processing-and-generation)
+- **Flash-Next and Strata.** With IQ3_S weights, Istos finished 24 reasoning questions in **123.5 s** on average against Strata’s 148.7 s. Both scored 24/24 on both passes. [Time to answer and numerical agreement](docs/BENCHMARKS.md#flash-next-correctness-and-time-to-answer)
+- **Flash-Next memory and latency.** Mixed-bit Pack A reduced peak host RAM from 33.9 to 21.9 GiB on a [329-question test](docs/BENCHMARKS.md#speed-and-host-memory-on-larger-question-sets) and took longer to finish. In a separate [conversation test](docs/BENCHMARKS.md#multi-turn-latency), IQ3_S delivered the first token in 0.42–0.98 s on 20 warm follow-ups.
 
 ## Credits and license
 
 - **Niko1221 and the Strata contributors** developed the original engine and serving stack. Istos uses selected Strata CPU and CUDA kernels, GGUF loading code, memory and file-I/O helpers, and speculative-drafting routines. Strata also provided the Flash-Next numerical reference. Istos implements layer execution, expert placement and scheduling, adaptive caching and trellis execution. [Strata](https://github.com/Niko1221/Strata) · [Vendored sources and provenance](vendor/strata/VENDORED.md)
 - **llama.cpp and ggml contributors** provide the tensor library, quantized CPU operations and CUDA matrix-multiplication code used in the build. llama.cpp also served as the independent Qwen4 reference. [Pinned upstream revision](https://github.com/ggml-org/llama.cpp/commit/3cf03257f219afbe7334045ff7c6a06ac68c627d)
-- **The Qwen team** created both model families. The tested Flash-Next checkpoint was assembled by SC117 from ISTA-DASLab’s GSQ/RCO work and orcarouter’s abliterated tensors. The Qwen4 tests used SC117’s abliterated version of Unsloth’s UD-Q4_K_M. [Flash-Next checkpoint and credits](https://huggingface.co/SC117/Qwen3.8-Flash-Next-GSQ-RCO-abliterated-GGUF) · [Qwen4 checkpoint and credits](https://huggingface.co/SC117/Qwen4-35B-A3B-abliterated-UD-GGUF)
+- **The Qwen team** created both model families. The tested Flash-Next checkpoint was assembled by SC117 from ISTA-DASLab’s GSQ/RCO work and orcarouter’s abliterated tensors. The Qwen4 tests used prepared SC117 IQ3_XXS weights and, for the earlier comparison, SC117’s abliterated version of Unsloth’s UD-Q4_K_M. [Flash-Next checkpoint and credits](https://huggingface.co/SC117/Qwen3.8-Flash-Next-GSQ-RCO-abliterated-GGUF) · [Qwen4 UD checkpoint and credits](https://huggingface.co/SC117/Qwen4-35B-A3B-abliterated-UD-GGUF)
 - **The QTIP and YAQA authors** contributed trellis quantization and adaptive-rounding methods used in developing the experimental packs. [QTIP](https://arxiv.org/abs/2406.11235) · [YAQA](https://arxiv.org/abs/2505.22988)
 - **Qwen, DeepSeek and the Delta contributors** provide reference model architectures and routing formulas. The [model guide](docs/MODEL_AREAS.md) and [MTP tools](tools/mtp/README.md) describe the relevant checkpoints and conversion steps.
 - **Sean Barrett and the stb contributors** provide the [image decoder and license](tools/vision/third_party/stb_image.h). The [vision guide](tools/vision/README.md) credits the preprocessing and encoder references.
