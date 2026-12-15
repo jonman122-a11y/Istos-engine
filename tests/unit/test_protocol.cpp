@@ -4,6 +4,8 @@
 
 #include "engine/protocol.hpp"
 #include "engine/serve_loop.hpp"
+#include "model/dflash2_tap_check.hpp"
+#include <limits>
 #include "qe_test.hpp"
 
 using namespace qe::protocol;
@@ -28,6 +30,29 @@ bool has(const std::vector<std::string>& v, const std::string& s) {
 }
 
 }  // namespace
+
+TEST(dflash2_tap_positions_and_feature_summaries) {
+    namespace check = qe::model::dflash2_check;
+    int64_t pos = 7;
+    CHECK(check::position(nullptr, pos) && pos == -1);
+    CHECK(check::position("0", pos) && pos == 0);
+    CHECK(check::position("118", pos) && pos == 118);
+    for (const char* invalid : {"-1", "", " 1", "1x", "99999999999999999999"}) CHECK(!check::position(invalid, pos));
+
+    check::Features values{};
+    values[0].fill(2.0f);
+    values[1] = values[0];
+    values[2].fill(-2.0f);
+    values[3][0] = std::numeric_limits<float>::quiet_NaN();
+    values[3][1] = std::numeric_limits<float>::infinity();
+    values[4][7] = 1.0f;
+    const auto s = check::summarize(values);
+    CHECK(s[0].nonzero == check::width && s[0].rms == 2.0 && s[0].min_delta == -1.0);
+    CHECK(s[1].min_delta == 0.0 && s[1].sketch == s[0].sketch);
+    CHECK(s[2].min_delta == 2.0 && s[2].sketch[0] == -s[0].sketch[0]);
+    CHECK(s[3].finite == check::width - 2 && s[3].nonzero == 0 && s[3].rms == 0.0);
+    CHECK(s[4].nonzero == 1 && std::abs(s[4].sketch[0]) == 1.0);
+}
 
 TEST(args_accept_the_example_argv) {
     auto r = parse_engine_args(example_argv());
@@ -80,6 +105,16 @@ TEST(args_refuse_like_strata) {
     CHECK(r.ok && r.args.mode == "canonical");
     r = parse_engine_args({"--mode", "turbo"});
     CHECK(!r.ok);
+}
+
+TEST(args_qwen4_dflash2) {
+    const auto good = parse_engine_args({"--dflash2", "draft-directory", "--spec", "8"});
+    CHECK(good.ok && good.args.dflash2_dir == "draft-directory");
+    CHECK(!parse_engine_args({"--dflash2", "--spec", "8"}).ok);
+    CHECK(!parse_engine_args({"--dflash2", "d", "--spec", "1"}).ok);
+    CHECK(!parse_engine_args({"--dflash2", "d", "--spec", "9"}).ok);
+    CHECK(!parse_engine_args({"--mtp", "m", "--dflash2", "d", "--spec", "8"}).ok);
+    CHECK(!parse_engine_args({"--dflash2", "d", "--spec", "8", "--spec-min-p", "0.5"}).ok);
 }
 
 TEST(gen_keys_and_ids) {
@@ -221,6 +256,7 @@ TEST(score_command_parsing) {
 namespace {
 
 struct FakeBackend : qe::serve::Backend {
+    bool placement_fixed() const override { return true; }   // a test double that states its guarantee
     int requests = 0;
     std::function<void(int step)> on_step;   // test hook (e.g. push STOP mid-request)
     GenOutcome::Kind next_kind = GenOutcome::Kind::Done;
@@ -281,6 +317,27 @@ struct Rig {
 };
 
 }  // namespace
+
+TEST(dflash_rejects_mtp_threshold_before_touching_backend_state) {
+    for (bool dflash : {false, true}) {
+        Rig r;
+        r.q.push_line("GEN 1 adapter=a 1,2");
+        r.q.push_line("GEN 1 adapter=b spec_min_p=0.5 1,2,3");
+        r.q.push_line("GEN 1 adapter=b spec_min_p=0 1,2,3");
+        r.q.push_eof();
+        qe::serve::LoopOptions options;
+        options.max_context = 64;
+        options.adapter_slots = 2;
+        options.dflash2 = dflash;
+        CHECK(qe::serve::run_serve(r.be, options, r.q, [&](const std::string& s) { r.out.push_back(s); }) == 0);
+        CHECK(r.be.requests == (dflash ? 2 : 3));
+        if (dflash) {
+            CHECK(r.out.size() == 9);
+            CHECK(r.out.size() > 5 && r.out[5].rfind("ERR spec_min_p", 0) == 0);
+        }
+        CHECK(!r.out.empty() && r.out.back().rfind("DONE ", 0) == 0);
+    }
+}
 
 TEST(serve_handshake_and_gen) {
     Rig r;
@@ -405,4 +462,43 @@ TEST(verify_window_follows_stratas_rule) {
     CHECK(parse_engine_args({"--spec", "7"}).args.verify_window() == 8);
     CHECK(parse_engine_args({"--spec", "4", "--mtp-max-t", "4"}).args.verify_window() == 4);
     CHECK(parse_engine_args({"--spec", "2", "--suffix-draft", "0", "--lookup-chain", "3"}).args.verify_window() == 5);
+}
+
+// PIN follows the backend (Nyx review 01, finding 2): PIN 1 is acknowledged only when the placement cannot change.
+TEST(serve_pin_follows_the_backends_placement) {
+    struct Adaptive : FakeBackend {
+        bool placement_fixed() const override { return false; }
+    } be;
+    qe::serve::LineQueue q;
+    std::vector<std::string> out;
+    q.push_line("PIN 1");
+    q.push_line("PIN 0");
+    q.push_eof();
+    qe::serve::LoopOptions o;
+    o.max_context = 64;
+    CHECK(qe::serve::run_serve(be, o, q, [&](const std::string& s) { out.push_back(s); }) == 0);
+    CHECK(out.size() == 4);   // INFO, READY, then the two replies
+    CHECK(out.size() == 4 && out[2].rfind("ERR PIN 1: the expert placement adapts", 0) == 0);
+    CHECK(out.size() == 4 && out[3] == "PIN 0\n");
+}
+
+// A backend that states no guarantee is not pinned (Nyx review 03: native DeepSeek inherited "fixed" while it can
+// replace slots); one that states it is, as the fake backend above does.
+TEST(serve_pin_default_is_not_pinned) {
+    struct Silent : FakeBackend {
+        bool placement_fixed() const override { return qe::serve::Backend::placement_fixed(); }   // the base default
+    } silent;
+    FakeBackend stated;
+    for (const bool use_silent : {true, false}) {
+        qe::serve::LineQueue q;
+        std::vector<std::string> out;
+        q.push_line("PIN 1");
+        q.push_eof();
+        qe::serve::LoopOptions o;
+        o.max_context = 64;
+        qe::serve::Backend& be = use_silent ? static_cast<qe::serve::Backend&>(silent) : stated;
+        CHECK(qe::serve::run_serve(be, o, q, [&](const std::string& s) { out.push_back(s); }) == 0);
+        CHECK(out.size() == 3);   // INFO, READY, the reply
+        if (out.size() == 3) CHECK(use_silent ? out[2].rfind("ERR PIN 1", 0) == 0 : out[2] == "PIN 1\n");
+    }
 }

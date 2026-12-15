@@ -47,6 +47,15 @@ public:
     bool draft(const float* R_rows, int T, const int32_t* tokens, int64_t p, int a, int max_steps, float min_p,
                int32_t* drafts, float* probs, int& n, std::string& err);
 
+    // draft()'s round and fixed-depth chain with the inputs already on the device (device-side acceptance): picks
+    // (device, T rows) and a_dev (the accepted row, device) as from accept_window. The catch-up covers all T rows (the
+    // cells past p + a get the unkept rows' K/V, which the next round overwrites before any read, as the chain's own
+    // cells), so the round's graph is keyed by T and the host needs neither a nor a wait. max_steps drafts, no min_p
+    // (the caller checks that p + T - 1 + max_steps stays inside the capacity). Nothing waits: draft_read() after the
+    // stream has passed the round returns the drafts.
+    bool draft_dev(const float* R_rows, int T, const int32_t* picks, const int32_t* a_dev, int64_t p, int max_steps, std::string& err);
+    void draft_read(int32_t* drafts, float* probs, int& n) const;
+
     uint64_t vram_bytes() const;
     int max_t() const;
 

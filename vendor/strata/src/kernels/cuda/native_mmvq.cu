@@ -1,6 +1,6 @@
 // Vendored from Strata (MIT licence), speed-v2 tree 78c1fda0, path src/kernels/cuda/native_mmvq.cu.
 // Copyright (c) 2026 Niko1221 and the Strata contributors. Full notice: vendor/strata/LICENSE.
-// Local change: allow a rows-per-warp override for an exact output dimension.
+// Istos changes include a rows-per-warp override, grouped Q8 projections and interleaved verification kernels.
 // Adapted from llama.cpp 3cf03257f219afbe7334045ff7c6a06ac68c627d:
 // ggml/src/ggml-cuda/{quantize.cu,vecdotq.cuh,mmvq.cu,common.cuh}
 // and ggml/src/ggml-common.h. See docs/native-mmvq.md for exact scope.
@@ -182,6 +182,27 @@ __global__ void native_swiglu_quantize_q8_1_kernel(const float* __restrict__ gat
     const float amax = warp_max(fabsf(xi));
     const float sum = warp_sum(xi);
     const float d = q8_1_finite(amax / 127.0f);   // #606, as native_quantize_q8_1_kernel: finite blocks bit for bit
+    const int8_t q = q8_1_quant(xi, d, amax);
+    y[i / Q8K].qs[i % Q8K] = q;
+    if (i % Q8K == 0) y[i / Q8K].ds = q8_1_ds(d, sum);
+}
+
+// native_qsa.cu's gate (the same expression, both files --use_fast_math) followed by native_quantize_q8_1_kernel's
+// arithmetic on the gated value, in one launch (Zeus review 10, item 5): output keeps the float rows as before.
+__launch_bounds__(QUANT_THREADS, 1)
+__global__ void native_qsa_gate_quantize_q8_1_kernel(const float* __restrict__ attn, const float* __restrict__ q_full,
+                                                     float* __restrict__ output, Q81Block* __restrict__ y, int head_dim,
+                                                     int n_in) {
+    const int i = int(blockIdx.x) * QUANT_THREADS + int(threadIdx.x);
+    if (i >= n_in) return; // n_in is a multiple of 32: only whole warps return.
+    const int head = i / head_dim, channel = i % head_dim;
+    const float raw = q_full[(std::size_t) head * 2 * head_dim + head_dim + channel];
+    const float sigmoid = 1.0f / (1.0f + expf(-raw));
+    const float xi = attn[i] * sigmoid;
+    output[i] = xi;
+    const float amax = warp_max(fabsf(xi));
+    const float sum = warp_sum(xi);
+    const float d = q8_1_finite(amax / 127.0f);
     const int8_t q = q8_1_quant(xi, d, amax);
     y[i / Q8K].qs[i % Q8K] = q;
     if (i % Q8K == 0) y[i / Q8K].ds = q8_1_ds(d, sum);
@@ -1565,8 +1586,18 @@ void launch_il(const void* weights, const void* x_il, float* y, int n_in, int n_
     switch (ncols) {
 #define STRATA_IL_CASE(N) case N: native_mmvq_il_kernel<I, N, R><<<blocks, 4 * WARP, 0, s>>>(w, xq, xd, y, n_in, n_out); break;
         STRATA_IL_CASE(2) STRATA_IL_CASE(3) STRATA_IL_CASE(4)
+        default:
+            // 5-8 columns (Ares review 73: verify windows above 4 rows), one or two rows a warp only (the sums are
+            // acc[4][R][NC] registers); il_rows_for never asks more of them
+            if constexpr (R <= 2) {
+                switch (ncols) {
+                    STRATA_IL_CASE(5) STRATA_IL_CASE(6) STRATA_IL_CASE(7) STRATA_IL_CASE(8)
+                    default: throw std::invalid_argument("native_mmvq_il requires 1 <= ncols <= 8");
+                }
+            } else {
+                throw std::invalid_argument("native_mmvq_il: 5-8 columns take 1 or 2 rows a warp");
+            }
 #undef STRATA_IL_CASE
-        default: throw std::invalid_argument("native_mmvq_il requires 1 <= ncols <= 4");
     }
 }
 
@@ -1687,6 +1718,127 @@ void wave_launch(const void* weights, const void* x_q8_1, float* y, int n_in, in
 #define STRATA_WAVE_MMVQ(...)
 #endif
 
+// ---- Istos (own): Q8_0 matrix-vector for one column with 16-byte weight reads (QE_Q8_WARP, Ares review 62) ----
+// Both forms keep the SAME arithmetic as native_small_mmvq_kernel<Q80Block, 8, false>, so every output is bitwise
+// equal: the partial sum of thread (x, y) covers blocks kbx = 8y + x/4 + 32k in k order, quarter x % 4; the four
+// warps' partials are added in y order and reduced with the same warp tree. Only the memory side changes.
+//   1 (warp): one warp per row (lane x computes threads (x, 0..3)), eight rows per block, a row's 32-block steps
+//     (1,088 bytes) read with 16-byte loads into shared memory two steps ahead, the activation staged per block.
+//   2 (row): the default's 128 threads per row, the whole row read with 16-byte loads into shared memory first.
+// Needs n_in a multiple of 1,024 and 16-byte aligned weights; anything else takes the default kernel.
+namespace {
+constexpr int kQ8wRows = 8;                          // warps (rows) per block, form 1
+constexpr int kQ8wStepVec = 32 * 34 / 16;            // 68 uint4 per 32-block step of a row
+constexpr int kQ8rMaxVec = 5;                        // form 2: up to 5 uint4 per thread (n_in <= 9,636)
+int q8_warp_env() {
+    static const int mode = [] { const char* e = std::getenv("QE_Q8_WARP"); return e ? std::atoi(e) : 0; }();
+    return mode;
+}
+__host__ __device__ inline std::size_t q8_warp_xbytes(int n_in) { return (std::size_t(n_in / 32) * sizeof(Q81Block) + 15) / 16 * 16; }
+__device__ __forceinline__ void q8w_load(uint4 (&r)[3], const uint4* p, int lane) {
+    r[0] = p[lane];
+    r[1] = p[lane + 32];
+    if (lane < 4) r[2] = p[lane + 64];
+}
+__global__ __launch_bounds__(kQ8wRows * WARP)
+void qe_q8_warp_kernel(const uint4* __restrict__ w, const Q81Block* __restrict__ x, float* __restrict__ y,
+                       int n_in, int n_out) {
+    extern __shared__ uint4 q8w_smem[];
+    const int lane = int(threadIdx.x) & (WARP - 1), warp = int(threadIdx.x) / WARP;
+    const int nb = n_in / 32;
+    const int steps = nb / 32;
+    const int row = int(blockIdx.x) * kQ8wRows + warp;
+    const bool live = row < n_out;
+    const uint4* wr = w + std::size_t(live ? row : 0) * steps * kQ8wStepVec;
+    uint4 ra[3] = {}, rb[3] = {};
+    if (live) {                                       // the weight reads go out before the activation is staged
+        q8w_load(ra, wr, lane);
+        if (steps > 1) q8w_load(rb, wr + kQ8wStepVec, lane);
+    }
+    int* xs = reinterpret_cast<int*>(q8w_smem);
+    const int* xg = reinterpret_cast<const int*>(x);
+    for (int i = int(threadIdx.x); i < nb * int(sizeof(Q81Block) / 4); i += int(blockDim.x)) xs[i] = xg[i];
+    uint4* buf = q8w_smem + q8_warp_xbytes(n_in) / 16 + std::size_t(warp) * kQ8wStepVec;
+    __syncthreads();
+    if (!live) return;
+    const auto* xb = reinterpret_cast<const Q81Block*>(xs);
+    const auto* wb = reinterpret_cast<const Q80Block*>(buf);
+    const int kqs = 2 * (lane % 4);
+    float tmp[4] = {};
+    for (int k = 0; k < steps; ++k) {
+        buf[lane] = ra[0];
+        buf[lane + 32] = ra[1];
+        if (lane < 4) buf[lane + 64] = ra[2];
+        __syncwarp();
+#pragma unroll
+        for (int i = 0; i < 3; ++i) ra[i] = rb[i];
+        if (k + 2 < steps) q8w_load(rb, wr + std::size_t(k + 2) * kQ8wStepVec, lane);
+#pragma unroll
+        for (int v = 0; v < 4; ++v) {
+            const int b = (lane + WARP * v) / 4;
+            tmp[v] += small_q8_dot(wb + b, xb + 32 * k + b, kqs);
+        }
+        __syncwarp();
+    }
+    float t = tmp[0];
+#pragma unroll
+    for (int v = 1; v < 4; ++v) t += tmp[v];
+    t = warp_sum(t);
+    if (lane == 0) y[row] = t;
+}
+__global__ __launch_bounds__(WARPS * WARP)
+void qe_q8_row_kernel(const uint4* __restrict__ w, const Q81Block* __restrict__ x, float* __restrict__ y, int n_in) {
+    extern __shared__ uint4 q8r_smem[];
+    const int tid = int(threadIdx.x);
+    const int nb = n_in / 32;
+    const int nv = nb * 34 / 16;
+    const uint4* wr = w + std::size_t(blockIdx.x) * nv;
+    uint4 r[kQ8rMaxVec];
+#pragma unroll
+    for (int i = 0; i < kQ8rMaxVec; ++i)
+        if (tid + i * WARPS * WARP < nv) r[i] = wr[tid + i * WARPS * WARP];
+#pragma unroll
+    for (int i = 0; i < kQ8rMaxVec; ++i)
+        if (tid + i * WARPS * WARP < nv) q8r_smem[tid + i * WARPS * WARP] = r[i];
+    __syncthreads();
+    const auto* wb = reinterpret_cast<const Q80Block*>(q8r_smem);
+    constexpr int BLOCKS_PER_ITER = 2 * WARPS * WARP / 8;
+    float tmp = 0.0f;
+    const int kqs = 2 * (tid % 4);
+    for (int kbx = tid / 4; kbx < nb; kbx += BLOCKS_PER_ITER) tmp += small_q8_dot(wb + kbx, x + kbx, kqs);
+    __shared__ float partial[WARPS - 1][WARP];
+    const int lane = tid % WARP, warp = tid / WARP;
+    if (warp > 0) partial[warp - 1][lane] = tmp;
+    __syncthreads();
+    if (warp > 0) return;
+#pragma unroll
+    for (int l = 0; l < WARPS - 1; ++l) tmp += partial[l][lane];
+    tmp = warp_sum(tmp);
+    if (lane == 0) y[blockIdx.x] = tmp;
+}
+// Launches form `mode` (1 or 2; 0: QE_Q8_WARP) when the shape and pointers allow it; false: not taken.
+bool q8_warp_launch(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, void* stream, int mode) {
+    if (mode == 0) mode = q8_warp_env();
+    if (mode != 1 && mode != 2) return false;
+    if (n_in <= 0 || n_in % 1024 != 0 || n_out <= 0) return false;
+    if (reinterpret_cast<std::uintptr_t>(weights) % 16 != 0 || reinterpret_cast<std::uintptr_t>(x_q8_1) % 4 != 0) return false;
+    const auto s = static_cast<cudaStream_t>(stream);
+    const auto* w = static_cast<const uint4*>(weights);
+    const auto* x = static_cast<const Q81Block*>(x_q8_1);
+    if (mode == 1) {
+        const std::size_t smem = q8_warp_xbytes(n_in) + std::size_t(kQ8wRows) * kQ8wStepVec * 16;
+        if (smem > 48 * 1024) return false;
+        const unsigned blocks = unsigned((std::size_t(n_out) + kQ8wRows - 1) / kQ8wRows);
+        qe_q8_warp_kernel<<<blocks, kQ8wRows * WARP, smem, s>>>(w, x, y, n_in, n_out);
+    } else {
+        const int nv = n_in / 32 * 34 / 16;
+        if (nv > kQ8rMaxVec * WARPS * WARP) return false;
+        qe_q8_row_kernel<<<unsigned(n_out), WARPS * WARP, std::size_t(nv) * 16, s>>>(w, x, y, n_in);
+    }
+    return true;
+}
+}  // namespace
+
 template<typename Weight, int Qi>
 void small_mmvq(const void* weights, const void* x_q8_1, float* y,
                 int n_in, int n_out, int ncols, void* stream) {
@@ -1701,6 +1853,9 @@ void small_mmvq(const void* weights, const void* x_q8_1, float* y,
         launch_multi<SmallTraits<Weight, Qi>>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
         launch_check();
         return;
+    }
+    if constexpr (std::is_same<Weight, Q80Block>::value) {
+        if (q8_warp_launch(weights, x_q8_1, y, n_in, n_out, stream, 0)) { launch_check(); return; }
     }
     const auto* w = static_cast<const Weight*>(weights);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
@@ -2174,6 +2329,21 @@ void native_quantize_q8_1(const float* x, void* x_q8_1, int n_in, int ncols, voi
     launch_check();
 }
 
+void native_qsa_gate_quantize_q8_1(const float* attn, const float* q_full, float* output, void* x_q8_1, int n_head,
+                                   int head_dim, void* stream) {
+    const int n_total = n_head * head_dim;
+    validate_shape(n_total, 1);
+    validate_pointer(attn);
+    validate_pointer(q_full);
+    validate_pointer(output);
+    validate_pointer(x_q8_1);
+    validate_stream(stream);
+    const unsigned blocks = unsigned((std::size_t(n_total) + QUANT_THREADS - 1) / QUANT_THREADS);
+    native_qsa_gate_quantize_q8_1_kernel<<<blocks, QUANT_THREADS, 0, static_cast<cudaStream_t>(stream)>>>(
+        attn, q_full, output, static_cast<Q81Block*>(x_q8_1), head_dim, n_total);
+    launch_check();
+}
+
 void native_swiglu_quantize_q8_1(const float* gate, const float* up, void* x_q8_1,
                                  int n_in, int ncols, void* stream) {
     validate_shape(n_in, ncols);
@@ -2494,6 +2664,90 @@ void native_q8_0_mmvq(const void* weights, const void* x_q8_1, float* y,
     small_mmvq<Q80Block, 8>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
 }
 
+namespace {
+// ---- Istos (own): several Q8_0 one-column matvecs on the same activation in one launch (Ares review 62) ----
+// Block b computes one row of one matrix (matrices in order, rows in order) with exactly the default one-column
+// kernel's arithmetic for that row (native_small_mmvq_kernel<Q80Block, 8, false>: thread (x, y) sums blocks
+// kbx = 8y + x/4 + 32k in k order, quarter x % 4; warps added in y order; the same warp tree), so every output is
+// bitwise equal to separate calls. Fewer dependent launches per token; n_in >= 1,024 (the default's large-K form).
+struct Q8GroupArgs {
+    const Q80Block* w[kQ8GroupMax];
+    float* y[kQ8GroupMax];
+    int row_end[kQ8GroupMax];                         // cumulative rows
+    int count;
+};
+__global__ __launch_bounds__(WARPS * WARP, 1)
+void qe_q8_group_kernel(const Q8GroupArgs a, const Q81Block* __restrict__ x, int n_in) {
+    // constant indices only: a dynamic index into the parameter arrays puts them in local memory (6x slower)
+    const int b = int(blockIdx.x);
+    const Q80Block* __restrict__ w = a.w[0];
+    float* y = a.y[0];
+    int base = 0;
+    static_assert(kQ8GroupMax == 4, "the selection below covers four matrices");
+    if (a.count > 1 && b >= a.row_end[0]) { w = a.w[1]; y = a.y[1]; base = a.row_end[0]; }
+    if (a.count > 2 && b >= a.row_end[1]) { w = a.w[2]; y = a.y[2]; base = a.row_end[1]; }
+    if (a.count > 3 && b >= a.row_end[2]) { w = a.w[3]; y = a.y[3]; base = a.row_end[2]; }
+    const int row = b - base;
+    constexpr int BLOCKS_PER_ITER = 2 * WARPS * WARP / 8;
+    const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
+    const int blocks_per_row = n_in / 32;
+    float tmp = 0.0f;
+    for (int kbx = tid / 4; kbx < blocks_per_row; kbx += BLOCKS_PER_ITER) {
+        const int kqs = 2 * (tid % 4);
+        const std::size_t block = std::size_t(row) * blocks_per_row + kbx;
+        tmp += small_q8_dot(w + block, x + kbx, kqs);
+    }
+    __shared__ float partial[WARPS - 1][WARP];
+    if (threadIdx.y > 0) partial[threadIdx.y - 1][threadIdx.x] = tmp;
+    __syncthreads();
+    if (threadIdx.y > 0) return;
+#pragma unroll
+    for (int l = 0; l < WARPS - 1; ++l) tmp += partial[l][threadIdx.x];
+    tmp = warp_sum(tmp);
+    if (threadIdx.x == 0) y[row] = tmp;
+}
+bool q8_group_env() {
+    static const bool on = [] { const char* e = std::getenv("QE_Q8_GROUP"); return !(e && e[0] == '0'); }();
+    return on;
+}
+}  // namespace
+
+bool native_q8_0_group_enabled() { return q8_group_env(); }
+
+bool native_q8_0_mmvq_group(const NativeQ8Mat* mats, int count, const void* x_q8_1, int n_in, void* stream) {
+    if (count < 1 || count > kQ8GroupMax || n_in < 1024 || n_in % 32 != 0) return false;
+    validate_pointer(x_q8_1);
+    validate_stream(stream);
+    Q8GroupArgs a{};
+    int rows = 0;
+    for (int i = 0; i < count; ++i) {
+        if (!mats[i].weights || !mats[i].y || mats[i].n_out <= 0) return false;
+        validate_pointer(mats[i].weights);
+        validate_pointer(mats[i].y);
+        a.w[i] = static_cast<const Q80Block*>(mats[i].weights);
+        a.y[i] = mats[i].y;
+        rows += mats[i].n_out;
+        a.row_end[i] = rows;
+    }
+    for (int i = count; i < kQ8GroupMax; ++i) a.row_end[i] = rows;
+    a.count = count;
+    const dim3 threads(WARP, WARPS);
+    qe_q8_group_kernel<<<unsigned(rows), threads, 0, static_cast<cudaStream_t>(stream)>>>(
+        a, static_cast<const Q81Block*>(x_q8_1), n_in);
+    launch_check();
+    return true;
+}
+
+bool native_q8_0_warp_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, void* stream,
+                           int form) {
+    validate_pointer(y);
+    validate_stream(stream);
+    if (form != 1 && form != 2) return false;
+    if (!q8_warp_launch(weights, x_q8_1, y, n_in, n_out, stream, form)) return false;
+    launch_check();
+    return true;
+}
+
 void native_q8_0_f32(const void* weights, const float* x, void* scratch_q8_1,
                       float* y, int n_in, int n_out, int ncols, void* stream) {
     small_f32<Q80Block, 8>(weights, x, scratch_q8_1, y, n_in, n_out, ncols, stream);
@@ -2571,7 +2825,7 @@ std::size_t native_q8_1_il_bytes(int n_in, int ncols) {
 
 void native_q8_1_interleave(const void* x_q8_1, void* x_il, int n_in, int ncols, void* stream) {
     validate_shape(n_in, ncols);
-    if (ncols < 2 || ncols > 4) throw std::invalid_argument("native_q8_1_interleave requires 2 <= ncols <= 4");
+    if (ncols < 2 || ncols > 8) throw std::invalid_argument("native_q8_1_interleave requires 2 <= ncols <= 8");
     validate_pointer(x_q8_1);
     validate_pointer(x_il);
     validate_stream(stream);
@@ -2716,7 +2970,14 @@ const std::vector<IlEnvRow>& il_env_rows() {
 // The rows a warp for a card of compute capability `cc` (major * 10 + minor); 0: native_mmvq's kernels.  Pure, so a test
 // can check every architecture's table without that card.
 int native_mmvq_il_rows_for(int cc, int type, int ncols, int n_out) {
-    if (ncols < 1 || ncols > 4) return 0;
+    if (ncols < 1 || ncols > 8) return 0;
+    if (ncols > 4) {   // Ares review 73: 5-8 columns take the 4-column cell, at most 2 rows a warp (1 at 7-8);
+        // STRATA_MMVQ_IL_WIDE=0 leaves them to native_mmvq's kernels.  Bitwise the same either way: speed only.
+        static const bool wide = [] { const char* v = std::getenv("STRATA_MMVQ_IL_WIDE"); return !(v && v[0] == '0'); }();
+        if (!wide) return 0;
+        const int r4 = native_mmvq_il_rows_for(cc, type, 4, n_out);
+        return r4 == 0 ? 0 : ncols >= 7 ? 1 : std::min(r4, 2);
+    }
     const int cls = n_out < 2048 ? 0 : n_out < 4096 ? 1 : n_out < 8192 ? 2 : n_out < 12288 ? 3 : 4;
     for (const IlEnvRow& e : il_env_rows())
         if (e.type == type && e.ncols == ncols && (!e.exact_out || e.exact_out == n_out)) return e.r[cls];
@@ -2783,7 +3044,7 @@ bool il_arch_ok() {
 }  // namespace
 
 bool native_mmvq_il_supported(int ggml_type, int ncols, int n_out) {
-    if (ncols < 1 || ncols > 4 || !g_multi_exact || !il_arch_ok()) return false;
+    if (ncols < 1 || ncols > 8 || !g_multi_exact || !il_arch_ok()) return false;
     return (g_tune_rows ? g_tune_rows : il_rows(ggml_type, ncols, n_out)) != 0 &&
            (ggml_type == 23 || ggml_type == 12 || ggml_type == 13 || ggml_type == 14 || ggml_type == 11);
 }
@@ -2794,7 +3055,8 @@ void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, cons
         native_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream);
         return;
     }
-    const int r = g_tune_rows ? g_tune_rows : il_rows(ggml_type, ncols, n_out);
+    int r = g_tune_rows ? g_tune_rows : il_rows(ggml_type, ncols, n_out);
+    if (ncols > 4 && r > 2) r = ncols >= 7 ? 1 : 2;   // a tuned 4 rows a warp: the wide columns' cap
     validate_shape(n_in, ncols, QK);
     validate_pointer(weights);
     if (ncols == 1) x_il = x_q8_1;   // one column: the plain blocks, no interleaved copy

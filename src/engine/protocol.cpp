@@ -86,6 +86,12 @@ ArgsResult parse_engine_args(const std::vector<std::string>& argv) {
             if (a.mode != "canonical" && a.mode != "fast") return fail("--mode is canonical or fast");
             continue;
         }
+        if (f == "--dflash2") {
+            if (i + 1 >= argv.size() || argv[i + 1].empty() || argv[i + 1].rfind("--", 0) == 0)
+                return fail("--dflash2 needs the draft checkpoint directory");
+            a.dflash2_dir = argv[++i];
+            continue;
+        }
         if (f == "--trellis-dir" || f == "--trellis-layers") {   // the engine's own flags
             if (i + 1 >= argv.size()) return fail(f + " needs a value");
             const std::string v = argv[++i];
@@ -167,6 +173,11 @@ ArgsResult parse_engine_args(const std::vector<std::string>& argv) {
             for (int k = 1; k <= *arity; ++k) item += " " + argv[i - static_cast<size_t>(*arity) + static_cast<size_t>(k)];
             a.ignored.push_back(item);
         }
+    }
+    if (!a.dflash2_dir.empty()) {
+        if (!a.mtp_dir.empty()) return fail("choose one drafter: --dflash2 or --mtp");
+        if (a.spec < 2 || a.spec > 8) return fail("--dflash2 needs --spec in 2..8");
+        if (a.spec_min_p > 0) return fail("--spec-min-p applies to MTP; use zero with --dflash2");
     }
     r.ok = true;
     return r;

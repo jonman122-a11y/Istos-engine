@@ -134,6 +134,7 @@ bool FlashNextModel::layer(int l, LayerTensors& out, std::string& err) const {
         err = "model: layer " + std::to_string(l) + " expert bytes disagree with the registry's block geometry";
         return false;
     }
+    ef.served_bytes = ef.gate_bytes + ef.up_bytes + ef.down_bytes;
     if ((size_t) l < trellis_.size() && trellis_[(size_t) l]) {
         const TrellisLayer& t = *trellis_[(size_t) l];
         out.trellis = &t;
@@ -144,7 +145,7 @@ bool FlashNextModel::layer(int l, LayerTensors& out, std::string& err) const {
         ef.up_bytes = t.up_bytes();
         ef.down_bytes = t.down_bytes();
         // the slot: the largest complete expert (Ares 015, speed item 3; the old sum-of-largest-segments rule,
-        // QE_TRELLIS_SLOT_SUM, is parked: parked/QE_TRELLIS_SLOT_SUM.patch)
+        // QE_TRELLIS_SLOT_SUM, was retired)
         ef.slot_bytes = t.blob_bytes();
     }
     return true;

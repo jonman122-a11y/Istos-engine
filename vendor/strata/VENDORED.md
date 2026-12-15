@@ -7,3 +7,5 @@ The original import came from a Strata-derived speed-v2 tree at `78c1fda0`. The 
 The CPU library provides expert kernels and their dispatch. The CUDA libraries supply device and pinned-memory support, loaders, attention and expert kernels, quantization and prompt processing. Istos also uses Strata's suffix drafter and draft policy, including their tests. [CMakeLists.txt](CMakeLists.txt) records the sources, per-file switches and architecture constraints for the two model areas.
 
 The build also compiles ggml from a separate [llama.cpp checkout at the pinned revision](https://github.com/ggml-org/llama.cpp/tree/3cf03257f219afbe7334045ff7c6a06ac68c627d). See the [build instructions](../../README.md).
+
+Istos modifications in this update include grouped Q8 projections, paired BF16 operations, IQ sign and lookup handling, compact router selection, grouped expert planning and shared-expert launch reductions. The local changes retain the original file notices.

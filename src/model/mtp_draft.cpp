@@ -1,11 +1,13 @@
 // The MTP draft layer (see mtp_draft.hpp). Kernel sequence after Strata's core/mtp.cpp (MIT, Niko1221 and the
 // Strata contributors): record_front (mtp.cpp:875), record_rest (:995), the round (:1265) and the chain step (:1315).
 #include "model/mtp_draft.hpp"
+#include "model/device_plan.hpp"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <chrono>
 #include <fstream>
@@ -147,6 +149,7 @@ struct MtpDraft::Impl {
     double t_wall = 0, t_round = 0, t_steps = 0, t_lead = 0, t_front = 0, t_copy = 0, t_rest = 0;
     long t_calls = 0, t_nsteps = 0;
     bool graphs = true;
+    int dev_steps = 0;   // draft_dev's drafts, for draft_read
     int32_t* h_out = nullptr;
     float* h_p = nullptr;
     template <class F>
@@ -202,7 +205,11 @@ std::unique_ptr<MtpDraft> MtpDraft::create(const std::string& rt_dir, const stra
     m.max_cells = max_cells;
     if (max_t < 1 || max_t > sk::kFusedGrMaxT) { err = "mtp: max_t out of range"; return nullptr; }
     if (!head || !head->loaded() || !embed) { err = "mtp: the draft layer needs the native head and embedding"; return nullptr; }
+#if defined(QE_MODEL_QWEN4_35B)   // model area (Ares review 72): Qwen4's blk.40 nextn layer, tools/mtp/qwen4_mtp_rt.py
+    if (!sk::native_router_topk_supported((int) g.n_expert, (int) g.n_expert_used)) { err = "mtp: no top-k router for this shape"; return nullptr; }
+#else
     if (g.n_expert != 512 || g.n_expert_used != 10) { err = "mtp: the draft layer expects 512 experts, top 10"; return nullptr; }
+#endif
     // ---- dense.txt / dense.bin
     {
         std::ifstream idx(rt_dir + "/dense.txt");
@@ -447,7 +454,11 @@ bool MtpDraft::Impl::rest(int step_row, std::string& err) {
         nsw.down_type = kQ8_0; nsw.down_data = q8("mlp.shared_expert.down_proj.weight");
         nsw.q8_1 = xq;   // the routed experts read hit_xq
         sk::bf16_gemv_fp32_mmvf(mixed, bf16("mlp.gate.weight"), logits, (int) N, (int) g.n_expert, cs);
+#if defined(QE_MODEL_QWEN4_35B)   // model area: the general top-k kernel (256 experts, top 8)
+        sk::native_router_topk(logits, ids, w, (int) g.n_expert, (int) K, T, cs);
+#else
         sk::native_router_top10(logits, ids, w, cs);
+#endif
         sk::moe_group_resident(ids, (int) (T * K), (int) K, experts, (int64_t) sk::cpu::BLOB, grp_ptr, grp_start, grp_counts,
                                hit_dst, hit_slot, cs);
         sk::quantize_q8_0_scaled(mixed, hit_xq, hit_xs, (int64_t) T * N, cs);
@@ -564,10 +575,19 @@ bool MtpDraft::draft(const float* R_rows, int T, const int32_t* tokens, int64_t 
     });
     if (!okr) { if (err.empty()) err = "mtp: the round failed"; return false; }
     if (m.timing) cudaEventRecord(m.tev[1], m.cs);
-    if (!read_out(0)) return false;
+    // A fixed-depth chain (no min_p, no QE_SPEC_CUM: nothing on the host reads a draft before the next step) queues the
+    // round and every step, then waits once (Zeus review 09, item 3; QEngine keeps its chain inside one graph).
+    // QE_MTP_ONESYNC=0: a wait after every draft, as before. The drafts are the same either way.
+    static const float cum_thr = [] { const char* v = std::getenv("QE_SPEC_CUM"); return v && *v ? (float) std::atof(v) : 0.0f; }();
+    static const bool onesync_on = [] { const char* v = std::getenv("QE_MTP_ONESYNC"); return !(v && v[0] == '0'); }();
+    const bool onesync = onesync_on && min_p <= 0.0f && cum_thr <= 0.0f;
+    if (!onesync && !read_out(0)) return false;
     n = 1;
     // the chain (mtp.cpp:1315): step j reads the previous step's residual and token, left in Rin[0] / tok[0]
-    for (int j = 1; j < max_steps && probs[j - 1] >= min_p; ++j) {
+    // QE_SPEC_CUM (Ares review 72, adaptive depth): also stop once the drafts' cumulative probability (the estimated
+    // chance that every draft so far is kept) falls below it; 0 (default) = off. The backend cuts the window the same way.
+    float cum = onesync ? 1.0f : probs[0];
+    for (int j = 1; j < max_steps && (onesync || (probs[j - 1] >= min_p && cum >= cum_thr)); ++j) {
         const int row = m.max_t + j - 1;
         if (j >= 16) break;
         const bool oks = m.run(m.step_g[j], [&]() -> bool {
@@ -579,8 +599,18 @@ bool MtpDraft::draft(const float* R_rows, int T, const int32_t* tokens, int64_t 
         });
         if (!oks) { if (err.empty()) err = "mtp: a chain step failed"; return false; }
         if (m.timing && j < 16) cudaEventRecord(m.tev[1 + j], m.cs);
-        if (!read_out(j)) return false;
+        if (!onesync) {
+            if (!read_out(j)) return false;
+            cum *= probs[j];
+        }
         ++n;
+    }
+    if (onesync) {   // one wait: mtp_select left every draft and probability in the mapped page-locked memory
+        if (!read_out(0)) return false;
+        for (int j = 1; j < n; ++j) {
+            drafts[j] = ((volatile int32_t*) m.h_out)[j];
+            probs[j] = ((volatile float*) m.h_p)[j];
+        }
     }
     if (m.timing) {
         float ms = 0;
@@ -610,6 +640,63 @@ bool MtpDraft::draft(const float* R_rows, int T, const int32_t* tokens, int64_t 
         }
     }
     return true;
+}
+
+bool MtpDraft::draft_dev(const float* R_rows, int T, const int32_t* picks, const int32_t* a_dev, int64_t p, int max_steps,
+                         std::string& err) {
+    Impl& m = *p_;
+    m.dev_steps = 0;
+    max_steps = std::min(max_steps, std::min(m.max_t - 1, 15));
+    if (T < 1 || T > m.max_t || T > 16 || max_steps < 1 || p + T - 1 + max_steps > m.max_cells - 1) {
+        err = "mtp: device draft arguments out of range";
+        return false;
+    }
+    const int64_t HCN = m.g.hc * m.g.n_embd, N = m.g.n_embd;
+    const int ra = 2 * m.max_t - 1;
+    try {
+        mtp_inputs(picks, a_dev, T, p, m.max_t, (int) m.g.n_head, max_steps, m.tok, m.step, m.pos, m.row, m.cs);
+    } catch (const std::exception& e) { err = std::string("mtp: ") + e.what(); return false; }
+    if (cudaMemcpyAsync(m.Rin, R_rows, (size_t) (T * HCN) * 4, cudaMemcpyDeviceToDevice, m.cs) != cudaSuccess) {
+        err = "mtp: the residual rows could not be copied";
+        return false;
+    }
+    // the round of a window of T rows: draft()'s round_g[T - 1] (the same launches; the row record is on the device)
+    const bool okr = m.run(m.round_g[T - 1], [&]() -> bool {
+        if (!m.front(T, 0, err)) return false;
+        try {
+            if (T > 1) {
+                sk::copy_row_to_first(m.row, m.R, HCN, m.inj, m.g.hc, m.mixed, N, m.cs);
+                sk::native_quantize_q8_1(m.mixed, m.xq, (int) N, 1, m.cs);
+            }
+        } catch (const std::exception& e) { err = std::string("mtp: ") + e.what(); return false; }
+        if (!m.rest(ra, err)) return false;
+        try {
+            sk::mtp_select(m.R, HCN, m.out_ids, m.row + 1, m.Rin, m.tok, m.h_out, 0, m.cs, m.probs, m.h_p);
+        } catch (const std::exception& e) { err = std::string("mtp: ") + e.what(); return false; }
+        return true;
+    });
+    if (!okr) { if (err.empty()) err = "mtp: the round failed"; return false; }
+    for (int j = 1; j < max_steps; ++j) {
+        const int row = m.max_t + j - 1;
+        const bool oks = m.run(m.step_g[j], [&]() -> bool {
+            if (!m.front(1, row, err) || !m.rest(row, err)) return false;
+            try {
+                sk::mtp_select(m.R, HCN, m.out_ids, m.row + 1, m.Rin, m.tok, m.h_out, j, m.cs, m.probs, m.h_p);
+            } catch (const std::exception& e) { err = std::string("mtp: ") + e.what(); return false; }
+            return true;
+        });
+        if (!oks) { if (err.empty()) err = "mtp: a chain step failed"; return false; }
+    }
+    m.dev_steps = max_steps;
+    return true;
+}
+
+void MtpDraft::draft_read(int32_t* drafts, float* probs, int& n) const {
+    n = p_->dev_steps;
+    for (int j = 0; j < n; ++j) {
+        drafts[j] = ((volatile int32_t*) p_->h_out)[j];
+        probs[j] = ((volatile float*) p_->h_p)[j];
+    }
 }
 
 }  // namespace qe::model

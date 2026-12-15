@@ -34,6 +34,9 @@ struct ExpertFormat {
     // a trellis layer's slot: its largest complete expert (a mixed pack's three largest segments can come from three
     // different experts, so their sum overstates the slot); 0: the sum of the roles
     uint64_t slot_bytes = 0;
+    // the served (GGUF) expert's bytes, kept when a trellis layer overrides the sizes above: the unit of the
+    // --expert-cache slots, so attaching a pack does not change the cache's byte budget (engine/strata_residency.cpp)
+    uint64_t served_bytes = 0;
     uint64_t blob_bytes() const { return slot_bytes ? slot_bytes : gate_bytes + up_bytes + down_bytes; }
 };
 

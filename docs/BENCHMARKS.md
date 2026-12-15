@@ -1,6 +1,6 @@
 # Benchmark record
 
-The project measured these builds on Windows 11 with a Ryzen 7 9800X3D and one 24 GB RTX 3090. The last section covers a Qwen4 development build newer than the public source snapshot. The tables preserve aggregate results. Exact replay of the reasoning scores requires the original held-out prompts, grading keys and experimental Pack A weights.
+The project measured these builds on Windows 11 with a Ryzen 7 9800X3D and one 24 GB RTX 3090. The December 5 snapshot and subsequent development runs used different builds. The final section covers the newer Qwen4 decoding experiments. The tables preserve aggregate results. Exact replay of the reasoning scores requires the original held-out prompts, grading keys and experimental Pack A weights.
 
 ## Flash-Next correctness and time to answer
 
@@ -69,3 +69,32 @@ This build read the model’s 11.5 GB n-gram lookup table directly from a dedica
 | Round 2 | 3,606.6 tok/s | 3,638.6 tok/s | 73.1 tok/s |
 
 The rates describe single-request throughput on this workstation. A same-build control using one gather launch per expert reached 3,590.1 and 3,646.4 tok/s on the shuffled input, so the two rounds give little evidence of a gain from grouping alone. A direct comparison with llama.cpp at this speed still needs a new run with matched inputs, table placement and file-cache conditions.
+
+## Qwen4 decode experiments
+
+These are paired development measurements on one RTX 3090 under Windows. The hardware matches the earlier tests. Each row compares two configurations **within the same experiment**. The checkpoints, builds, acceptance rates and output lengths differ across experiments. Do not add the speedups or compare them directly with the December 5 UD-Q4_K_M baseline.
+
+| Change | Baseline → candidate, decode tok/s | Paired runs | Observed result |
+| --- | ---: | ---: | --- |
+| IQ sign handling plus two-pass Q6_K head | 206.5 → 216.1 | 10 | Mean paired gain 4.65% ± 0.17 percentage points SE |
+| Grouped router with compact top-k selection | 223.6 → 229.0 | 8 | Mean paired gain 2.38% ± 0.15 percentage points SE |
+| Resident three-bit Trellis, CPU → GPU planning | 93.4 → 128.8 | 4 | Pooled throughput rose 37.8% |
+| Resident three-bit Trellis, two-word code reader | 124.4 → 133.1 | 6 | Pooled throughput rose 7.04% |
+
+**Method.** Warm each process first. Alternate the arm order across repetitions. Each measured repetition used two greedy and two sampled requests with up to 256 generated tokens each. Pool generated tokens over decode time. Compare output IDs, draft acceptance, expert placement and early stops within each pair. The paired estimates use the percentage change in each matched repetition. The tables report aggregate data. The original inputs and weight packs are separate from the source.
+
+**Native experts.** The sign and head test kept all output IDs and 62.82% draft acceptance across four arms. With just the faster sign operation it reached 210.1 tok/s. With just the split head it reached 211.8 tok/s. The head required another 403.6 MiB. The combined gain remained 4.65% on the seven repetitions with outside load below 15% for every arm. The router comparison used a prepared IQ3_XXS target with the split head enabled in both arms. The new router won all eight repetitions with unchanged IDs and 62.82% acceptance. These results do not imply identical peak memory.
+
+To test these choices on the same build, restart between arms and hold the model, prepared draft directory, context, KV type, sampling, seed and cache layout fixed.
+
+| Test | Control | Candidate |
+| --- | --- | --- |
+| Sign step and head | `STRATA_IQ_FAST_SIGN=0`, `QE_HEAD_SPLIT=0` | `STRATA_IQ_FAST_SIGN=1`, `QE_HEAD_SPLIT=1` |
+| Router | `QE_ROUTER_GROUP=0`, `QE_ROUTER_SELECT=native` | `QE_ROUTER_GROUP=1`, `QE_ROUTER_SELECT=compact` |
+| Resident Trellis | `QE_TRELLIS_FAST=0` | `QE_TRELLIS_FAST=1` |
+
+**Trellis.** Both experiments used three-bit experts in layers 2 through 39 with all 10,240 experts in VRAM. Within each comparison IDs matched and draft acceptance stayed at 60.8%. The planner run had no external load threshold. One sampled request ended early in both Trellis arms. The native arm in that run reached 228.6 tok/s with different expert weights and 4,096 output tokens compared with 3,868 for Trellis. Moving planning to the GPU helped substantially, but native expert decoding remained faster. The two-word reader comparison used separate builds. Profiling attributed about 1.07 ms less per verification window to the product kernels, with little change in planning time. The throughput rows use unprofiled runs.
+
+**Choosing the drafter.** On an earlier all-resident IQ3_XXS build, replacing the embedded MTP layer with the December 7 draft at `--spec 3` raised median sampled throughput from 167.9 to 174.5 tok/s on prose and from 200.0 to 213.3 on code. The three runs used seed 7. Generated text hashes matched plain decoding on those inputs. A later test of a cumulative acceptance threshold reduced sampled throughput on both workloads at that width. A higher acceptance rate alone is a poor way to select a drafter.
+
+**Keeping CUDA graphs.** Re-selecting an already active adapter reduced uncaptured steps from 15 to 4 on the native test and from 13 to 1 on the Trellis test. All 14 served replies matched. The timing ranges overlapped and the load criterion failed, so the evidence supports fewer recaptures without establishing a throughput gain.

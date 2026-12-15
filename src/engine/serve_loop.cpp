@@ -1,8 +1,13 @@
 #include "engine/serve_loop.hpp"
+#include "engine/telemetry.hpp"
+
+#include "engine/hang_watch.hpp"
 
 #include <chrono>
 #include <exception>
 #include <cstdio>
+#include <cstdlib>
+#include <fcntl.h>
 #include <thread>
 
 #if defined(_WIN32)
@@ -40,7 +45,10 @@ void LineQueue::push_eof() {
 
 bool LineQueue::pop(std::string& line) {
     std::unique_lock<std::mutex> lk(mu_);
+    hang::set_idle(true);   // waiting for a request is not a hang
     cv_.wait(lk, [&] { return !lines_.empty() || eof_; });
+    hang::set_idle(false);
+    hang::set_phase("serving a request");
     if (lines_.empty()) return false;
     running_ = lines_.front().first;
     line = std::move(lines_.front().second);
@@ -55,14 +63,25 @@ void LineQueue::begin_request() {
 }
 
 void start_stdin_reader(LineQueue& q) {
-    std::thread([&q] {
+    // QE_SERVE_INPUT=<file>: read the commands from that file instead of stdin (diagnostics: Nsight Systems does not
+    // pass stdin on to the profiled process, so a decode trace needs its GEN lines from a file). EOF ends the serve.
+    int fd = 0;
+    if (const char* f = std::getenv("QE_SERVE_INPUT"); f != nullptr && f[0] != '\0') {
+#if defined(_WIN32)
+        fd = _open(f, _O_RDONLY | _O_BINARY);
+#else
+        fd = ::open(f, O_RDONLY);
+#endif
+        if (fd < 0) { std::fprintf(stderr, "QE_SERVE_INPUT: cannot open %s\n", f); fd = 0; }
+    }
+    std::thread([&q, fd] {
         std::string buf;
         char chunk[65536];
         for (;;) {
 #if defined(_WIN32)
-            const int n = _read(0, chunk, (unsigned) sizeof chunk);
+            const int n = _read(fd, chunk, (unsigned) sizeof chunk);
 #else
-            const ssize_t n = ::read(0, chunk, sizeof chunk);
+            const ssize_t n = ::read(fd, chunk, sizeof chunk);
             if (n < 0 && errno == EINTR) continue;
 #endif
             if (n <= 0) break;
@@ -93,8 +112,18 @@ static GenOutcome guarded(F&& f) {
     }
 }
 
-int run_serve(Backend& backend, const LoopOptions& opt, LineQueue& in, const LineOut& out) {
-    out(protocol::info_line(backend.info()));
+int run_serve(Backend& backend, const LoopOptions& opt, LineQueue& in, const LineOut& raw_out) {
+    // Istos Monitor and the journal (engine/telemetry.hpp; no-ops unless the serve started them): every T line counts
+    // one generated token
+    const LineOut out = [&raw_out](const std::string& l) {
+        if (l.size() > 2 && l[0] == 'T' && l[1] == ' ') telemetry::token();
+        raw_out(l);
+        hang::note_output();
+    };
+    const protocol::InfoFields info = backend.info();
+    telemetry::set_extra([&backend] { return backend.status_json(); });
+    telemetry::ready(info);
+    out(protocol::info_line(info));
     out(protocol::ready_line(opt.max_context));
     std::string line;
     while (in.pop(line)) {
@@ -111,9 +140,12 @@ int run_serve(Backend& backend, const LoopOptions& opt, LineQueue& in, const Lin
                                            : c.error));
                 continue;
             case CommandKind::Pin: {
-                // placement never changes between requests in this engine yet, so both states are already true
+                // PIN 0 is always true; PIN 1 only when the backend's placement cannot change between requests
                 const bool on = c.raw == "PIN 1";
                 if (c.raw != "PIN 1" && c.raw != "PIN 0") out(protocol::err_line("expected: PIN 0|1"));
+                else if (on && !backend.placement_fixed())
+                    out(protocol::err_line("PIN 1: the expert placement adapts between requests in this engine "
+                                           "(--adapt-every, QE_LOOKAHEAD or QE_TRELLIS_LRU); it is not pinned"));
                 else out(std::string("PIN ") + (on ? "1" : "0") + "\n");
                 continue;
             }
@@ -139,8 +171,11 @@ int run_serve(Backend& backend, const LoopOptions& opt, LineQueue& in, const Lin
                 for (int64_t t : c.score.ids) bad = bad || t < 0 || t >= backend.n_vocab();
                 if (bad) { out(protocol::err_line("a token id is outside the vocabulary")); continue; }
                 const auto t0 = std::chrono::steady_clock::now();
+                telemetry::request_begin("score", n, 0);
                 GenOutcome r = guarded([&] { return backend.score(c.score, out, in.stop_flag()); });
                 const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                if (r.kind == GenOutcome::Kind::Done) telemetry::request_done(r.done, ms);
+                else telemetry::request_failed(r.kind == GenOutcome::Kind::Fatal, r.error);
                 if (r.kind == GenOutcome::Kind::Done) {
                     char b[160];
                     std::snprintf(b, sizeof b, "DONE score %lld %lld %.1f %s\n", (long long) r.done.generated, (long long) n, ms,
@@ -172,17 +207,28 @@ int run_serve(Backend& backend, const LoopOptions& opt, LineQueue& in, const Lin
         }
         in.begin_request();   // a STOP from before this request is stale; one aimed at it while queued applies
         if (!c.error.empty()) { out(protocol::err_line(c.error)); continue; }
+        // Reject before activating an adapter or relabeling its cached prefix.
+        if (opt.dflash2 && protocol::invalid_dflash_threshold(c.gen)) {
+            out(protocol::err_line("spec_min_p applies only to MTP, use zero with --dflash2"));
+            continue;
+        }
         const std::string why = protocol::validate_gen(c.gen, opt.max_context, backend.n_vocab(), opt.vision);
         if (!why.empty()) { out(protocol::err_line(why)); continue; }
+        const auto t0 = std::chrono::steady_clock::now();
+        telemetry::request_begin("gen", (int64_t) c.gen.ids.size(), c.gen.max_new);
         GenOutcome r = guarded([&] { return backend.generate(c.gen, out, in.stop_flag()); });
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         switch (r.kind) {
             case GenOutcome::Kind::Done:
+                telemetry::request_done(r.done, ms);
                 out(protocol::done_line(r.done));
                 break;
             case GenOutcome::Kind::Refused:
+                telemetry::request_failed(false, r.error);
                 out(protocol::err_line(r.error));
                 break;
             case GenOutcome::Kind::Fatal:
+                telemetry::request_failed(true, r.error);
                 out(protocol::err_line(r.error));
                 return 1;
         }

@@ -20,7 +20,11 @@ endif()
 find_package(Git QUIET)
 if(GIT_FOUND)
   execute_process(COMMAND "${GIT_EXECUTABLE}" -C "${QE_GGML_DIR}" rev-parse HEAD
-                  OUTPUT_VARIABLE _qe_ggml_head OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+                  OUTPUT_VARIABLE _qe_ggml_head OUTPUT_STRIP_TRAILING_WHITESPACE
+                  RESULT_VARIABLE _qe_git_result ERROR_VARIABLE _qe_git_error)
+  if(NOT _qe_git_result STREQUAL "0")
+    message(FATAL_ERROR "Cannot verify QE_GGML_DIR revision (${_qe_git_result}) ${_qe_git_error}")
+  endif()
   if(NOT _qe_ggml_head STREQUAL QE_GGML_COMMIT)
     message(FATAL_ERROR "QE_GGML_DIR is at '${_qe_ggml_head}', expected ${QE_GGML_COMMIT} (Strata's pinned commit)")
   endif()

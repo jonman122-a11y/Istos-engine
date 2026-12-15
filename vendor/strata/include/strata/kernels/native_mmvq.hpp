@@ -1,6 +1,6 @@
 // Vendored from Strata (MIT licence), speed-v2 tree 78c1fda0, path include/strata/kernels/native_mmvq.hpp.
 // Copyright (c) 2026 Niko1221 and the Strata contributors. Full notice: vendor/strata/LICENSE.
-// Unmodified except for this note.
+// Modified by Istos Engine since vendoring (git log -- this file): grouped Q8_0 matvecs, the QE_Q8_WARP one-column kernels and exact launch fusions.
 #pragma once
 
 #include <cstddef>
@@ -40,6 +40,10 @@ bool native_mmvq_multi_exact();
 // not reconstruct that sum from the quantized integers.
 void native_quantize_q8_1(const float* x, void* x_q8_1, int n_in, int ncols,
                           void* stream);
+
+// native_qsa_gate_apply then native_quantize_q8_1 of its output, in one launch (bitwise the two)
+void native_qsa_gate_quantize_q8_1(const float* attn, const float* q_full, float* output, void* x_q8_1, int n_head,
+                                   int head_dim, void* stream);
 
 void native_swiglu_quantize_q8_1(const float* gate, const float* up, void* x_q8_1,
                                  int n_in, int ncols, void* stream);
@@ -95,6 +99,21 @@ void native_q5_0_f32(const void* weights, const float* x, void* scratch_q8_1,
 
 void native_q8_0_mmvq(const void* weights, const void* x_q8_1, float* y,
                        int n_in, int n_out, int ncols, void* stream);
+
+/// Istos (QE_Q8_WARP=<form> routes native_q8_0_mmvq's one-column calls here): Q8_0 kernels with 16-byte weight
+/// reads, form 1 one warp per row, form 2 one block per row; both bitwise
+/// equal to the default one. This entry always takes it when it can; false (nothing launched): n_in not a
+/// multiple of 1,024, weights not 16-byte aligned, or the activation too large for shared memory.
+bool native_q8_0_warp_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, void* stream,
+                           int form);
+
+/// Istos: up to kQ8GroupMax Q8_0 one-column matvecs that read the same q8_1 activation (n_in values, n_in >= 1,024),
+/// in one launch; each output bitwise equal to its own native_q8_0_mmvq call. false (nothing launched): unsupported
+/// shape or count. native_q8_0_group_enabled(): QE_Q8_GROUP (default on; 0 = separate calls).
+constexpr int kQ8GroupMax = 4;
+struct NativeQ8Mat { const void* weights; float* y; int n_out; };
+bool native_q8_0_group_enabled();
+bool native_q8_0_mmvq_group(const NativeQ8Mat* mats, int count, const void* x_q8_1, int n_in, void* stream);
 
 /// STRATA_Q8_PACKED=1 (opt-in): a lossless load-time repack of a Q8_0 matrix into a qs plane (n_out x n_in int8)
 /// followed by a d plane (n_out x n_in / 32 fp16), the same bytes (34 per 32 values). A registered matrix's

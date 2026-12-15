@@ -14,7 +14,7 @@
 // (gate and up in one launch, then down), with the tokens split into two runs and the hidden rows written in reverse
 // token order, so run rebasing and non-identity x_row/out_row are exercised. A table equal to the 3INST code is
 // marked computed, so it takes the computed path (the multi launches are always the two-word kernels now; the engine's
-// QE_TRELLIS_TWOWORD and QE_TRELLIS_COMPUTED switches are parked: parked/QE_TRELLIS_TWOWORD.patch, ..._COMPUTED.patch). The kernels promise the
+// QE_TRELLIS_TWOWORD and QE_TRELLIS_COMPUTED switches were retired). The kernels promise the
 // same bits as the staged kernel: tests/parity/trellis_parity.py --variants runs this command under each variant and
 // compares the written rows byte for byte (Zeus review 01, K3).
 #include <cstdlib>
@@ -32,6 +32,7 @@
 #include "model/trellis_gemm.hpp"
 #include "model/fp8_expert.hpp"
 #include "model/trellis_pack.hpp"
+#include "strata/core/geometry.hpp"
 
 namespace qe {
 
@@ -42,7 +43,9 @@ int trellis_check_command(const std::vector<std::string>& args) {
     std::vector<int> experts;
     bool gemm = false;   // --gemm: the batched prompt path's grouped product (model/trellis_gemm.hpp) instead
     bool multi = false;  // --multi: the decode path through trellis_mv_multi (see above)
-    const int64_t N = 2560, FF = 640, NE = 512;   // this model's expert shapes
+    // this build's expert shapes: Flash-Next 2560 / 640 / 512 experts, Qwen4-35B-A3B 2048 / 512 / 256
+    const auto& geo = strata::core::kCompiledGeometry;
+    const int64_t N = geo.n_embd, FF = geo.n_ff, NE = geo.n_expert;
     for (size_t i = 0; i < args.size(); ++i) {
         const std::string& a = args[i];
         auto val = [&]() -> std::string { return i + 1 < args.size() ? args[++i] : std::string(); };

@@ -41,6 +41,14 @@ public:
     // One SCORE: emits the SC rows (and heartbeat lines) through `out`; never prints DONE itself. Done carries
     // rows in done.generated and the id count in done.prompt_tokens; finish Cancel after a STOP.
     // The default refuses, for a backend without scoring.
+    // The backend's own numbers for Istos Monitor and the journal, as one JSON object (e.g. the expert cache's
+    // hits and misses), or "" for none. Called on the serve thread, between and during requests. Numbers only.
+    virtual std::string status_json() const { return {}; }
+    // Whether the expert placement stays the same between requests. PIN 1 is acknowledged only then; an adapting
+    // cache answers ERR instead (Nyx review 01, finding 2: PIN used to be acknowledged without asking). Default: not
+    // fixed, so only a backend that states the guarantee acknowledges PIN 1 (Nyx review 03: native DeepSeek, which can
+    // replace slots, inherited "fixed").
+    virtual bool placement_fixed() const { return false; }
     virtual GenOutcome score(const protocol::ScoreRequest&, const LineOut&, const std::atomic<bool>&) {
         GenOutcome r;
         r.kind = GenOutcome::Kind::Refused;
@@ -83,6 +91,7 @@ struct LoopOptions {
     bool vision = false;
     int adapter_slots = 0;
     bool score_capture = false;
+    bool dflash2 = false;
 };
 
 // Prints INFO and READY, then serves until QUIT or EOF (return 0) or a fatal error (return 1).

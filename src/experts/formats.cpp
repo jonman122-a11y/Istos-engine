@@ -6,7 +6,7 @@ namespace qe {
 namespace {
 
 // Block geometry from ggml (GGML_QUANT_SIZES) and Strata's block_q2_0 (64 values, 18 bytes).
-constexpr std::array<FormatInfo, 13> kFormats{{
+constexpr std::array<FormatInfo, 16> kFormats{{
     {TypeId::F32, "F32", 1, 4, true},
     {TypeId::F16, "F16", 1, 2, true},
     {TypeId::BF16, "BF16", 1, 2, true},
@@ -20,6 +20,9 @@ constexpr std::array<FormatInfo, 13> kFormats{{
     {TypeId::IQ2_S, "IQ2_S", 256, 82, true},
     {TypeId::IQ4_XS, "IQ4_XS", 256, 136, true},
     {TypeId::Q2_0, "Q2_0", 64, 18, true},
+    {TypeId::IQ2_XXS, "IQ2_XXS", 256, 66, true},
+    {TypeId::IQ2_XS, "IQ2_XS", 256, 74, true},
+    {TypeId::IQ1_M, "IQ1_M", 256, 56, true},
 }};
 
 }  // namespace

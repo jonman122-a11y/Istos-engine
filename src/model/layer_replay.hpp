@@ -33,6 +33,7 @@ struct ReplayConfig {
     bool full_model = false;                 // also the embedding, the layer-1 PLE and the output head (all layers)
     std::string ple_gguf;                    // --ple-gguf (full model)
     std::string mtp_dir;                     // --mtp: the draft layer's runtime files (full model); empty: no drafts
+    std::string dflash2_dir;                 // --dflash2: optional Qwen4 block drafter, mutually exclusive with MTP
     int mtp_max_t = 4;                       // the largest drafted window (--spec)
     int pool_workers = 0;                    // --pool-workers: the CPU expert pool's workers (0: every physical core but one)
 
@@ -148,10 +149,6 @@ public:
     // set_defer_commit(true): then the caller decides how many rows to keep (drafted rows that were rejected are
     // not). step_window() callers commit after the window's last layer.
     bool commit(int n_keep, std::string& err);
-    // The MTP draft layer (ReplayConfig::mtp_dir). Both read the final residual rows of the last forward_window.
-    // mtp_prefill: a prompt window's T cells from cell0, next_tokens[t] = the token at cell0 + t + 1.
-    // mtp_draft: after a decode window at p whose first a + 1 rows were kept (tokens[t] = the pick at row t):
-    // up to max_steps drafts of the tokens after the pick at row a; n = the drafts made (see model/mtp_draft.hpp).
     // The batched prompt path: a chunk of T consecutive prompt tokens from position pos0 through every layer at
     // once (the engine's own scheduler on Strata's prompt kernels: FP16 matrix products for the dense parts, the
     // quantised expert products in groups; every routed expert on the GPU). It advances the same state the
@@ -166,15 +163,22 @@ public:
     // prompt_end frees the buffers and gives back what the read borrowed of the expert cache (QE_PROMPT_LOAN_MIB)
     bool prompt_end(std::string& err);
     bool prompt_chunk(const int32_t* tokens, const int32_t* next_tokens, int64_t pos0, int T, std::string& err);
-    bool mtp_ready() const;
+    bool draft_ready() const;
+    bool dflash2_ready() const;
+    // Catch up the MTP cells with final residuals and next tokens. DFlash2 consumes its five target taps in commit().
     bool mtp_prefill(int T, const int32_t* next_tokens, int64_t cell0, std::string& err);
-    bool mtp_draft(int T, const int32_t* tokens, int64_t p, int a, int max_steps, float min_p, int32_t* drafts,
-                   float* probs, int& n, std::string& err);
+    // Propose tokens after the last verified pick tokens[a] at p+a+1. Only MTP returns per-token probabilities.
+    bool propose_drafts(int T, const int32_t* tokens, int64_t p, int a, int max_steps, float min_p, int32_t* drafts,
+                        float* probs, int& n, std::string& err);
     void set_defer_commit(bool on);
     // set_head_picks(true): forward_window leaves the logits on the device (its logits argument is not written) and
     // keeps each row's greedy pick (ties to the lowest id, as argmax_rows / sample_tokens) and a non-finite flag:
     // head_pick(t), head_row_finite(t) after the window. The sampler (pick) still reads the device logits.
     bool set_head_picks(bool on, std::string& err);
+    // set_head_split(k) (QE_HEAD_SPLIT=1 or shadow; Hermes E2, head_split.hpp): decode windows of up to 3 rows with head
+    // picks on take the split head with cut k (1..20; 0 off). Set it only when the picks need nothing beyond each row's
+    // top k: greedy (k 1), or a top-k sampler with no penalties, bias or min-p. Turning it off prints the shadow counts.
+    void set_head_split(int k);
     int32_t head_pick(int t) const;
     bool head_row_finite(int t) const;
     // QE_PROFILE=1: host time per phase since the last call (empty when profiling is off). QE_PROFILE=2 also
@@ -193,8 +197,19 @@ public:
     // QE_DEV_SAMPLE: pick(t) for every row t < T of the head's last window in ONE sampler launch and one read-back. Row t
     // draws with counter spec.counter + t (the sampler adds the row) and the penalty history `history` followed by
     // window[0..t], exactly the per-row calls' (counter p + t, history up to and including window[t]).
+    // wait == false: the picks stay on the device (fused_tail reads them); out is not written, nothing waits.
     bool pick_rows(int T, const PickSpec& spec, const std::vector<int32_t>& history, const int32_t* window, int32_t* out,
-                   std::string& err);
+                   std::string& err, bool wait = true);
+    // Device-side acceptance (Athena's engine kernel comparison #1; QE_DEV_ACCEPT=1). set_defer_head_wait(true): a
+    // window run as the full-window graph (window_full()) returns without waiting for the head. fused_tail then
+    // queues, behind it, the accept count from the window's tokens and the picks (the head's greedy picks, or
+    // pick_rows(wait = false)'s), the commit of the kept rows, and the MTP round and chain on the device's values;
+    // fused_tail_read waits ONCE and returns a, the picks and the drafts. The same commit and drafts as the host
+    // path (commit(a + 1), propose_drafts); the draft round's catch-up spans all T rows (see MtpDraft::draft_dev).
+    void set_defer_head_wait(bool on);
+    bool window_full() const;
+    bool fused_tail(int T, bool sampled, int eos0, int eos1, int limit, int max_steps, std::string& err);
+    bool fused_tail_read(int& a, int32_t* picks, int32_t* drafts, float* probs, int& n, std::string& err);
     // How many routed entries each device computed so far (for the run log).
     std::string expert_counts() const;
 
@@ -203,9 +218,12 @@ private:
     bool front(int layer, const float* in, int64_t pos, float* hx, int32_t* hid, std::string& err, int phase = 0,
                int pend_t = 0);
     bool attn_window(int layer, int n, int64_t pos0, std::string& err, bool input_q8_ready = false);
-    bool embed_window(const int32_t* tokens, int T, std::string& err, const float* const* embd_rows);
-    bool ple_window(const int32_t* tokens, uint32_t* rows, int T, std::string& err);
-    bool head_window(int T, float* logits, std::string& err);
+    // part: 1 the host side (uploads from host memory, host bookkeeping, the head's wait), 2 the device launches
+    // (capturable), 3 both in the original order. forward_window's full-window graph runs part 1 before its launch
+    // and captures part 2.
+    bool embed_window(const int32_t* tokens, int T, std::string& err, const float* const* embd_rows, int part = 3);
+    bool ple_window(const int32_t* tokens, uint32_t* rows, int T, std::string& err, int part = 3);
+    bool head_window(int T, float* logits, std::string& err, int part = 3);
     void decide(int layer, const int32_t* hid, int T, int* kind);
     bool cpu_rows(int layer, const int32_t* hid, const int* kind, const float* xs, int T, float* rows, std::string& err);
     // a trellis layer's CPU rows (experts/trellis_cpu.hpp), the GPU trellis kernel's arithmetic on the engine's pool

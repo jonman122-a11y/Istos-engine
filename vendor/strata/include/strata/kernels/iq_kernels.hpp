@@ -1,6 +1,6 @@
 // Vendored from Strata (MIT licence), speed-v2 tree 78c1fda0, path include/strata/kernels/iq_kernels.hpp.
 // Copyright (c) 2026 Niko1221 and the Strata contributors. Full notice: vendor/strata/LICENSE.
-// Unmodified except for this note.
+// Modified by Istos Engine since vendoring (git log -- this file): the fast sign step for the i-quant expert kernels.
 // include/strata/kernels/iq_kernels.hpp - the i-quant formats (IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S,
 // IQ4_NL) and Q2_0 on the GPU for the IQ2_XS / IQ3_XXS model files, and Q4_K / Q5_K / Q5_1 / Q8_0 for Unsloth's
 // UD-Q4_K_XL (gate/up Q4_K or Q5_K, down Q5_1 or Q8_0, a Q8_0 embedding).
@@ -91,5 +91,10 @@ void native_expert_set_mode(int mode, int phase);
 /// bitwise the same results.  Set before graph capture; captured graphs keep the kernels they captured.
 void iq_set_old_kernels(bool old);
 bool iq_old_kernels();
+/// Istos: the grouped expert kernels' sign step for IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS and IQ3_S without byte-SIMD
+/// emulation (STRATA_IQ_FAST_SIGN, on unless =0 at startup), bitwise the same results as the old step. Set before
+/// graph capture; captured graphs keep the kernels they captured.
+void iq_set_fast_sign(bool on);
+bool iq_fast_sign();
 
 }  // namespace strata::kernels

@@ -1,6 +1,6 @@
 // Vendored from Strata (MIT licence), speed-v2 tree 78c1fda0, path include/strata/kernels/native_moe.hpp.
 // Copyright (c) 2026 Niko1221 and the Strata contributors. Full notice: vendor/strata/LICENSE.
-// Unmodified except for this note.
+// Modified by Istos Engine since vendoring (git log -- this file): exact launch fusions for the Qwen4 area.
 #pragma once
 #include <cstdint>
 
@@ -34,6 +34,10 @@ void native_moe_combine_multi_hits(const float* hits, const float* weights, cons
                                    int64_t n_embd, int64_t k, int n_tok, void* stream);
 /// S26 STRATA_LFUSE: the same with `shared` unscaled and shared_gate[t] the shared expert's raw gate logit: the
 /// row is scaled by sigmoid(shared_gate[t]) here, bitwise what shared_expert_multi's sigmoid + scale gave.
+/// native_moe_combine_multi with the shared row scaled by sigmoid(shared_gate[token]) here (bitwise the scale
+/// launch then the combine)
+void native_moe_combine_multi_gated(const float* parts, const float* weights, const float* shared, const float* shared_gate,
+                                    float* output, int64_t n_embd, int64_t k, int n_tok, void* stream);
 void native_moe_combine_multi_hits_gated(const float* hits, const float* weights, const float* shared,
                                          const float* shared_gate, float* output, int64_t n_embd, int64_t k, int n_tok,
                                          void* stream);

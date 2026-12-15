@@ -26,23 +26,27 @@ std::string fixture_dir(const char* variable) {
 }
 
 // A stacked file as trellis_format.create_experts lays it out.
+// codec: nullptr (the trellis code) or a codec name for the header; with one the table is zero, as
+// trellis_format.create_experts writes an int8-row file
 std::string write_stacked(const char* name, int experts, int rows, int cols, int k, std::vector<uint16_t>& lut,
-                          std::vector<uint16_t>& scale, std::vector<uint32_t>& words, uint32_t seed) {
+                          std::vector<uint16_t>& scale, std::vector<uint32_t>& words, uint32_t seed,
+                          const char* codec = nullptr) {
     const int tiles = (rows / 16) * (cols / 16);
     std::mt19937 rng(seed);
     lut.resize(4096);
-    for (auto& v : lut) v = float_to_fp16(std::normal_distribution<float>(0.f, 1.f)(rng));
+    for (auto& v : lut) v = codec ? (uint16_t) 0 : float_to_fp16(std::normal_distribution<float>(0.f, 1.f)(rng));
     scale.resize((size_t) experts * rows);
     for (auto& v : scale) v = float_to_fp16(0.01f + 0.05f * (float) (rng() % 100) / 100.f);
     words.resize((size_t) experts * tiles * 8 * k);
     for (auto& v : words) v = rng();
     auto align = [](size_t n) { return (n + 63) / 64 * 64; };
     auto header = [&](size_t lo, size_t so, size_t wo, size_t fb) {
-        char b[512];
+        char b[640];
         std::snprintf(b, sizeof b,
                       "{\"format\": \"qtrl1-experts\", \"version\": 1, \"experts\": %d, \"rows\": %d, \"cols\": %d, \"k\": %d, "
                       "\"l_state\": 12, \"tile\": 16, \"tiles\": %d, \"extra\": {}, \"lut_offset\": %zu, \"scale_offset\": %zu, "
-                      "\"words_offset\": %zu, \"file_bytes\": %zu}", experts, rows, cols, k, tiles, lo, so, wo, fb);
+                      "\"words_offset\": %zu, \"file_bytes\": %zu%s%s%s}", experts, rows, cols, k, tiles, lo, so, wo, fb,
+                      codec ? ", \"codec\": \"" : "", codec ? codec : "", codec ? "\"" : "");
         return std::string(b);
     };
     const size_t lo = align(12 + header(0, 0, 0, 0).size() + 64), so = align(lo + 8192), wo = align(so + scale.size() * 2),
@@ -134,6 +138,87 @@ TEST(trellis_reader_and_decode_follow_the_format) {
     }
     std::string err;
     CHECK(TrellisFile::open("no-such-file.qtrl1e", err) == nullptr);
+}
+
+// Codec int8-row (k 8): the reader and the reference decode, byte p of a tile being the int8 weight at position p.
+TEST(trellis_int8_row_reader_and_decode) {
+    std::vector<uint16_t> lut, scale;
+    std::vector<uint32_t> words;
+    const int E = 3, rows = 32, cols = 48, tiles = 6;
+    const std::string path = write_stacked("qe_trellis_int8.qtrl1e", E, rows, cols, 8, lut, scale, words, 808u, "int8-row");
+    std::string err;
+    {
+        auto f = TrellisFile::open(path, err);
+        CHECK(f != nullptr);
+        if (!f) { std::printf("  %s\n", err.c_str()); return; }
+        CHECK(f->k() == kInt8K && f->int8() && !f->fp8() && f->experts() == E && f->tiles() == tiles);
+        CHECK(f->segment_bytes() == (size_t) rows * 2 + (size_t) tiles * 256);
+        std::vector<uint8_t> seg(f->segment_bytes());
+        f->copy_segment(2, seg.data());
+        const auto* sym = reinterpret_cast<const int8_t*>(words.data() + (size_t) 2 * tiles * 64);
+        bool same = true;
+        for (int r = 0; r < rows; ++r)
+            for (int c = 0; c < cols; ++c) {
+                const int t = (r / 16) * (cols / 16) + c / 16, p = (r % 16) * 16 + c % 16;
+                const float want = (float) sym[(size_t) t * 256 + (size_t) p] * fp16_to_float(scale[(size_t) 2 * rows + (size_t) r]);
+                same = same && trellis_weight(seg.data(), f->lut(), rows, cols, kInt8K, r, c) == want;
+            }
+        CHECK(same);
+    }
+    std::filesystem::remove(path);
+}
+
+// k 8 needs the codec, the codec needs k 8, and an unknown codec is refused.
+TEST(trellis_int8_row_codec_rules) {
+    std::vector<uint16_t> lut, scale;
+    std::vector<uint32_t> words;
+    struct Case { int k; const char* codec; const char* why; };
+    const Case cases[] = {{8, nullptr, "k = 8 needs codec int8-row"}, {3, "int8-row", "codec int8-row needs k = 8"},
+                          {8, "int8-col", "unknown codec"}};
+    for (const Case& c : cases) {
+        const std::string path = write_stacked("qe_trellis_codec.qtrl1e", 2, 16, 32, c.k, lut, scale, words, 9u, c.codec);
+        std::string err;
+        CHECK(TrellisFile::open(path, err) == nullptr);
+        CHECK(err.find(c.why) != std::string::npos);
+        if (err.find(c.why) == std::string::npos) std::printf("  k %d: %s\n", c.k, err.c_str());
+        std::filesystem::remove(path);
+    }
+}
+
+// The CPU routine at k 8 against a double-precision product of the reference weights.
+TEST(trellis_cpu_routine_int8_row) {
+    std::vector<uint16_t> lut, scale;
+    std::vector<uint32_t> words;
+    const int E = 2, rows = 48, cols = 64, T = 5;
+    const std::string path = write_stacked("qe_trellis_int8_cpu.qtrl1e", E, rows, cols, 8, lut, scale, words, 4242u, "int8-row");
+    std::string err;
+    {
+        auto f = TrellisFile::open(path, err);
+        CHECK(f != nullptr);
+        if (!f) { std::printf("  %s\n", err.c_str()); return; }
+        std::vector<uint8_t> seg(f->segment_bytes());
+        f->copy_segment(1, seg.data());
+        const qe::experts::TrellisProj p{reinterpret_cast<const uint16_t*>(seg.data()),
+                                         reinterpret_cast<const uint32_t*>(seg.data() + TrellisFile::words_offset(rows)), rows, cols, kInt8K};
+        std::vector<float> x((size_t) T * cols), y((size_t) T * rows, 0.f);
+        uint32_t s = 99u;
+        for (float& v : x) { s = s * 1664525u + 1013904223u; v = ((float) (s >> 8) / 16777216.0f - 0.5f) * 4.0f; }
+        qe::experts::trellis_proj_rows(p, nullptr, x.data(), T, cols, y.data(), rows, 0, rows);
+        double num = 0, den = 0;
+        for (int tk = 0; tk < T; ++tk)
+            for (int r = 0; r < rows; ++r) {
+                double ref = 0;
+                for (int c = 0; c < cols; ++c)
+                    ref += (double) trellis_weight(seg.data(), f->lut(), rows, cols, kInt8K, r, c) * x[(size_t) tk * cols + (size_t) c];
+                const double e = y[(size_t) tk * rows + (size_t) r] - ref;
+                num += e * e;
+                den += ref * ref;
+            }
+        const double rel = std::sqrt(num / std::max(den, 1e-30));
+        std::printf("  int8-row CPU routine, %d tokens: relative L2 %.2e\n", T, rel);
+        CHECK(rel < 1e-5);
+    }
+    std::filesystem::remove(path);
 }
 
 TEST(trellis_layer_of_the_requantisation_run) {

@@ -1,6 +1,6 @@
 // Vendored from Strata (MIT licence), speed-v2 tree 78c1fda0, path src/kernels/cuda/shared_expert.cu.
 // Copyright (c) 2026 Niko1221 and the Strata contributors. Full notice: vendor/strata/LICENSE.
-// Unmodified except for this note.
+// Istos changes include skipping redundant residual writes and fusing shared expert operations.
 // src/kernels/cuda/shared_expert.cu - P2.S2: the shared expert.
 //
 // `ref/moe.py::shared_expert`, transcribed:
@@ -227,9 +227,17 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
         native_quantize_q8_1(x, nw.q8_1, (int) n_embd, n_tok, stream);
         x_q8_1 = nw.q8_1;
     }
-    // S26 STRATA_LFUSE (gate_deferred): gate and up in one launch where the pair applies (bitwise the two calls)
+    // S26 STRATA_LFUSE (gate_deferred): gate and up in one launch where the pair applies (bitwise the two calls).
+    // Istos: one token takes the Q8_0 group launch (Ares review 62's kernel, bitwise the one-column calls; the same
+    // switches as layer_replay's mm_group: QE_Q8_GROUP on, STRATA_Q8_PACKED off)
+    auto pair1 = [&]() -> bool {
+        if (n_tok != 1 || nw.gate_type != 8 || nw.up_type != 8 || !native_q8_0_group_enabled() || native_q8_0_packed_enabled())
+            return false;
+        const NativeQ8Mat mats[2] = {{nw.gate_data, gate, (int) n_ff}, {nw.up_data, up, (int) n_ff}};
+        return native_q8_0_mmvq_group(mats, 2, x_q8_1, (int) n_embd, stream);
+    };
     if (!(pair && nw.gate_type == nw.up_type &&
-          native_mmvq_pair(nw.gate_type, nw.gate_data, nw.up_data, x_q8_1, gate, up, (int) n_embd, (int) n_ff, n_tok, stream))) {
+          (pair1() || native_mmvq_pair(nw.gate_type, nw.gate_data, nw.up_data, x_q8_1, gate, up, (int) n_embd, (int) n_ff, n_tok, stream)))) {
         native_mmvq(nw.gate_type, nw.gate_data, x_q8_1, gate, (int) n_embd, (int) n_ff, n_tok, stream);
         native_mmvq(nw.up_type, nw.up_data, x_q8_1, up, (int) n_embd, (int) n_ff, n_tok, stream);
     }

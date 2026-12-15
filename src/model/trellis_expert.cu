@@ -194,6 +194,70 @@ __device__ __forceinline__ void trellis_mv_warp2(const __half* __restrict__ lut,
     }
 }
 
+// codec int8-row (k = 8; trellis_pack.hpp): the same warp layout, accumulation order and single writer as the trellis
+// warps above, but no code table: byte p of a tile is the int8 weight at position p, so lane l's eight weights (tile
+// row l / 2, columns (l % 2) * 8 .. + 7) are the eight bytes at r * 16 + c0, one 8-byte load. The row scale is applied
+// once at the end, as for the trellis code. seg_off: the staged path's segment offset (0 where the pointers are
+// already segment pointers).
+__device__ __forceinline__ void int8_mv_warp(long long gw, const unsigned long long* __restrict__ ent_blob,
+                                             const int32_t* __restrict__ run_start, int n_runs, uint64_t seg_off,
+                                             uint64_t words_off, const int32_t* __restrict__ x_row, const __half* __restrict__ x,
+                                             int64_t x_stride, const int32_t* __restrict__ out_row, float* __restrict__ out,
+                                             int64_t out_stride, int rows, int cols) {
+    const int lane = threadIdx.x & 31;
+    const int row_blocks = rows >> 4, col_blocks = cols >> 4;
+    if (gw >= (long long) row_blocks * n_runs) return;   // (warp-uniform: every lane of a warp shares gw)
+    const int q = (int) (gw / row_blocks), rb = (int) (gw % row_blocks);
+    const int e0 = run_start ? run_start[q] : q, e1 = run_start ? run_start[q + 1] : q + 1;
+    const int r = lane >> 1, c0 = (lane & 1) * 8;
+    const uint8_t* seg = reinterpret_cast<const uint8_t*>(ent_blob[e0]) + seg_off;
+    const float sc = __half2float(reinterpret_cast<const __half*>(seg)[rb * 16 + r]);
+    const uint8_t* tiles = seg + words_off;
+    for (int base = e0; base < e1; base += kRun) {
+        const int nt = min(kRun, e1 - base);
+        const __half* xr[kRun];
+        float acc[kRun];
+#pragma unroll
+        for (int t = 0; t < kRun; ++t) {
+            const int e = base + (t < nt ? t : 0);
+            xr[t] = x + (int64_t) (x_row ? x_row[e] : e) * x_stride;
+            acc[t] = 0.f;
+        }
+        for (int cb = 0; cb < col_blocks; ++cb) {
+            const uint2 wv = *reinterpret_cast<const uint2*>(tiles + (size_t(rb) * col_blocks + cb) * 256 + r * 16 + c0);
+            const int8_t* wq = reinterpret_cast<const int8_t*>(&wv);
+            float w[8];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) w[i] = (float) wq[i];
+#pragma unroll
+            for (int t = 0; t < kRun; ++t) {
+                if (t >= nt) break;
+                const uint4 xv = *reinterpret_cast<const uint4*>(xr[t] + cb * 16 + c0);   // 8 halves, 16-byte aligned
+                const __half* xh = reinterpret_cast<const __half*>(&xv);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) acc[t] += w[i] * __half2float(xh[i]);
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < kRun; ++t) {
+            if (t >= nt) break;
+            float vv = acc[t];
+            vv += __shfl_xor_sync(0xffffffffu, vv, 1);
+            const int e = base + t;
+            float* o = out + (int64_t) (out_row ? out_row[e] : e) * out_stride;
+            if ((lane & 1) == 0) o[rb * 16 + r] += vv * sc;
+        }
+    }
+}
+
+__global__ void int8_mv_kernel(const unsigned long long* __restrict__ ent_blob, const int32_t* __restrict__ run_start, int n_runs,
+                               uint64_t seg_off, uint64_t words_off, const int32_t* __restrict__ x_row,
+                               const __half* __restrict__ x, int64_t x_stride, const int32_t* __restrict__ out_row,
+                               float* __restrict__ out, int64_t out_stride, int rows, int cols) {
+    const long long gw = (long long) blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    int8_mv_warp(gw, ent_blob, run_start, n_runs, seg_off, words_off, x_row, x, x_stride, out_row, out, out_stride, rows, cols);
+}
+
 template <int K, bool COMP>
 __global__ void trellis_mv2_kernel(const unsigned long long* __restrict__ ent_blob, const int32_t* __restrict__ run_start, int n_runs,
                                    uint64_t words_off, const int32_t* __restrict__ x_row, const __half* __restrict__ x, int64_t x_stride,
@@ -246,7 +310,8 @@ void launch_mv(int k, const unsigned long long* ent_blob, const int32_t* run_sta
         case 2: trellis_mv_kernel<2><<<blocks, threads, 0, s>>>(ent_blob, run_start, n_runs, seg_off, words_off, x_row, x, x_stride, out_row, out, out_stride, lut, rows, cols); break;
         case 3: trellis_mv_kernel<3><<<blocks, threads, 0, s>>>(ent_blob, run_start, n_runs, seg_off, words_off, x_row, x, x_stride, out_row, out, out_stride, lut, rows, cols); break;
         case 4: trellis_mv_kernel<4><<<blocks, threads, 0, s>>>(ent_blob, run_start, n_runs, seg_off, words_off, x_row, x, x_stride, out_row, out, out_stride, lut, rows, cols); break;
-        default: throw std::runtime_error("trellis: bits per weight must be 1, 2, 3 or 4");
+        case 8: int8_mv_kernel<<<blocks, threads, 0, s>>>(ent_blob, run_start, n_runs, seg_off, words_off, x_row, x, x_stride, out_row, out, out_stride, rows, cols); break;
+        default: throw std::runtime_error("trellis: bits per weight must be 1, 2, 3, 4 or 8 (int8-row)");
     }
     check("product launch");
 }
@@ -273,7 +338,7 @@ __global__ void trellis_mv2_multi_kernel(const MultiArgs a) {
     int i = 0;
     while (i + 1 < a.n && bx >= a.block_start[i + 1]) ++i;
     const TrellisMvCall& c = a.c[i];
-    if (!c.computed) {   // (block-uniform: every thread of a block takes one call)
+    if (!c.computed && c.k != 8) {   // (block-uniform: every thread of a block takes one call; int8-row has no table)
         const __half* lut_g = (const __half*) c.lut;
         for (int j = threadIdx.x; j < 4096; j += blockDim.x) lut[j] = lut_g[j];
     }
@@ -289,6 +354,7 @@ __global__ void trellis_mv2_multi_kernel(const MultiArgs a) {
         case 2: { QE_TW(2) } break;
         case 3: { QE_TW(3) } break;
         case 4: { QE_TW(4) } break;
+        case 8: int8_mv_warp(gw, c.seg_ptr, c.run_start, c.n_runs, 0, words_off, c.x_row, x, c.x_stride, c.out_row, c.out, c.out_stride, c.rows, c.cols); break;
         default: break;
     }
 #undef QE_TW
@@ -307,6 +373,7 @@ __global__ void trellis_mv3_multi_kernel(const MultiArgs a) {
         case 2: trellis_mv_warp2<2, true>(nullptr, gw, c.seg_ptr, c.run_start, c.n_runs, words_off, c.x_row, x, c.x_stride, c.out_row, c.out, c.out_stride, c.rows, c.cols); break;
         case 3: trellis_mv_warp2<3, true>(nullptr, gw, c.seg_ptr, c.run_start, c.n_runs, words_off, c.x_row, x, c.x_stride, c.out_row, c.out, c.out_stride, c.rows, c.cols); break;
         case 4: trellis_mv_warp2<4, true>(nullptr, gw, c.seg_ptr, c.run_start, c.n_runs, words_off, c.x_row, x, c.x_stride, c.out_row, c.out, c.out_stride, c.rows, c.cols); break;
+        case 8: int8_mv_warp(gw, c.seg_ptr, c.run_start, c.n_runs, 0, words_off, c.x_row, x, c.x_stride, c.out_row, c.out, c.out_stride, c.rows, c.cols); break;
         default: break;
     }
 }
@@ -326,7 +393,8 @@ void launch_mv2(const TrellisMvCall& c, cudaStream_t s) {
         case 2: { QE_L2(2) } break;
         case 3: { QE_L2(3) } break;
         case 4: { QE_L2(4) } break;
-        default: throw std::runtime_error("trellis: bits per weight must be 1, 2, 3 or 4");
+        case 8: int8_mv_kernel<<<blocks, threads, 0, s>>>(c.seg_ptr, c.run_start, c.n_runs, 0, words_off, c.x_row, x, c.x_stride, c.out_row, c.out, c.out_stride, c.rows, c.cols); break;
+        default: throw std::runtime_error("trellis: bits per weight must be 1, 2, 3, 4 or 8 (int8-row)");
     }
 #undef QE_L2
     check("product launch (two-word)");
@@ -356,7 +424,7 @@ void trellis_mv_multi(const TrellisMvCall* calls, int n, void* stream) {
     for (int i = 0; i < n; ++i) {
         const TrellisMvCall& c = calls[i];
         if (c.n_runs <= 0) continue;
-        if (c.k < 1 || c.k > 4) throw std::runtime_error("trellis: bits per weight must be 1, 2, 3 or 4");
+        if ((c.k < 1 || c.k > 4) && c.k != 8) throw std::runtime_error("trellis: bits per weight must be 1, 2, 3, 4 or 8 (int8-row)");
         a.c[m] = c;
         a.block_start[m] = blocks;
         const long long warps = (long long) (c.rows / 16) * c.n_runs;
@@ -386,6 +454,166 @@ void trellis_swiglu(const float* g, const float* u, void* h16, int64_t n, void* 
     if (n <= 0) return;
     trellis_swiglu_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(g, u, (__half*) h16, n);
     check("swiglu launch");
+}
+
+// ---------------------------------------------------------------- QE_TRELLIS_FAST: the resident plan on the device
+
+namespace {
+constexpr int kDevCalls = 2 * kTrellisDevWidths;   // a pass: gate and up of every width, or down of every width
+struct DevPass {
+    TrellisMvCall c[kDevCalls];
+    int block_start[kDevCalls + 1];
+    int n;
+};
+constexpr int kDevThreads = 256;   // launch_mv's block: 8 warps
+constexpr int kDevWpb = kDevThreads / 32;
+size_t dev_header() { return (2 * sizeof(DevPass) + 15) & ~(size_t) 15; }
+size_t dev_slot(int cap) { return ((size_t) cap * 8 + (size_t) cap * 4 * 2 + (size_t) (cap + 1) * 4 + 15) & ~(size_t) 15; }
+}  // namespace
+
+size_t trellis_dev_bytes(int cap) { return dev_header() + (size_t) (3 * kTrellisDevWidths) * dev_slot(cap); }
+
+// A pass's calls with their arguments in device memory, as the planner wrote them. Each block finds its call, stages
+// that call's table, and runs the call's per-warp code with launch_mv's block shape. The reader is the two-word one
+// (trellis_mv_warp2, Ares review 24): the same codes, values, accumulation order and single writer as the staged
+// trellis_mv_warp that launch_mv runs, so the same bits, without a shared stage or two warp syncs per tile. On the
+// Flash pack it took the cached trellis kernels from 3.71 to 3.09 ms/token, outputs identical (78ce097, MEASURED).
+// The planner copies the host's call templates, which never set computed (trellis-check only): the table is looked up.
+// A block past the plan returns at once.
+__global__ void trellis_dev_kernel(const DevPass* __restrict__ ap) {
+    const DevPass& a = *ap;
+    const int bx = (int) blockIdx.x;
+    const int n = a.n;
+    if (n <= 0 || bx >= a.block_start[n]) return;   // (block-uniform)
+    int i = 0;
+    while (i + 1 < n && bx >= a.block_start[i + 1]) ++i;
+    const TrellisMvCall& c = a.c[i];
+    __shared__ __half lut[4096];
+    if (c.k != 8) {   // (block-uniform: every thread of a block takes one call; int8-row has no table)
+        const __half* lut_g = (const __half*) c.lut;
+        for (int j = threadIdx.x; j < 4096; j += blockDim.x) lut[j] = lut_g[j];
+    }
+    __syncthreads();
+    const long long gw = (long long) (bx - a.block_start[i]) * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    const uint64_t words_off = ((uint64_t) c.rows * 2 + 15) & ~(uint64_t) 15;
+    const __half* x = (const __half*) c.x16;
+    switch (c.k) {
+        case 1: trellis_mv_warp2<1, false>(lut, gw, c.seg_ptr, c.run_start, c.n_runs, words_off, c.x_row, x, c.x_stride, c.out_row, c.out, c.out_stride, c.rows, c.cols); break;
+        case 2: trellis_mv_warp2<2, false>(lut, gw, c.seg_ptr, c.run_start, c.n_runs, words_off, c.x_row, x, c.x_stride, c.out_row, c.out, c.out_stride, c.rows, c.cols); break;
+        case 3: trellis_mv_warp2<3, false>(lut, gw, c.seg_ptr, c.run_start, c.n_runs, words_off, c.x_row, x, c.x_stride, c.out_row, c.out, c.out_stride, c.rows, c.cols); break;
+        case 4: trellis_mv_warp2<4, false>(lut, gw, c.seg_ptr, c.run_start, c.n_runs, words_off, c.x_row, x, c.x_stride, c.out_row, c.out, c.out_stride, c.rows, c.cols); break;
+        case 8: int8_mv_warp(gw, c.seg_ptr, c.run_start, c.n_runs, 0, words_off, c.x_row, x, c.x_stride, c.out_row, c.out, c.out_stride, c.rows, c.cols); break;
+        default: break;
+    }
+}
+
+// One block. Every entry's lookups run at once (a thread an entry); then one thread groups and plans from shared
+// memory. This is the host's grouping in layer_replay.cpp step_window: the window's distinct experts in order of first
+// routing, each with all its entries. Then the host's plan: per projection and width, each entry's segment pointer,
+// input row and output row, and the runs, an expert's entries together. An id out of range, or an expert with no blob,
+// is not planned (the caller admits only layers whose every expert is resident).
+__global__ void trellis_dev_plan_kernel(const int32_t* __restrict__ ids, const TrellisDevArgs a, uint8_t* __restrict__ ws,
+                                        size_t header, size_t slot_bytes) {
+    __shared__ int s_id[kTrellisDevMax];
+    __shared__ unsigned char s_keep[kTrellisDevMax], s_kw[3][kTrellisDevMax];
+    __shared__ unsigned long long s_ptr[kTrellisDevMax], s_off[2][kTrellisDevMax];
+    const int n = a.n, K = a.K, NE = a.NE;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) s_id[i] = ids[i];
+    __syncthreads();
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        const int e = s_id[i];
+        bool keep = e >= 0 && e < NE;
+        for (int j = 0; j < i && keep; ++j) keep = s_id[j] != e;   // the expert's first entry only
+        unsigned long long ptr = 0ull;
+        if (keep) {
+            ptr = a.tab[e];
+            keep = ptr != 0ull;
+        }
+        s_keep[i] = keep ? 1 : 0;
+        s_ptr[i] = ptr;
+        if (keep) {
+            for (int q = 0; q < 3; ++q) s_kw[q][i] = a.kw[(size_t) q * NE + e];
+            s_off[0][i] = a.off[e];
+            s_off[1][i] = a.off[(size_t) NE + e];
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x != 0) return;
+    DevPass* P[2] = {(DevPass*) ws, (DevPass*) ws + 1};
+    int grep_[kTrellisDevMax], gstart[kTrellisDevMax + 1], gdst[kTrellisDevMax];
+    int ng = 0, nx = 0;
+    for (int i = 0; i < n; ++i) {
+        if (!s_keep[i]) continue;
+        const int e = s_id[i];
+        grep_[ng] = i;
+        gstart[ng] = nx;
+        for (int j = i; j < n; ++j)
+            if (s_id[j] == e) gdst[nx++] = j;
+        ++ng;
+    }
+    gstart[ng] = nx;
+    int nc[2] = {0, 0}, nb[2] = {0, 0};
+    for (int q = 0; q < 3; ++q)
+        for (int kk = 0; kk < kTrellisDevWidths; ++kk) {
+            const int k = kk < 4 ? kk + 1 : 8;
+            uint8_t* s = ws + header + (size_t) (q * kTrellisDevWidths + kk) * slot_bytes;
+            auto* ptr = (unsigned long long*) s;
+            auto* xr = (int32_t*) (s + (size_t) a.cap * 8);
+            auto* orow = xr + a.cap;
+            auto* runs = orow + a.cap;
+            int idx = 0, r = 0;
+            runs[0] = 0;
+            for (int gi = 0; gi < ng; ++gi) {
+                const int ri = grep_[gi];
+                if ((int) s_kw[q][ri] != k) continue;
+                const unsigned long long so = q == 0 ? 0ull : s_off[q - 1][ri];
+                for (int x = gstart[gi]; x < gstart[gi + 1]; ++x, ++idx) {
+                    ptr[idx] = s_ptr[ri] + so;
+                    xr[idx] = q < 2 ? gdst[x] / K : x;   // gate/up read the token, down the entry's h
+                    orow[idx] = q < 2 ? x : gdst[x];     // gate/up write the entry's row, down its output row
+                }
+                runs[++r] = idx;
+            }
+            if (r == 0) continue;
+            const int p = q < 2 ? 0 : 1;
+            TrellisMvCall c = a.tmpl[q][kk];
+            c.k = k;
+            c.seg_ptr = ptr;
+            c.run_start = runs;
+            c.n_runs = r;
+            c.x_row = xr;
+            c.out_row = orow;
+            P[p]->c[nc[p]] = c;
+            P[p]->block_start[nc[p]] = nb[p];
+            nb[p] += (int) (((long long) (c.rows / 16) * r + kDevWpb - 1) / kDevWpb);
+            ++nc[p];
+        }
+    for (int p = 0; p < 2; ++p) {
+        P[p]->block_start[nc[p]] = nb[p];
+        P[p]->n = nc[p];
+    }
+}
+
+void trellis_dev_run(const int32_t* ids, const TrellisDevArgs& a, void* ws, float* sg, float* su, void* sh,
+                     int64_t n_ff, int64_t n_embd, void* stream) {
+    const cudaStream_t s = (cudaStream_t) stream;
+    if (a.n <= 0 || a.n > kTrellisDevMax || a.n > a.cap) throw std::runtime_error("trellis device plan: window too large");
+    if (n_ff % 16 || n_embd % 16) throw std::runtime_error("trellis device plan: the expert shape is not a multiple of 16");
+    if (cudaMemsetAsync(sg, 0, (size_t) a.n * (size_t) n_ff * 4, s) != cudaSuccess ||
+        cudaMemsetAsync(su, 0, (size_t) a.n * (size_t) n_ff * 4, s) != cudaSuccess)
+        throw std::runtime_error("trellis device plan: the scratch could not be zeroed");
+    trellis_dev_plan_kernel<<<1, kTrellisDevMax, 0, s>>>(ids, a, (uint8_t*) ws, dev_header(), dev_slot(a.cap));
+    check("device plan launch");
+    // The most blocks a pass can need: every entry its own run in each of its projections, plus one partial block per
+    // call. A pass's runs over all its widths number at most n per projection.
+    const long long gu_blocks = (2 * (n_ff / 16) * (long long) a.n + kDevWpb - 1) / kDevWpb + 2 * kTrellisDevWidths;
+    const long long dn_blocks = ((n_embd / 16) * (long long) a.n + kDevWpb - 1) / kDevWpb + kTrellisDevWidths;
+    const DevPass* P = (const DevPass*) ws;
+    trellis_dev_kernel<<<(unsigned) gu_blocks, kDevThreads, 0, s>>>(P);
+    check("device plan gate/up launch");
+    trellis_swiglu(sg, su, sh, (int64_t) a.n * n_ff, stream);
+    trellis_dev_kernel<<<(unsigned) dn_blocks, kDevThreads, 0, s>>>(P + 1);
+    check("device plan down launch");
 }
 
 size_t trellis_scratch_bytes(int max_entries, int64_t n_ff) {

@@ -1,6 +1,6 @@
 // Vendored from Strata (MIT licence), speed-v2 tree 78c1fda0, path include/strata/kernels/bf16_gemv.hpp.
 // Copyright (c) 2026 Niko1221 and the Strata contributors. Full notice: vendor/strata/LICENSE.
-// Unmodified except for this note.
+// Modified by Istos Engine since vendoring (git log -- this file): exact launch fusions for the Qwen4 area.
 // include/strata/kernels/bf16_gemv.hpp - the GEMV for a BF16 weight, P2.S5.
 //
 // WHY THIS EXISTS WHEN `s_gemv` ALREADY DOES.  `s_gemv` decodes the S-family canonical forms (S2/S4/S8) from
@@ -45,6 +45,9 @@ void bf16_gemv_split(const uint16_t* x, const uint16_t* w, float* y, int64_t n_i
 /// x must be 8-byte aligned, w 4-byte aligned, and y 4-byte aligned. Throws on invalid geometry/pointers.
 /// The device buffers must not overlap; allocation bounds remain the caller's responsibility.
 /// No allocations or synchronization, including when stream is null (the CUDA default stream).
+/// two matrices on the same input in one launch (each output bitwise bf16_gemv_fp32_mmvf's)
+void bf16_gemv_fp32_mmvf2(const float* x, const uint16_t* w0, float* y0, int64_t n_out0, const uint16_t* w1, float* y1,
+                          int64_t n_out1, int64_t n_in, void* stream);
 void bf16_gemv_fp32_mmvf(const float* x, const uint16_t* w, float* y,
                          int64_t n_in, int64_t n_out, void* stream);
 /// `ncols` columns at once: x is [ncols][n_in], y is [ncols][n_out]; each column bitwise equal to a

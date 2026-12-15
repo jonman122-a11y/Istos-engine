@@ -1,6 +1,6 @@
 // Vendored from Strata (MIT licence), speed-v2 tree 78c1fda0, path src/kernels/cuda/native_moe.cu.
 // Copyright (c) 2026 Niko1221 and the Strata contributors. Full notice: vendor/strata/LICENSE.
-// Unmodified except for this note.
+// Modified by Istos Engine since vendoring (git log -- this file): exact launch fusions for the Qwen4 area.
 // Arithmetic adapted from the MIT-licensed pinned ggml CUDA
 // moe-weighted-reduction.cu at 3cf03257f219afbe7334045ff7c6a06ac68c627d.
 // MIT License
@@ -207,6 +207,30 @@ void native_moe_combine_multi(const float* parts, const float* weights, const fl
         combine<<<dim3(unsigned((n_embd + 255) / 256), (unsigned) n_tok), 256, 0, static_cast<cudaStream_t>(stream)>>>(
             parts, weights, shared, output, n_embd, int(k));
     }
+    const auto error = cudaGetLastError();
+    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+}
+// the window's combine with the shared expert's gate applied here (Zeus review 10, item 4): the scaled row is
+// shared_expert_multi's (sigmoid_scale_rows' expression, one rounded multiply stored), then added as the plain combine
+__global__ void combine_gated_rn(const float* __restrict__ parts, const float* __restrict__ weights,
+                                 const float* __restrict__ shared, const float* __restrict__ sg, float* __restrict__ output,
+                                 int64_t n_embd, int k) {
+    const int64_t tk = blockIdx.y;
+    parts += tk * k * n_embd; weights += tk * k; shared += tk * n_embd; output += tk * n_embd;
+    const int64_t col = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (col >= n_embd) return;
+    float sum = parts[col] * weights[0];
+    for (int expert = 1; expert < k; ++expert) sum += parts[int64_t(expert) * n_embd + col] * weights[expert];
+    const float g = __fdividef(1.0f, 1.0f + __expf(-__ldg(sg + tk)));
+    sum += __fmul_rn(shared[col], g);
+    output[col] = sum;
+}
+void native_moe_combine_multi_gated(const float* parts, const float* weights, const float* shared, const float* shared_gate,
+                                    float* output, int64_t n_embd, int64_t k, int n_tok, void* stream) {
+    if (!stream || n_embd <= 0 || k < 1 || k > 15 || n_tok < 1 || !shared || !shared_gate)
+        throw std::invalid_argument("native MoE combine (gated) requires a stream, width, 1..15 experts, tokens");
+    combine_gated_rn<<<dim3(unsigned((n_embd + 255) / 256), (unsigned) n_tok), 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        parts, weights, shared, shared_gate, output, n_embd, int(k));
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }

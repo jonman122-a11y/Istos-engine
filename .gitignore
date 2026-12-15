@@ -16,3 +16,8 @@ __pycache__/
 *.qnano
 .env
 .env.*
+/settings/
+*.jsonl
+/tools/mtp/mtp-bf16/
+/tools/mtp/mtp-runtime/
+*.sve1

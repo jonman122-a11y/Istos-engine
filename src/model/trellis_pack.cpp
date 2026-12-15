@@ -88,9 +88,19 @@ std::unique_ptr<TrellisFile> TrellisFile::open(const std::string& path, std::str
         return nullptr;
     const auto* fmt = head->get("format");
     if (!fmt || !fmt->as_string() || *fmt->as_string() != "qtrl1-experts" || version != 1) { err = "trellis: " + path + ": not format qtrl1-experts version 1"; return nullptr; }
+    // the codec: none is the trellis code (k 1-4); "int8-row" is one int8 symbol per weight (k 8)
+    bool int8 = false;
+    if (const auto* cd = head->get("codec")) {
+        if (!cd->as_string() || *cd->as_string() != "int8-row") { err = "trellis: " + path + ": unknown codec"; return nullptr; }
+        int8 = true;
+    }
+    if (int8 ? k != kInt8K : k == kInt8K) {
+        err = "trellis: " + path + (int8 ? ": codec int8-row needs k = 8" : ": k = 8 needs codec int8-row");
+        return nullptr;
+    }
     // sizes bounded before the int casts below, and offsets non-negative before the unsigned comparisons
     // (Zeus review 01, K2)
-    if (l_state != 12 || tile != 16 || k < 1 || k > 4 || rows <= 0 || cols <= 0 || rows % 16 || cols % 16 || experts <= 0 ||
+    if (l_state != 12 || tile != 16 || (!int8 && (k < 1 || k > 4)) || rows <= 0 || cols <= 0 || rows % 16 || cols % 16 || experts <= 0 ||
         rows > (1 << 20) || cols > (1 << 20) || experts > (1 << 20) || tiles != (rows / 16) * (cols / 16)) {
         err = "trellis: " + path + ": unsupported geometry";
         return nullptr;
@@ -118,6 +128,7 @@ std::unique_ptr<TrellisFile> TrellisFile::open(const std::string& path, std::str
     f->rows_ = (int) rows;
     f->cols_ = (int) cols;
     f->k_ = (int) k;
+    f->int8_ = int8;
     f->tiles_ = tiles;
     f->lut_ = (const uint16_t*) (f->base_ + lut_off);
     f->scale_ = (const uint16_t*) (f->base_ + scale_off);
@@ -303,6 +314,10 @@ bool proj_mixed(TrellisProj& p, const std::vector<std::string>& paths, int64_t r
             err = "trellis: " + path + ": not a k-file of this model's shape (rows, cols, extra.experts)";
             return false;
         }
+        if (f->fp8()) {   // within a mixed pack, k = 8 means int8-row (trellis_pack.hpp)
+            err = "trellis: " + path + ": an FP8 file belongs to a whole FP8 pack, not a mixed one";
+            return false;
+        }
         if (p.file_k(f->k()) != nullptr) { err = "trellis: " + what + ": two files with k = " + std::to_string(f->k()); return false; }
         const uint8_t fi = (uint8_t) p.files.size();
         const auto& ids = f->expert_ids();
@@ -447,6 +462,10 @@ float trellis_weight(const uint8_t* seg, const uint16_t* lut, int rows, int cols
     const uint16_t* scale = (const uint16_t*) seg;
     const uint32_t* words = (const uint32_t*) (seg + TrellisFile::words_offset(rows));
     const size_t tile = (size_t) (r / 16) * (size_t) (cols / 16) + (size_t) (c / 16);
+    if (k == kInt8K) {   // int8-row: byte p of the tile is the weight's symbol (the k = 8 stream, LSB-first)
+        const int8_t q = reinterpret_cast<const int8_t*>(words + tile * 64)[(r % 16) * 16 + (c % 16)];
+        return (float) q * fp16_to_float(scale[r]);   // the reference's float32 product, as for the code table
+    }
     const uint32_t idx = trellis_index(words + tile * (size_t) (8 * k), (r % 16) * 16 + (c % 16), k);
     return fp16_to_float(lut[idx]) * fp16_to_float(scale[r]);   // the reference's float32 product
 }

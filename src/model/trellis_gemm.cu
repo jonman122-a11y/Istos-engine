@@ -33,8 +33,9 @@ __global__ void __launch_bounds__(kThreads) trellis_gemm_kernel(
         const int32_t* __restrict__ row_hi,
         const float* __restrict__ X, const int32_t* __restrict__ x_src, int64_t ldx, float* __restrict__ Y, int64_t ldy,
         int y_col0, int rows, int cols, const __half* __restrict__ lut_g) {
+    // K == 8: codec int8-row (trellis_pack.hpp): byte p of a tile is the weight's int8 symbol, exact in fp16; no table
     constexpr int M = 12 / K, WORDS = 8 * K, NBITS = 256 * K;
-    __shared__ __half lut[4096];
+    __shared__ __half lut[K == 8 ? 1 : 4096];
     __shared__ __align__(32) __half sW[kBM * kLd];        // [feature][column of the slice]
     __shared__ __align__(32) __half sX[kBN * kLd];        // [row][column of the slice]
     __shared__ uint32_t sWords[4][WORDS];                  // the 4 tiles (one per 16 features) of the slice
@@ -46,7 +47,8 @@ __global__ void __launch_bounds__(kThreads) trellis_gemm_kernel(
     const int nrow = min(kBN, r_hi - rb0);
     const int f0 = blockIdx.y * kBM;
     const int tid = threadIdx.x, warp = tid >> 5;
-    for (int i = tid; i < 4096; i += kThreads) lut[i] = lut_g[i];
+    if constexpr (K != 8)
+        for (int i = tid; i < 4096; i += kThreads) lut[i] = lut_g[i];
     const uint8_t* seg = reinterpret_cast<const uint8_t*>(blobs[q]) + seg_off;
     const __half* scale = reinterpret_cast<const __half*>(seg);
     const uint32_t* tiles = reinterpret_cast<const uint32_t*>(seg + words_off);
@@ -91,9 +93,13 @@ __global__ void __launch_bounds__(kThreads) trellis_gemm_kernel(
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 const int p = rr * 16 + c0 + i;
-                int start = (p - M + 1) * K;
-                if (start < 0) start += NBITS;
-                sW[f * kLd + c0 + i] = lut[window12(tw, start, WORDS)];
+                if constexpr (K == 8) {
+                    sW[f * kLd + c0 + i] = __int2half_rn((int) reinterpret_cast<const int8_t*>(tw)[p]);
+                } else {
+                    int start = (p - M + 1) * K;
+                    if (start < 0) start += NBITS;
+                    sW[f * kLd + c0 + i] = lut[window12(tw, start, WORDS)];
+                }
             }
         }
         __syncthreads();
@@ -149,7 +155,8 @@ void trellis_gemm(const unsigned long long* blobs, uint64_t seg_off, const int32
         case 2: trellis_gemm_kernel<2><<<grid, kThreads, 0, s>>>(blobs, seg_off, words_off, row_lo, row_hi, X, x_src, ldx, Y, ldy, y_col0, rows, cols, l); break;
         case 3: trellis_gemm_kernel<3><<<grid, kThreads, 0, s>>>(blobs, seg_off, words_off, row_lo, row_hi, X, x_src, ldx, Y, ldy, y_col0, rows, cols, l); break;
         case 4: trellis_gemm_kernel<4><<<grid, kThreads, 0, s>>>(blobs, seg_off, words_off, row_lo, row_hi, X, x_src, ldx, Y, ldy, y_col0, rows, cols, l); break;
-        default: throw std::runtime_error("trellis gemm: bits per weight must be 1, 2, 3 or 4");
+        case 8: trellis_gemm_kernel<8><<<grid, kThreads, 0, s>>>(blobs, seg_off, words_off, row_lo, row_hi, X, x_src, ldx, Y, ldy, y_col0, rows, cols, l); break;
+        default: throw std::runtime_error("trellis gemm: bits per weight must be 1, 2, 3, 4 or 8 (int8-row)");
     }
     check("launch");
 }

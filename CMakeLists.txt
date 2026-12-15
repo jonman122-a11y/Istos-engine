@@ -54,13 +54,22 @@ add_subdirectory(vendor/strata)
 # Owned, CPU-side core: formats, traffic profiles, placement, tuning file, protocol parsing.
 add_library(qe_core STATIC
   src/experts/formats.cpp
+  src/experts/deepseek_router.cpp
+  src/experts/ds41_route_bias.cpp
   src/experts/traffic_profile.cpp
   src/placement/static_plan.cpp
+  src/placement/ranked_residency.cpp
   src/tuning/tuning_file.cpp
   src/engine/protocol.cpp
   src/engine/serve_loop.cpp
   src/engine/suffix_rounds.cpp
   src/engine/model_area.cpp
+  src/engine/effective_settings.cpp
+  src/engine/hang_watch.cpp
+  src/engine/settings.cpp
+  src/engine/journal.cpp
+  src/engine/telemetry.cpp
+  src/engine/ws_trim.cpp
   src/util/json.cpp
   src/hooks/capture.cpp
 )
@@ -84,31 +93,82 @@ else()
   set_source_files_properties(src/experts/trellis_cpu_avx512.cpp PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512dq;-mavx512vl")
 endif()
 
-add_executable(istos src/engine/main.cpp)
+add_executable(istos src/engine/main.cpp src/engine/deepseek_worker.cpp src/engine/deepseek_router_cmd.cpp)
+if(WIN32)
+  target_link_libraries(istos PRIVATE shell32)
+endif()
 if(QE_MODEL STREQUAL "QWEN4_35B")
   set_target_properties(istos PROPERTIES OUTPUT_NAME istos-qwen4)
 endif()
 target_link_libraries(istos PRIVATE qe_core qe_model qe_warnings)
+
+# Safetensors headers are also used by the optional Qwen4 draft model.
+add_library(qe_image STATIC src/areas/image/st_file.cpp src/areas/image/families.cpp)
+target_include_directories(qe_image PUBLIC src)
+target_link_libraries(qe_image PUBLIC qe_core PRIVATE qe_warnings)
+
+# Standalone CPU inspection, dequantization and T16 verification.
+add_executable(istos-deepseek src/areas/deepseek41/ds41_main.cpp src/areas/deepseek41/ds41_config.cpp
+               src/areas/deepseek41/ds41_weights.cpp src/areas/deepseek41/ds41_meta.cpp
+               src/areas/deepseek41/ds41_dequant_cmd.cpp src/areas/deepseek41/ds41_t16_cmd.cpp)
+target_include_directories(istos-deepseek PRIVATE src)
+target_link_libraries(istos-deepseek PRIVATE qe_strata_spec ggml-base qe_warnings)
 if(QE_CUDA)
   # The GPU layer graph links against the vendored CUDA library.
   add_library(qe_gpu STATIC src/model/layer_replay.cpp src/model/mtp_draft.cpp src/engine/layer_replay_cmd.cpp src/engine/score_cmd.cpp
-              src/engine/model_backend.cpp src/engine/trellis_check_cmd.cpp src/model/trellis_expert.cu src/model/trellis_gemm.cu src/model/fp8_expert.cu src/model/device_plan.cu
+              src/engine/strata_residency.cpp
+              src/engine/model_backend.cpp src/engine/trellis_check_cmd.cpp src/model/trellis_expert.cu src/model/trellis_gemm.cu src/model/fp8_expert.cu src/model/device_plan.cu src/model/gr_fast.cu
               src/nano/qnano.cpp src/nano/t3.cu src/engine/nano_t3_check_cmd.cpp src/nano/s3gen.cu src/engine/nano_s3gen_check_cmd.cpp src/engine/nano_speak_cmd.cpp)
-  set_source_files_properties(src/model/trellis_expert.cu src/model/trellis_gemm.cu src/model/fp8_expert.cu src/model/device_plan.cu src/nano/t3.cu src/nano/s3gen.cu PROPERTIES LANGUAGE CUDA)
+  set_source_files_properties(src/model/trellis_expert.cu src/model/trellis_gemm.cu src/model/fp8_expert.cu src/model/device_plan.cu src/model/gr_fast.cu src/nano/t3.cu src/nano/s3gen.cu PROPERTIES LANGUAGE CUDA)
   set_target_properties(qe_gpu PROPERTIES CUDA_ARCHITECTURES ${QE_CUDA_ARCH})
+  # the split Q6_K head (Hermes E2): its exact scores must be the dense head's bits, so it builds with the vendored
+  # kernels' float settings (--use_fast_math, as vendor/strata's CMakeLists sets for them)
+  target_sources(qe_gpu PRIVATE src/model/head_split.cu)
+  set_source_files_properties(src/model/head_split.cu PROPERTIES LANGUAGE CUDA COMPILE_OPTIONS "--use_fast_math")
   target_link_libraries(qe_gpu PUBLIC qe_model qe_strata_cuda PRIVATE qe_warnings)
+  if(QE_MODEL STREQUAL "QWEN4_35B")
+    target_sources(qe_gpu PRIVATE src/model/dflash2.cu)
+    target_link_libraries(qe_gpu PRIVATE qe_image CUDA::cublas)
+  endif()
   target_link_libraries(istos PRIVATE qe_gpu)
   target_compile_definitions(istos PRIVATE QE_HAVE_CUDA=1)
 endif()
 
 if(QE_TESTS)
   enable_testing()
+  find_package(Python3 QUIET COMPONENTS Interpreter)
+  if(Python3_Interpreter_FOUND)
+    add_test(NAME deepseek_router_cli COMMAND "${Python3_EXECUTABLE}"
+             "${CMAKE_CURRENT_SOURCE_DIR}/tests/link/test_deepseek_router_cli.py" $<TARGET_FILE:istos>)
+    if(WIN32)
+      add_executable(qe_hang_watch_fixture tests/link/hang_watch_fixture.cpp)
+      target_link_libraries(qe_hang_watch_fixture PRIVATE qe_core)
+      add_test(NAME hang_watch_process COMMAND "${Python3_EXECUTABLE}"
+               "${CMAKE_CURRENT_SOURCE_DIR}/tests/link/test_hang_watch.py" $<TARGET_FILE:qe_hang_watch_fixture>)
+      set_tests_properties(hang_watch_process PROPERTIES TIMEOUT 30)
+      add_executable(qe_deepseek_worker_fixture tests/link/deepseek_worker_fixture.cpp)
+      if(MINGW)
+        target_link_options(qe_deepseek_worker_fixture PRIVATE -municode)
+      endif()
+      add_test(NAME deepseek_worker COMMAND "${Python3_EXECUTABLE}"
+               "${CMAKE_CURRENT_SOURCE_DIR}/tests/link/test_deepseek_worker.py"
+               $<TARGET_FILE:istos> $<TARGET_FILE:qe_deepseek_worker_fixture>)
+      set_tests_properties(deepseek_worker PROPERTIES TIMEOUT 45)
+    endif()
+  endif()
   if(QE_CUDA)
+    if(QE_MODEL STREQUAL "QWEN4_35B")
+      add_executable(qe_dflash2_fixture EXCLUDE_FROM_ALL tests/bench/dflash2_fixture.cpp)
+      target_link_libraries(qe_dflash2_fixture PRIVATE qe_gpu CUDA::cudart)
+    endif()
     add_executable(qe_head_rows EXCLUDE_FROM_ALL tests/bench/head_rows.cpp)
     target_link_libraries(qe_head_rows PRIVATE qe_strata_cuda qe_warnings CUDA::cudart)
     add_executable(qe_q8_producer_parity EXCLUDE_FROM_ALL tests/bench/q8_producer_parity.cu)
     set_target_properties(qe_q8_producer_parity PROPERTIES CUDA_ARCHITECTURES "${QE_CUDA_ARCH}")
     target_link_libraries(qe_q8_producer_parity PRIVATE qe_strata_cuda CUDA::cudart)
+    add_executable(qe_q8_warp_parity EXCLUDE_FROM_ALL tests/bench/q8_warp_parity.cu)
+    set_target_properties(qe_q8_warp_parity PROPERTIES CUDA_ARCHITECTURES "${QE_CUDA_ARCH}")
+    target_link_libraries(qe_q8_warp_parity PRIVATE qe_strata_cuda CUDA::cudart)
   endif()
   add_executable(qe_unit_tests
     tests/unit/test_main.cpp
@@ -124,13 +184,36 @@ if(QE_TESTS)
     tests/unit/test_image_rows.cpp
     tests/unit/test_trellis.cpp
     tests/unit/test_model_dispatch.cpp
+    tests/unit/test_deepseek_router.cpp
     tests/unit/test_suffix_rounds.cpp
+    tests/unit/test_hang_watch.cpp
+    tests/unit/test_settings.cpp
+    tests/unit/test_journal.cpp
+    tests/unit/test_ws_trim.cpp
+    tests/unit/test_ds41_route_bias.cpp
+    tests/unit/test_image_area.cpp
+    tests/unit/test_model_area.cpp
+    tests/unit/test_effective_settings.cpp
+    tests/unit/test_ranked_residency.cpp
+    tests/unit/test_read_settings.cpp
+    tests/unit/test_route_choice.cpp
+    tests/unit/test_lookahead.cpp
+    tests/unit/test_host_store.cpp
+    tests/unit/test_prompt_memory.cpp
+    tests/unit/test_replay_settings.cpp
   )
-  target_link_libraries(qe_unit_tests PRIVATE qe_core qe_model qe_warnings)
+  target_link_libraries(qe_unit_tests PRIVATE qe_core qe_model qe_image qe_warnings)
   target_include_directories(qe_unit_tests PRIVATE tests/unit)
   add_test(NAME unit COMMAND qe_unit_tests)
   add_test(NAME strata_suffix_drafter COMMAND qe_strata_suffix_drafter_test)
   add_test(NAME strata_draft_policy COMMAND qe_strata_draft_policy_test)
+endif()
+
+# The picture encoder istos-vision.exe (tools/vision): opt-in and self-contained (CUDA runtime + cuBLAS, no engine
+# libraries), so the default build and the istos target are unchanged. See tools/vision/README.md.
+option(QE_VISION "Build istos-vision.exe (needs QE_CUDA) and its CPU preprocessing test" OFF)
+if(QE_VISION)
+  add_subdirectory(tools/vision)
 endif()
 
 # Link proof for the vendored subset: every object of each vendored library is forced in (/WHOLEARCHIVE).

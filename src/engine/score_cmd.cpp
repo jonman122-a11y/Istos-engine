@@ -23,7 +23,9 @@
 #include <string>
 #include <vector>
 
+#include "engine/hang_watch.hpp"
 #include "engine/protocol.hpp"
+#include "engine/strata_residency.hpp"
 #include "experts/traffic_profile.hpp"
 #include "hooks/adapter_file.hpp"
 #include "hooks/capture.hpp"
@@ -34,90 +36,8 @@
 
 namespace qe {
 
-// Strata's residency sets for pinned placement, from its own arguments. Returns false with `err` on a bad profile.
-bool strata_residency(const model::FlashNextModel& model, const std::string& profile, int64_t cache_slots,
-                      double ram_budget_gib, std::vector<uint8_t>& gpu_set, std::vector<uint8_t>& ram_set,
-                      int64_t& n_gpu, int64_t& n_ram, std::string& err, std::vector<uint8_t>* logical_set = nullptr,
-                      std::vector<uint8_t>* logical_ram = nullptr, std::vector<int32_t>* rank_out = nullptr) {
-    const auto& g = model.geometry();
-    int32_t pl = 0, pe = 0;
-    std::vector<RankedPair> ranked;
-    if (!read_strp_ranking(profile, pl, pe, ranked, err)) return false;
-    if (pl != g.n_layers || pe != g.n_expert) { err = "the expert profile is for another model"; return false; }
-    if (rank_out != nullptr) {   // each (layer, expert)'s place in the ranking (QE_TRELLIS_LRU: the startup ages)
-        rank_out->assign((size_t) (pl * pe), (int32_t) ranked.size());
-        for (size_t r = 0; r < ranked.size(); ++r)
-            (*rank_out)[(size_t) ranked[r].layer * (size_t) pe + (size_t) ranked[r].expert] = (int32_t) r;
-    }
-    std::vector<uint64_t> blob((size_t) g.n_layers);
-    uint64_t max_blob = 0;
-    // QE_SLOT_BY_SIZE=1: the VRAM tier too, each expert at its own bytes rounded to the cache's 256-byte carving
-    // (layer_replay.cpp carves its slot at that size); the byte budget (--expert-cache slots x the largest blob) is
-    // unchanged
-    static const bool slot_size = [] { const char* v = std::getenv("QE_SLOT_BY_SIZE"); return v != nullptr && std::atoi(v) != 0; }();
-    std::vector<std::vector<uint32_t>> own((size_t) g.n_layers);   // trellis layers only: each expert's own bytes
-    for (int l = 0; l < g.n_layers; ++l) {
-        model::LayerTensors lt;
-        if (!model.layer(l, lt, err)) return false;
-        blob[(size_t) l] = lt.experts.blob_bytes();
-        max_blob = std::max(max_blob, blob[(size_t) l]);
-        if (slot_size && lt.trellis != nullptr) {
-            own[(size_t) l].resize((size_t) g.n_expert);
-            for (int64_t e = 0; e < g.n_expert; ++e) own[(size_t) l][(size_t) e] = (uint32_t) model::expert_bytes(lt, (int) e);
-        }
-    }
-    gpu_set.assign((size_t) (pl * pe), 0);
-    ram_set.assign((size_t) (pl * pe), 0);
-    if (logical_set != nullptr) {   // the default rule's VRAM prefix (slot-size bytes), for QE_SKIP_LOGICAL
-        logical_set->assign((size_t) (pl * pe), 0);
-        const uint64_t cb = (uint64_t) cache_slots * max_blob;
-        uint64_t u = 0;
-        for (const auto& rp : ranked) {
-            const uint64_t b = blob[(size_t) rp.layer];
-            if (u + b > cb) break;
-            u += b;
-            (*logical_set)[(size_t) rp.layer * (size_t) pe + (size_t) rp.expert] = 1;
-        }
-    }
-    const uint64_t cache_bytes = (uint64_t) cache_slots * max_blob;
-    const uint64_t ram_bytes = (uint64_t) (ram_budget_gib * 1073741824.0);
-    uint64_t used = 0;
-    size_t i = 0;
-    n_gpu = n_ram = 0;
-    for (; i < ranked.size(); ++i) {
-        const auto& og = own[(size_t) ranked[i].layer];
-        const uint64_t b = (slot_size && !og.empty()) ? (((uint64_t) og[(size_t) ranked[i].expert] + 255) & ~(uint64_t) 255)
-                                                      : blob[(size_t) ranked[i].layer];
-        if (used + b > cache_bytes) break;
-        used += b;
-        gpu_set[(size_t) ranked[i].layer * (size_t) pe + (size_t) ranked[i].expert] = 1;
-        ++n_gpu;
-    }
-    if (logical_set != nullptr && logical_ram != nullptr) {   // the default rule's RAM prefix after its VRAM prefix
-        logical_ram->assign((size_t) (pl * pe), 0);
-        const uint64_t rb = (uint64_t) (ram_budget_gib * 1073741824.0);
-        uint64_t u = 0;
-        for (const auto& rp : ranked) {
-            const size_t idx = (size_t) rp.layer * (size_t) pe + (size_t) rp.expert;
-            if ((*logical_set)[idx]) continue;
-            const uint64_t b = blob[(size_t) rp.layer];
-            if (u + b > rb) break;
-            u += b;
-            (*logical_ram)[idx] = 1;
-        }
-    }
-    used = 0;
-    for (; i < ranked.size(); ++i) {
-        const uint64_t b = blob[(size_t) ranked[i].layer];
-        if (used + b > ram_bytes) break;
-        used += b;
-        ram_set[(size_t) ranked[i].layer * (size_t) pe + (size_t) ranked[i].expert] = 1;
-        ++n_ram;
-    }
-    return true;
-}
-
 int score_command(const std::vector<std::string>& args) {
+    hang::start("scoring");   // hang_watch.hpp: a stuck score exits instead of holding the GPU
     std::string tokens_file, out_file, capture_dir, experts = "strata", adapter_path;
     // --batched-prefix-tail K: a sequence's positions before its last K are read through the batched prompt path (as a
     // generation's prompt is) and only the last K are scored, in windows: compared with a plain run's same rows, it
@@ -201,13 +121,16 @@ int score_command(const std::vector<std::string>& args) {
     using Mode = model::ReplayConfig::Experts;
     cfg.experts = experts == "cpu" ? Mode::Cpu : experts == "gpu" ? Mode::Gpu : Mode::Strata;
     if (cfg.experts == Mode::Strata) {
-        int64_t n_gpu = 0, n_ram = 0;
+        placement::RankedPlan plan;   // standalone score: the physical VRAM and RAM sets only (strata_residency.hpp)
         if (pa.args.expert_profile.empty() || pa.args.expert_cache <= 0 ||
             !strata_residency(*model, pa.args.expert_profile, pa.args.expert_cache, pa.args.resident_budget_gib,
-                              cfg.gpu_set, cfg.ram_set, n_gpu, n_ram, err)) {
+                              placement::RankedOptions{}, plan, err)) {
             std::fprintf(stderr, "score: placement needs --expert-profile and --expert-cache (%s)\n", err.c_str());
             return 2;
         }
+        cfg.gpu_set = std::move(plan.gpu);
+        cfg.ram_set = std::move(plan.ram);
+        const int64_t n_gpu = plan.n_gpu, n_ram = plan.n_ram;
         const double frac = pa.args.pcie_frac < 0 ? 0.55 : pa.args.pcie_frac;
         cfg.pcie_num = std::max(0, std::min(256, (int) (frac * 256.0 + 0.5)));
         cfg.tail_rank = tail_rank;
@@ -318,6 +241,7 @@ int score_command(const std::vector<std::string>& args) {
                 const std::string line = hooks::format_score_row(logits.data() + (size_t) t * (size_t) V, V, p0 + t + 1,
                                                                  ids[(size_t) (p0 + t + 1)], topk, {});
                 std::fprintf(out, "%s\n", line.c_str());
+                hang::note_output();
                 ++rows;
                 if (dump != nullptr) {
                     const float* lr = logits.data() + (size_t) t * (size_t) V;

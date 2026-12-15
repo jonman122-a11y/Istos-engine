@@ -17,7 +17,7 @@ namespace qe::protocol {
 // ------------------------------------------------------------------------------------------------ command line
 struct EngineArgs {
     bool serve = false;
-    std::string pack, native_gguf, ple_gguf, mtp_dir, expert_profile;
+    std::string pack, native_gguf, ple_gguf, mtp_dir, dflash2_dir, expert_profile;
     std::string native_dense_gguf, native_head_gguf;
     int64_t max_context = 4096;          // Strata's default when --max-context is absent
     std::string kv = "fp16";        // Strata's default
@@ -44,7 +44,9 @@ struct EngineArgs {
     int batch = 0;
     bool vram_elastic = false;
     int64_t vram_reserve_mib = 700;
-    int64_t conversation_cache_mib = 0, conversation_cache_slots = 0, conversation_cache_min_tokens = 0;
+    // Strata's conversation-cache flags, accepted and named, not applied (engine/effective_settings.cpp). -1: not given,
+    // so an explicit 0 is named too (Nyx review 03: it looked like an omitted flag while six checkpoints stayed on)
+    int64_t conversation_cache_mib = -1, conversation_cache_slots = -1, conversation_cache_min_tokens = -1;
     // Every accepted flag the engine does not act on yet (reported on stderr at start, never on stdout).
     std::vector<std::string> ignored;
     // Istos Engine's own flags (not Strata's): --mode canonical|fast.
@@ -85,6 +87,8 @@ struct GenRequest {
     std::vector<int64_t> ids;
     bool sampled() const { return temperature > 0.0f; }
 };
+
+inline bool invalid_dflash_threshold(const GenRequest& req) { return req.spec_min_p.value_or(0.0) > 0; }
 
 // SCORE key=val... <ids> (ENGINE_PROTOCOL_SPEC.md 4.1). Unknown keys are refused, unlike GEN.
 struct ScoreRequest {

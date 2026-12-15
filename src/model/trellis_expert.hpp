@@ -81,4 +81,34 @@ bool trellis_code3inst_table(uint16_t* host_out, void* stream);
 // h16[i] = fp16(silu(g[i]) * u[i]) for n values
 void trellis_swiglu(const float* g, const float* u, void* h16, int64_t n, void* stream);
 
+// QE_TRELLIS_FAST (default on; layer_replay.cpp): a trellis layer whose every expert is in VRAM has its window
+// planned on the device right after the router. The host never reads the router's choice, so the layer can run inside
+// the one-token and whole-window graphs like a served layer.
+// - The plan is the host's (layer_replay.cpp step_window): the window's distinct experts in order of first routing,
+//   each with all its entries. Per projection and bit width, it writes the same segment pointers, input and output rows
+//   and runs.
+// - Each call runs the same per-warp code as the host plan's separate launches (trellis_mv_warp at k 1-4, int8_mv_warp
+//   at k 8), so every output is the same bits.
+// - The grids are sized for the most a window can hold, and blocks past the plan return.
+// - n = T * K is at most kTrellisDevMax.
+// This brings back Ares review 30's device plan (5059d0c, retired by 911d41b as 0.9% slower). That one planned only the
+// resident share, while the host still waited for the router to plan the misses; with every expert resident, nothing
+// is left for the host to wait for.
+constexpr int kTrellisDevMax = 128;
+constexpr int kTrellisDevWidths = 5;   // k 1, 2, 3, 4 and 8 (int8-row): slot kk holds k = kk < 4 ? kk + 1 : 8
+struct TrellisDevArgs {
+    const unsigned long long* tab = nullptr;   // [NE] each expert's blob on the device (non-zero: the caller checks residency)
+    const uint8_t* kw = nullptr;               // [3][NE] each projection's bit width (1-4, or 8)
+    const unsigned long long* off = nullptr;   // [2][NE] up's and down's segment offsets in the expert's blob
+    int K = 0, NE = 0, n = 0, cap = 0;         // experts a token, experts a layer, entries this window, the most entries
+    TrellisMvCall tmpl[3][kTrellisDevWidths];  // per projection and width: x16, out and their strides, shape and table
+};
+// the workspace trellis_dev_run plans into, for windows of at most cap entries
+size_t trellis_dev_bytes(int cap);
+// The gate and up sums of n entries zeroed, the plan made on the device, then gate+up, swiglu into sh, and down into
+// the output rows (which the caller zeroes: the products add into them). Everything is on `stream`, nothing is read
+// back, and every launch is fixed for a given n, so it can be captured in a graph.
+void trellis_dev_run(const int32_t* ids, const TrellisDevArgs& a, void* ws, float* sg, float* su, void* sh,
+                     int64_t n_ff, int64_t n_embd, void* stream);
+
 }  // namespace qe::model

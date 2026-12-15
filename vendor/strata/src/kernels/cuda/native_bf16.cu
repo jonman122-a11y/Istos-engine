@@ -1,6 +1,6 @@
 // Vendored from Strata (MIT licence), speed-v2 tree 78c1fda0, path src/kernels/cuda/native_bf16.cu.
 // Copyright (c) 2026 Niko1221 and the Strata contributors. Full notice: vendor/strata/LICENSE.
-// Unmodified except for this note.
+// Modified by Istos Engine since vendoring (git log -- this file): exact launch fusions for the Qwen4 area.
 #include "strata/kernels/bf16_gemv.hpp"
 #include "s26_tsum.cuh"
 #include "strata/kernels/bf16_bits.hpp"
@@ -72,6 +72,39 @@ __global__ void bf16_f32_mmvf_kernel(const float* __restrict__ x, const uint16_t
         if (t < 32) acc = mmvf_warp_sum(partials[t]);
     }
     if (t == 0) y[blockIdx.x] = acc;
+}
+// bf16_f32_mmvf_kernel over two matrices on the same input in one grid: blocks [0, n_out0) are the first matrix's
+// rows, the rest the second's; each row's arithmetic is the single kernel's, so each output's bits are unchanged
+template <int BLOCK_SIZE>
+__global__ void bf16_f32_mmvf2_kernel(const float* __restrict__ x, const uint16_t* __restrict__ w0, float* __restrict__ y0,
+                                      int n_out0, const uint16_t* __restrict__ w1, float* __restrict__ y1, int n_in) {
+    const bool first = (int) blockIdx.x < n_out0;
+    const int r = first ? (int) blockIdx.x : (int) blockIdx.x - n_out0;
+    const uint16_t* w = first ? w0 : w1;
+    float* y = first ? y0 : y1;
+    const int t = threadIdx.x;
+    const uint16_t* row = w + (size_t) r * n_in;
+    const uint32_t* weights2 = reinterpret_cast<const uint32_t*>(row);
+    const float2* inputs2 = reinterpret_cast<const float2*>(x);
+    __shared__ float partials[32];
+    if (t < 32) partials[t] = 0.0f;
+    __syncthreads();
+    float acc = 0.0f;
+    for (int pair = t; pair < n_in / 2; pair += BLOCK_SIZE) {
+        const uint32_t weight = weights2[pair];
+        const float2 input = inputs2[pair];
+        // Match the two ordered multiply-adds in ggml_cuda_mad, not a pair sum followed by one add.
+        acc = __fmaf_rn(f32_from_bf16((uint16_t) weight), input.x, acc);
+        acc = __fmaf_rn(f32_from_bf16((uint16_t) (weight >> 16)), input.y, acc);
+    }
+    acc = mmvf_warp_sum(acc);
+    if constexpr (BLOCK_SIZE > 32) {
+        // All lanes have the same reduced value; one store avoids a same-value shared-memory race.
+        if ((t & 31) == 0) partials[t / 32] = acc;
+        __syncthreads();
+        if (t < 32) acc = mmvf_warp_sum(partials[t]);
+    }
+    if (t == 0) y[r] = acc;
 }
 
 // the same kernel for up to 8 activation rows - the weight row is read ONCE and every
@@ -340,6 +373,33 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
         throw std::runtime_error(std::string("bf16_gemv_fp32_mmvf_multi launch: ") + cudaGetErrorString(result));
 }
 
+void bf16_gemv_fp32_mmvf2(const float* x, const uint16_t* w0, float* y0, int64_t n_out0, const uint16_t* w1, float* y1,
+                          int64_t n_out1, int64_t n_in, void* stream) {
+    if (n_in <= 0 || (n_in & 1) != 0 || n_in > std::numeric_limits<int>::max() || n_out0 <= 0 || n_out1 <= 0 ||
+        n_out0 + n_out1 > std::numeric_limits<int>::max())
+        throw std::invalid_argument("bf16_gemv_fp32_mmvf2: require positive even n_in and positive row counts");
+    if (x == nullptr || w0 == nullptr || y0 == nullptr || w1 == nullptr || y1 == nullptr ||
+        (reinterpret_cast<uintptr_t>(x) & 7u) != 0 || (reinterpret_cast<uintptr_t>(w0) & 3u) != 0 ||
+        (reinterpret_cast<uintptr_t>(w1) & 3u) != 0)
+        throw std::invalid_argument("bf16_gemv_fp32_mmvf2: null or misaligned pointer");
+    const cudaStream_t st = (cudaStream_t) stream;
+    const unsigned grid = (unsigned) (n_out0 + n_out1);
+#define STRATA_MMVF2_CASE(N) case N:     bf16_f32_mmvf2_kernel<N><<<grid, N, 0, st>>>(x, w0, y0, (int) n_out0, w1, y1, (int) n_in); break
+    switch (mmvf_block_size(n_in)) {
+        STRATA_MMVF2_CASE(32);
+        STRATA_MMVF2_CASE(64);
+        STRATA_MMVF2_CASE(96);
+        STRATA_MMVF2_CASE(128);
+        STRATA_MMVF2_CASE(160);
+        STRATA_MMVF2_CASE(192);
+        STRATA_MMVF2_CASE(224);
+        STRATA_MMVF2_CASE(256);
+    }
+#undef STRATA_MMVF2_CASE
+    const cudaError_t result = cudaGetLastError();
+    if (result != cudaSuccess)
+        throw std::runtime_error(std::string("bf16_gemv_fp32_mmvf2 launch: ") + cudaGetErrorString(result));
+}
 void bf16_gemv_fp32_mmvf(const float* x, const uint16_t* w, float* y,
                          int64_t n_in, int64_t n_out, void* stream) {
     if (n_in <= 0 || (n_in & 1) != 0 || n_in > std::numeric_limits<int>::max() ||

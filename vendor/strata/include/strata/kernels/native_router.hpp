@@ -1,8 +1,9 @@
 // Vendored from Strata (MIT licence), speed-v2 tree 78c1fda0, path include/strata/kernels/native_router.hpp.
 // Copyright (c) 2026 Niko1221 and the Strata contributors. Full notice: vendor/strata/LICENSE.
-// Unmodified except for this note.
+// Istos additions are marked "Istos".
 #pragma once
 #include <cstdint>
+#include <string>
 
 namespace strata::kernels {
 // Configure before session capture. Existing graphs retain their selected kernels.
@@ -23,6 +24,17 @@ void native_router_top10_multi(const float* logits, int32_t* ids, float* weights
 /// 256 / 8 (Qwen3.6-35B-A3B).  logits [n_tok, n_expert], ids / weights [n_tok, k].  CUDA / HIP.
 bool native_router_topk_supported(int n_expert, int k);
 void native_router_topk(const float* logits, int32_t* ids, float* weights, int n_expert, int k, int n_tok, void* stream);
+// Istos: Qwen4 (256 experts, top 8) - the top-k above and then, in the same block, the device's cache-hit expert plan
+// (bitwise Istos's plan_cache_hits). QE_ROUTE_PLAN=0: false, nothing launched. n_tok 1..8.
+// Istos: read once at the first call, the same outputs bit for bit either way: the plan by one warp for n_tok <= 4
+// (QE_ROUTER_GROUP=0: off) and the top-k by the guarded compact key (QE_ROUTER_SELECT=native: the shuffle loop, =wide:
+// two maxima; sm_80+); QE_ROUTER_SHADOW=1 runs the native kernel again and compares every output.
+bool native_router_topk_plan(const float* logits, int32_t* ids, float* weights, int n_tok, const unsigned long long* tab,
+                             unsigned long long* grp_ptr, int32_t* grp_start, int32_t* ent_dst, int32_t* ent_tok, int32_t* n_groups,
+                             void* stream);
+/// Istos: QE_ROUTER_SHADOW=1: one line with the comparison counts so far when there were calls since the last line,
+/// else empty. Synchronizes the device: call it between generations.
+std::string native_router_shadow_line();
 /// STRATA_ROUTE_RESIDENT: swap non-resident tail-rank experts for resident ones within `margin` logits (see the .cu).
 /// `stats` is nullptr or 4 device uint64 counters: tail entries seen, swaps, non-resident before, non-resident after.
 void native_route_resident(const float* logits, int32_t* ids, float* weights, const int32_t* res_layer, int n_tok, float margin,

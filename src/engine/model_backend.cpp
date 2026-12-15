@@ -1,11 +1,10 @@
-// The model behind the serve loop (M2, first stage): SCORE and greedy GEN on the canonical pass that passed M1.
+// The model behind the serve loop: GEN (greedy or sampled, logit bias), GENI (pictures), SCORE with residual
+// capture, residual adapters, MTP drafts (and DFlash 2 in the Qwen4 build), the batched prompt path, and prefix
+// reuse with conversation checkpoints. See docs/MODEL_AREAS.md for runtime settings.
 //
-// What it is: every request starts from token 0 (no prefix reuse yet: RESUME is not printed and DONE reports 0
-// reused); the prompt is read in 6-token windows as Strata's verify windows read a short prompt; decode advances
-// one token per window. Placement is Strata's pinned placement derived from the arguments, with no tail skip unless
-// STRATA_ROUTE_TAIL_SKIP asks for one (canonical mode).
-// Not yet: sampling (temperature > 0 is refused), images, logit bias, adapters, control vectors, drafts, the batched
-// prompt path, prefix reuse. The refusals keep serve in step; none of them exits.
+// Startup values are resolved once (engine/effective_settings.hpp) and so is placement (engine/strata_residency.hpp,
+// Strata's pinned ranking, with no tail skip unless STRATA_ROUTE_TAIL_SKIP asks for one). A request this backend
+// cannot serve (control vectors, the router capture site, an unknown adapter) is refused, and serve stays up.
 #include "engine/model_backend.hpp"
 
 #include <algorithm>
@@ -16,8 +15,11 @@
 #include <memory>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 #include "engine/checkpoint_policy.hpp"
+#include "engine/effective_settings.hpp"
+#include "engine/strata_residency.hpp"
 #include "hooks/adapter_file.hpp"
 #include "hooks/capture.hpp"
 #include "hooks/image_rows.hpp"
@@ -25,14 +27,10 @@
 #include "model/flash_next.hpp"
 #include "model/layer_replay.hpp"
 #include "strata/artifact/gguf_split.hpp"
+#include "strata/kernels/native_router.hpp"
 
 namespace qe {
 
-
-bool strata_residency(const model::FlashNextModel& model, const std::string& profile, int64_t cache_slots,
-                      double ram_budget_gib, std::vector<uint8_t>& gpu_set, std::vector<uint8_t>& ram_set,
-                      int64_t& n_gpu, int64_t& n_ram, std::string& err, std::vector<uint8_t>* logical_set = nullptr,
-                      std::vector<uint8_t>* logical_ram = nullptr, std::vector<int32_t>* rank_out = nullptr);
 
 namespace {
 
@@ -46,8 +44,14 @@ public:
     std::unique_ptr<model::GpuLayerReplay> replay;
     protocol::EngineArgs args;
     int64_t n_gpu = 0, n_ram = 0;
+    bool fixed_placement = true;   // set at open: see placement_fixed()
     std::vector<float> logits;
     int window = 6;   // Strata's verify-window cap for these arguments (EngineArgs::verify_window)
+
+    // Nothing moves experts between requests when every expert has its own VRAM slot, or when nothing adapts the
+    // cache: no --adapt-every, no QE_LOOKAHEAD demand reads, no QE_TRELLIS_LRU admissions, no QE_RAM_ADAPT host-store
+    // moves (serve_loop.hpp: PIN 1).
+    bool placement_fixed() const override { return fixed_placement; }
     struct Adapter { int handle; int rank; int layer; float scale; uint64_t key; std::string path; };
     std::vector<std::pair<std::string, Adapter>> adapters;   // in load order
     std::string active;                                      // the id last activated ("" = none)
@@ -117,6 +121,7 @@ public:
         int64_t needs() const { return snap.kv_to > snap.kv_from ? snap.kv_from : p; }   // cells that must still hold toks
     };
     std::vector<Ckpt> ckpts;
+    effective::Settings eff;   // the values below come from it at open (effective_settings.hpp)
     size_t ckpt_max = 6;
     int64_t ckpt_min = 512, park_cells = 32768, root_token = 248045;
     size_t cache_bytes = (size_t) 3072 << 20;
@@ -250,7 +255,12 @@ public:
     protocol::InfoFields info() const override {
         protocol::InfoFields f;
         f.context = args.max_context;
-        f.kv = args.kv;
+        f.kv = eff.kv;   // what the replay keeps, not the --kv argument (effective_settings.hpp)
+        if (eff.conv.checkpoints > 0) {
+            f.conversation_cache_slots = (int64_t) eff.conv.checkpoints;
+            f.conversation_cache_mib = eff.conv.cache_mib;
+            f.conversation_cache_min_tokens = eff.conv.min_tokens;
+        }
         f.expert_slots = n_gpu;
         f.spec = args.spec;
         f.pool_workers = args.pool_workers;
@@ -287,7 +297,10 @@ public:
         // the chunks end at first_window_at = from - 1, and a capture starts there or later (capfrom >= from - 1).
         // A chunk costs about a second whatever its size (it feeds most of a layer's experts to the GPU), so a
         // short stretch is cheaper in windows: at least prompt_min tokens (QE_PROMPT_MIN, default 96).
-        if (batched && (!capturing || cap_lo >= first_window_at) && embd_rows == nullptr && first_window_at - start >= std::max(short_read, prompt_min)) {
+        const char* single_env = std::getenv("QE_DFLASH2_DIAG_SINGLE");
+        const bool single_prompt = replay->dflash2_ready() && std::getenv("QE_DFLASH2_DIAG_AT") &&
+                                   single_env && std::strcmp(single_env, "1") == 0;
+        if (batched && !single_prompt && (!capturing || cap_lo >= first_window_at) && embd_rows == nullptr && first_window_at - start >= std::max(short_read, prompt_min)) {
             const int64_t cmax = replay->prompt_begin(first_window_at - start, err);
             if (cmax < 0) return false;
             struct EndRead {
@@ -323,7 +336,7 @@ public:
             if (capturing && !dumped && p == first_window_at && p > start) { dump_state_at(p); dumped = true; }
             // windows of window, re-aligned at first_window_at (SCORE: the scored part starts its own windows)
             const int64_t limit = next_save(p, p < first_window_at ? first_window_at : n);
-            const int T = (int) std::min<int64_t>(window, limit - p);
+            const int T = (int) std::min<int64_t>(single_prompt && p < first_window_at ? 1 : window, limit - p);
             // only windows that meet [cap_lo, cap_hi) keep rows (Zeus review 01, S2: every window from position 0
             // used to, about 2 MiB a position with cap=all); the windows are consecutive, so the rows are too
             const bool cap_this = capturing && p + T > cap_lo && p < cap_hi;
@@ -352,6 +365,9 @@ public:
     serve::GenOutcome generate(const serve::GenRequest& req, const serve::LineOut& out, const std::atomic<bool>& stop) override {
         serve::GenOutcome r;
         auto refuse = [&](const char* m) { r.kind = serve::GenOutcome::Kind::Refused; r.error = m; return r; };
+        const bool dflash = replay->dflash2_ready();
+        if (dflash && protocol::invalid_dflash_threshold(req))
+            return refuse("spec_min_p applies only to MTP, use zero with --dflash2");
         // GENI (ENGINE_PROTOCOL_SPEC.md 2.2): the encoder's rows replace the <|image_pad|> embeddings, and every
         // cell gets its M-RoPE position (hooks/image_rows.hpp)
         hooks::ImagePlan img;
@@ -465,9 +481,9 @@ public:
         }
         if (start > 0) out(protocol::resume_line(start));
         r.done.reused = start;
-        const bool use_mtp = replay->mtp_ready() && mtp_spec >= 2;
+        const bool use_draft = replay->draft_ready() && mtp_spec >= 2;
         const bool read_ok = read(ids, n, &out, stop, last, read_n, cancelled, err, {}, n - 1, start,
-                                  req.image ? &row_ptr : nullptr, use_mtp, !req.image);
+                                  req.image ? &row_ptr : nullptr, use_draft && !dflash, !req.image);
         save_at.clear();
         save_root = park_from = -1;
         if (req.image) cells.clear();   // cells read with a picture's positions: no checkpoint holds them
@@ -487,8 +503,8 @@ public:
         if (cancelled) { r.done.finish = protocol::Finish::Cancel; return r; }
         const auto t1 = Clock::now();
         r.done.finish = protocol::Finish::Length;
-        if (use_mtp) {
-            // Draft and verify (Strata's serve loop, generate.cpp:13328-13552, with the MTP drafts only): a window is
+        if (use_draft) {
+            // Draft and verify (Strata's serve loop, generate.cpp:13328-13552): a window is
             // the token to feed and the drafts after it; row t's pick is the model's token after window[t]; drafts
             // are kept while they equal the picks; the state advances by the kept rows; the draft layer then guesses
             // what follows the last kept pick.
@@ -501,12 +517,20 @@ public:
             std::vector<int32_t> hist(ids.begin(), ids.begin() + (size_t) p);   // the tokens before the window
             struct Defer {
                 model::GpuLayerReplay* r;
-                ~Defer() { std::string e; r->set_defer_commit(false); r->set_head_picks(false, e); }
+                ~Defer() {
+                    std::string e;
+                    r->set_defer_commit(false);
+                    r->set_head_split(0);
+                    // QE_ROUTER_SHADOW=1: the router's shadow counts so far (strata native_router.hpp)
+                    const std::string line = strata::kernels::native_router_shadow_line();
+                    if (!line.empty()) std::fprintf(stderr, "istos: %s\n", line.c_str());
+                    r->set_head_picks(false, e);
+                }
             } defer{replay.get()};
             // greedy: the picks and the non-finite guard on the device, only T ids come back
             const bool dev_picks = plain_greedy;
             // sampled generation keeps the window's logits on the device as greedy does (Ares review 14; was
-            // QE_DEV_SAMPLE=1, fixed on: parked/QE_DEV_SAMPLE.patch restores the host path): the non-finite guard from
+            // QE_DEV_SAMPLE=1, now always on): the non-finite guard from
             // the head's device flags and every row's pick in one sampler launch (pick_rows: the per-row calls'
             // counters and penalty histories), instead of 3.8 MiB of logits to the host per 4-row window, a host scan
             // and one sampler launch and read-back per row
@@ -520,6 +544,19 @@ public:
                 return r;
             };
             if ((dev_picks || dev_sample) && !replay->set_head_picks(true, err)) return fatal(err);
+            {
+                // QE_HEAD_SPLIT (Hermes E2): the decode windows' head may skip rows that cannot reach a pick: greedy needs
+                // each row's top 1, a top-k sampler (k <= 20, temperature > 0) its top k, when there are no penalties,
+                // bias or min-p (they could lift a skipped row). Anything else keeps the dense head.
+                const bool neutral = std::min(spec.penalty_last_n, 4096) <= 0 ||
+                                     (spec.penalty_repeat == 1.0f && spec.penalty_freq == 0.0f && spec.penalty_present == 0.0f);
+                int split_k = 0;
+                if (!dflash && bias.empty() && neutral) {
+                    if (spec.greedy) split_k = 1;
+                    else if (spec.top_k >= 1 && spec.top_k <= 20 && spec.temperature > 0.0f && spec.min_p <= 0.0f) split_k = spec.top_k;
+                }
+                replay->set_head_split(split_k);
+            }
             // QE_PROFILE: the loop's own host time per window outside forward_window (the picks, the commit, the draft)
             static const bool loop_prof = [] { const char* v = std::getenv("QE_PROFILE"); return v != nullptr && std::atoi(v) > 0; }();
             double lp_fwd = 0, lp_pick = 0, lp_commit = 0, lp_draft = 0, lp_rest = 0;
@@ -535,22 +572,53 @@ public:
                 }
             } lp_report{loop_prof, lp_fwd, lp_pick, lp_commit, lp_draft, lp_rest, lp_windows};
             Clock::time_point lp_t = lp_now();
+            static const bool trace_draft = [] { const char* v = std::getenv("QE_DRAFT_TRACE"); return v && std::atoi(v) != 0; }();
+            Clock::time_point round_start = lp_t, verify_start = lp_t;
+            // QE_DEV_ACCEPT=1 (Athena's engine kernel comparison #1): a window that ran as the full-window graph does
+            // not wait for its head; the picks (greedy or sampled), the accept count, the commit and the MTP round
+            // and chain are queued behind it on the device and the host waits once. The same tokens; the host
+            // recomputes the accept count from the picks and stops on any difference.
+            static const bool dev_accept_on = [] { const char* v = std::getenv("QE_DEV_ACCEPT"); return v && v[0] == '1'; }();
+            static const float dev_cum_thr = [] { const char* v = std::getenv("QE_SPEC_CUM"); return v && *v ? (float) std::atof(v) : 0.0f; }();
+            const bool dev_accept = dev_accept_on && !dflash && (dev_picks || dev_sample) && min_p <= 0.0f && dev_cum_thr <= 0.0f;
+            const int fused_steps = std::min(mtp_spec - 1, 15);
+            struct DeferOff { model::GpuLayerReplay* r; ~DeferOff() { r->set_defer_head_wait(false); } } defer_off{replay.get()};
             while (!done && made < req.max_new) {
+                bool fused = false;
                 if (!first) {
                     replay->set_defer_commit(true);
+                    const bool fused_want = dev_accept && T >= 2 && fused_steps >= 1 && p + T - 1 + fused_steps < max_context - 1;
+                    replay->set_defer_head_wait(fused_want);
                     if (loop_prof) { lp_rest += lp_ms(lp_t, lp_now()); lp_t = lp_now(); }
                     if (!replay->forward_window(window, p, T, logits.data(), {}, nullptr, err)) return fatal(err);
+                    fused = fused_want && replay->window_full();
+                    replay->set_defer_head_wait(false);
                     if (loop_prof) { lp_fwd += lp_ms(lp_t, lp_now()); lp_t = lp_now(); ++lp_windows; }
                 }
                 // the picks: row t after window[0..t]
                 bool finite = true;
-                if (dev_sample && !first) {   // (the first window's logits came from the prompt read: the host path below)
+                int dev_a = -1, nd_fused = 0;
+                if (fused) {   // the device path: one wait for the picks, the accept count, the commit and the drafts
+                    if (dev_sample) {
+                        spec.counter = (uint64_t) p;
+                        if (!replay->pick_rows(T, spec, hist, window, outv, err, false)) return fatal(err);
+                    }
+                    const int limit = (int) std::min<int64_t>(req.max_new - made, 1 << 30);
+                    if (!replay->fused_tail(T, dev_sample, kEos[0], kEos[1], limit, fused_steps, err) ||
+                        !replay->fused_tail_read(dev_a, outv, drafts, dprob, nd_fused, err))
+                        return fatal(err);
+                    for (int t = 0; t < T; ++t) {
+                        finite = finite && replay->head_row_finite(t);
+                        hist.push_back(window[t]);
+                    }
+                }
+                if (dev_sample && !first && !fused) {   // (the first window's logits came from the prompt read: the host path below)
                     for (int t = 0; t < T; ++t) finite = finite && replay->head_row_finite(t);
                     spec.counter = (uint64_t) p;
                     if (!replay->pick_rows(T, spec, hist, window, outv, err)) return fatal(err);
                     for (int t = 0; t < T; ++t) hist.push_back(window[t]);
                 }
-                for (int t = 0; t < T && !(dev_sample && !first); ++t) {
+                for (int t = 0; t < T && !(dev_sample && !first) && !fused; ++t) {
                     const float* row = logits.data() + (size_t) t * (size_t) V;
                     hist.push_back(window[t]);
                     if (dev_picks && !first) {   // the first window's logits came from the prompt read
@@ -576,8 +644,9 @@ public:
                 // nothing is kept past an end token or past what this request may emit
                 for (int i = 0; i <= a; ++i)
                     if (outv[i] == kEos[0] || outv[i] == kEos[1] || made + i + 1 >= req.max_new) { a = i; break; }
+                if (fused && a != dev_a) return fatal("device-side acceptance disagrees with the host (" + std::to_string(dev_a) + " against " + std::to_string(a) + ")");
                 if (loop_prof && !first) { lp_pick += lp_ms(lp_t, lp_now()); lp_t = lp_now(); }
-                if (!first && !replay->commit(a + 1, err)) return fatal(err);
+                if (!first && !fused && !replay->commit(a + 1, err)) return fatal(err);
                 if (loop_prof && !first) { lp_commit += lp_ms(lp_t, lp_now()); lp_t = lp_now(); }
                 if (!finite) { r.done.finish = protocol::Finish::Nonfinite; session.clear(); drop_ckpts(); break; }
                 if (!first) {
@@ -585,6 +654,13 @@ public:
                     if (!req.image) { cells.resize((size_t) p); cells.insert(cells.end(), window, window + a + 1); }
                     r.done.drafts_offered += T - 1;
                     r.done.drafts_accepted += a;
+                }
+                if (trace_draft) {
+                    const auto end = lp_now();
+                    std::fprintf(stderr, "draft_window backend=%s start=%lld offered=%d accepted=%d emitted=%d round_ms=%.3f draft_ms=%.3f verify_ms=%.3f rejected=%d\n",
+                                 dflash ? "dflash2" : "mtp", (long long) made, T - 1, a, a + 1,
+                                 lp_ms(round_start, end), lp_ms(round_start, verify_start), lp_ms(verify_start, end),
+                                 (int) (a < T - 1 && window[a + 1] != outv[a]));
                 }
                 hist.resize((size_t) (p + a + 1));
                 for (int i = 0; i <= a && !done; ++i) {
@@ -600,17 +676,31 @@ public:
                 // The first round too: its window is the last prompt token alone, whose cell read() leaves to the
                 // first draft round (Zeus review 04 F2). The stop flag is read once, so a STOP cannot skip the write.
                 const bool stopped = !done && stop.load();
-                if ((done || stopped) && !replay->mtp_prefill(a + 1, outv, p, err)) return fatal(err);
+                // (the fused round already wrote the kept rows' draft-layer cells)
+                if (!dflash && !fused && (done || stopped) && !replay->mtp_prefill(a + 1, outv, p, err)) return fatal(err);
                 if (done) break;
                 if (stopped) { r.done.finish = protocol::Finish::Cancel; break; }
                 int nd = 0;
                 if (loop_prof) { lp_rest += lp_ms(lp_t, lp_now()); lp_t = lp_now(); }
-                if (!replay->mtp_draft(T, outv, p, a, mtp_spec - 1, min_p, drafts, dprob, nd, err)) return fatal(err);
+                if (trace_draft) round_start = lp_now();
+                if (fused) nd = nd_fused;   // the drafts came with the window's one wait
+                else if (!replay->propose_drafts(T, outv, p, a, mtp_spec - 1, min_p, drafts, dprob, nd, err)) return fatal(err);
+                if (trace_draft) verify_start = lp_now();
                 if (loop_prof) { lp_draft += lp_ms(lp_t, lp_now()); lp_t = lp_now(); }
                 p += a + 1;
                 window[0] = outv[a];
                 T = 1;
-                while (T - 1 < nd && T < mtp_spec && (min_p <= 0.0f || dprob[T - 1] >= min_p)) {
+                // QE_SPEC_CUM: a draft joins the window only while the drafts' cumulative probability (the chance
+                // that all of them are kept, as the draft layer estimates it) stays at or above it (0 = off), so a
+                // confident run drafts deep and an uncertain one stops early (Ares review 72, adaptive depth)
+                static const float cum_thr = [] { const char* v = std::getenv("QE_SPEC_CUM"); return v && *v ? (float) std::atof(v) : 0.0f; }();
+                float cum = 1.0f;
+                while (T - 1 < nd && T < mtp_spec) {
+                    if (!dflash) {
+                        if (min_p > 0 && dprob[T - 1] < min_p) break;
+                        cum *= dprob[T - 1];
+                        if (cum < cum_thr) break;
+                    }
                     window[T] = drafts[T - 1];
                     ++T;
                 }
@@ -621,12 +711,34 @@ public:
         } else {
             int64_t pos = n;
             int pick_row = 0;   // the last prompt token is a window of its own
+            // after the first token the logits stay on the device: the greedy pick and the non-finite guard come
+            // from the head (the drafted path's head picks), so one id comes back instead of the whole logits row
+            // (Ares review 61, item 2). Sampled requests too (Ares review 72): their sampler (pick) reads the device
+            // logits either way, so the 1 MB copy, its host copy and the host scan per token were pure overhead
+            // (a few percent of Qwen4 decode, the same tokens). QE_DEV_GREEDY=0: the host scan of every row.
+            static const bool dev_greedy_on = [] { const char* v = std::getenv("QE_DEV_GREEDY"); return !(v && v[0] == '0'); }();
+            const bool dev_greedy = dev_greedy_on;
+            struct PicksOff {
+                model::GpuLayerReplay* r; bool on;
+                ~PicksOff() { std::string e; if (on) r->set_head_picks(false, e); }
+            } picks_off{replay.get(), dev_greedy};
+            if (dev_greedy && !replay->set_head_picks(true, err)) {
+                r.kind = serve::GenOutcome::Kind::Fatal;
+                r.error = err;
+                return r;
+            }
+            bool on_device = false;   // this step's pick came from the device (every step after the first)
             for (int64_t made = 0; made < req.max_new;) {
                 int64_t top = 0;
                 bool finite = true;
-                for (int64_t v = 0; v < V; ++v) {
-                    finite = finite && std::isfinite(last[(size_t) v]);
-                    if (last[(size_t) v] > last[(size_t) top]) top = v;
+                if (on_device) {
+                    top = replay->head_pick(0);
+                    finite = replay->head_row_finite(0);
+                } else {
+                    for (int64_t v = 0; v < V; ++v) {
+                        finite = finite && std::isfinite(last[(size_t) v]);
+                        if (last[(size_t) v] > last[(size_t) top]) top = v;
+                    }
                 }
                 // the state that produced the non-finite row is not kept for a continued turn, as on the MTP path
                 // (Zeus review 01, S4)
@@ -658,7 +770,8 @@ public:
                 }
                 session.push_back(tok);
                 if (!req.image) { cells.resize((size_t) pos); cells.push_back(tok); }
-                last.assign(logits.begin(), logits.begin() + (size_t) V);
+                if (dev_greedy) on_device = true;
+                else last.assign(logits.begin(), logits.begin() + (size_t) V);
                 ++pos;
             }
         }
@@ -807,25 +920,45 @@ std::unique_ptr<serve::Backend> make_model_backend(const protocol::EngineArgs& a
     cfg.ple_gguf = a.ple_gguf;
     cfg.max_positions = a.max_context;
     cfg.experts = model::ReplayConfig::Experts::Strata;
-    if (!strata_residency(*b->model, a.expert_profile, a.expert_cache, a.resident_budget_gib, cfg.gpu_set, cfg.ram_set,
-                          b->n_gpu, b->n_ram, err, &cfg.logical_set, &cfg.logical_ram, &cfg.rank))
-        return nullptr;
+    {   // serve: the physical sets, the logical prefixes (QE_SKIP_LOGICAL) and the ranks (QE_TRELLIS_LRU's ages)
+        placement::RankedOptions want;
+        want.logical_gpu = want.logical_ram = want.rank = true;
+        placement::RankedPlan plan;
+        if (!strata_residency(*b->model, a.expert_profile, a.expert_cache, a.resident_budget_gib, want, plan, err))
+            return nullptr;
+        cfg.gpu_set = std::move(plan.gpu);
+        cfg.ram_set = std::move(plan.ram);
+        b->n_gpu = plan.n_gpu;
+        b->n_ram = plan.n_ram;
+        cfg.logical_set = std::move(plan.logical_gpu);
+        cfg.logical_ram = std::move(plan.logical_ram);
+        cfg.rank = std::move(plan.rank);
+        const auto& geo = b->model->geometry();
+        const bool all_resident = b->n_gpu >= (int64_t) geo.n_layers * (int64_t) geo.n_expert;
+        const auto env_on = [](const char* name) { const char* v = std::getenv(name); return v != nullptr && std::atoi(v) != 0; };
+        b->fixed_placement = all_resident || (a.adapt_every <= 0 && !env_on("QE_LOOKAHEAD") && !env_on("QE_TRELLIS_LRU") &&
+                                              !env_on("QE_RAM_ADAPT"));   // RAM_ADAPT moves host experts to storage
+    }
     const double frac = a.pcie_frac < 0 ? 0.55 : a.pcie_frac;
     cfg.pcie_num = std::max(0, std::min(256, (int) (frac * 256.0 + 0.5)));
     cfg.mtp_dir = a.mtp_dir;
+    cfg.dflash2_dir = a.dflash2_dir;
     cfg.pool_workers = a.pool_workers;
     cfg.mtp_max_t = std::max(2, std::min(a.spec, 8));
-    b->mtp_spec = a.mtp_dir.empty() ? 0 : std::min(a.spec, 8);
+    b->mtp_spec = (a.mtp_dir.empty() && a.dflash2_dir.empty()) ? 0 : std::min(a.spec, 8);
     b->mtp_min_p = a.spec_min_p;
     b->short_read = a.short_read;
     if (const char* v = std::getenv("QE_PROMPT_MIN")) b->prompt_min = std::max(1, std::atoi(v));
     if (const char* v = std::getenv("QE_SCORE_PREFIX_BATCHED")) b->score_prefix = std::atoi(v) != 0;
     if (const char* v = std::getenv("QE_DUMP_STATE")) b->dump_state = v;
-    if (const char* v = std::getenv("QE_CONV_CHECKPOINTS")) b->ckpt_max = (size_t) std::max(0, std::atoi(v));
-    if (const char* v = std::getenv("QE_CONV_CHECKPOINT_MIN")) b->ckpt_min = std::max(1, std::atoi(v));
-    if (const char* v = std::getenv("QE_CONV_PARK_CELLS")) b->park_cells = std::max(0, std::atoi(v));
-    if (const char* v = std::getenv("QE_CONV_ROOT_TOKEN")) b->root_token = std::atoi(v);
-    if (const char* v = std::getenv("QE_CONV_CACHE_MIB")) b->cache_bytes = (size_t) std::max(0, std::atoi(v)) << 20;
+    // the effective KV format and conversation cache, resolved once for this setup and for INFO (effective_settings.hpp)
+    b->eff = effective::resolve(a, [](const char* name) -> const char* { return std::getenv(name); });
+    for (const auto& note : b->eff.notes) std::fprintf(stderr, "istos: %s\n", note.c_str());
+    b->ckpt_max = b->eff.conv.checkpoints;
+    b->ckpt_min = b->eff.conv.min_tokens;
+    b->park_cells = b->eff.conv.park_cells;
+    b->root_token = b->eff.conv.root_token;
+    b->cache_bytes = (size_t) b->eff.conv.cache_mib << 20;
     b->max_context = a.max_context;
     cfg.adapt_every = a.adapt_every;
     cfg.adapt_swaps = a.adapt_swaps;

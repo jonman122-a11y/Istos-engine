@@ -10,6 +10,14 @@
 // [(p - m + 1) k, (p + 1) k), m = 12 / k, taken circularly; the weight is lut[index] * scale[row]. Every weight
 // decodes on its own.
 //
+// Codec "int8-row" (header "codec": "int8-row", k: 8; agreed with Athena 2026-12-12, trellis_format.py INT8_ROW):
+// the same container, regions and tile order, but each weight is its own int8 symbol: byte p of a tile is the
+// two's-complement weight at position p (the k = 8 stream, LSB-first), and the weight is int8 * scale[row], with
+// scale = fp16(rowmax / 127) (0 for a row that is all zero or underflows). Its lut region is present and zero. A file
+// with no codec is the trellis code (k 1-4); k = 8 needs the codec, and the codec needs k = 8. An int8 file reports
+// k() == 8 like an FP8 file: FP8 comes only as a whole pack (fp8(), refused in a mixed pack), so within a trellis
+// or mixed layer k == 8 means int8-row.
+//
 // In the engine a trellis expert is GPU-only (its decode is ALU-bound on a CPU). Its blob, the unit the cache, the
 // host store and a PCIe upload move, is three segments back to back, each 16-byte aligned:
 //   [gate: scale fp16 [n_ff] | words] [up: the same] [down: scale fp16 [n_embd] | words]
@@ -40,7 +48,11 @@ namespace qe::model {
 
 // Expert format ids of the registry (experts/formats.hpp): 1000 + k bits per weight.
 constexpr int32_t kTrellisTypeBase = 1000;
-constexpr int kFp8K = 8;   // the "bit width" an FP8 file reports: kTrellisTypeBase + 8 is its format id
+// kTrellisTypeBase + 8 is the format id of an FP8 layer and of an int8-row one alike (an int8-row file reports k 8
+// too); the id is a label only (no kernel is chosen by it: a trellis layer skips the registry's kernels), and the
+// layer's pack tells the two apart (TrellisLayer::fp8(), the replay's LayerState::fp8).
+constexpr int kFp8K = 8;   // the "bit width" an FP8 file reports
+constexpr int kInt8K = 8;  // the bit width an int8-row file reports
 inline bool is_trellis_type(int32_t t) {
     return (t >= kTrellisTypeBase + 1 && t <= kTrellisTypeBase + 4) || t == kTrellisTypeBase + kFp8K;
 }
@@ -62,6 +74,8 @@ public:
     const uint32_t* words(int e) const { return words_ + (size_t) e * (size_t) tiles_ * (size_t) (8 * k_); }
     // one expert's segment of a blob: scale then words (an FP8 file: its header's segment size)
     size_t segment_bytes() const { return fp8_ ? fp8_seg_ : segment_bytes(rows_, cols_, k_); }
+    // codec int8-row (see the top of this file): k() == 8, weight = int8 symbol * scale[row]
+    bool int8() const { return int8_; }
     // an FP8 file (format qfp8e): the segment's region offsets (edit: -1 for gate and up)
     bool fp8() const { return fp8_; }
     int64_t fp8_edit_offset() const { return fp8_edit_; }
@@ -81,6 +95,7 @@ private:
     static std::unique_ptr<TrellisFile> open_fp8(std::unique_ptr<TrellisFile> f, std::string& err);
     std::vector<int32_t> ids_;
     int experts_ = 0, rows_ = 0, cols_ = 0, k_ = 0;
+    bool int8_ = false;
     bool fp8_ = false;
     size_t fp8_seg_ = 0;
     int64_t fp8_edit_ = -1, fp8_weight_ = 0;
