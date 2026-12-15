@@ -1,6 +1,8 @@
 <h1 align="center">
-  <img src="docs/istos.svg" width="72" height="72" alt=""><br>
-  Istos Engine
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/istos-dark.svg">
+    <img src="docs/istos-light.svg" width="380" alt="Istos Engine">
+  </picture>
 </h1>
 
 <p align="center">
