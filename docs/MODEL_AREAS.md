@@ -11,13 +11,7 @@ Flash-Next supports native IQ3_S and experimental trellis packs, model-assisted 
 
 ## Build the Qwen4 executable
 
-Follow the Windows prerequisites in the README, including the pinned sibling llama.cpp checkout. From the Istos repository in the same Developer PowerShell, build Qwen4 into its own directory. [Windows build instructions](../README.md#build-on-windows)
-
-```powershell
-$ggmlSource = (Resolve-Path ../llama.cpp).Path
-cmake -S . -B build-qwen4 -G Ninja "-DQE_GGML_DIR=$ggmlSource" -DQE_CUDA=ON -DQE_CUDA_ARCH=86 -DQE_MODEL=QWEN4_35B
-cmake --build build-qwen4 --parallel 2
-```
+Follow the [Windows developer guide](BUILD.md) for the prerequisites and pinned llama.cpp checkout. The [Qwen4 build](BUILD.md#qwen4) produces `build-qwen4/istos-qwen4.exe`.
 
 Launch the matching executable directly, or place both executables from the same revision side by side. When `--serve` receives a `--native` GGUF, it checks the model geometry before loading. If the sibling matches, the first process starts it with the original arguments and standard handles, then returns its exit code. A missing sibling or an unsupported geometry produces a startup error before `READY`. [Dispatch implementation](../src/engine/model_area.cpp)
 

@@ -6,13 +6,12 @@
 </h1>
 
 <p align="center">
-  Run Qwen mixture-of-experts models on a single NVIDIA GPU with C++ and CUDA.
+  Run Qwen mixture-of-experts models locally on one NVIDIA GPU.
 </p>
 
 <p align="center">
-  <a href="#build-on-windows">Build</a> ·
-  <a href="docs/MODEL_AREAS.md#serve-a-prepared-qwen4-pack">Run Qwen4</a> ·
-  <a href="tools/mtp/README.md">MTP</a> ·
+  <a href="#get-started">Get started</a> ·
+  <a href="#supported-models">Models</a> ·
   <a href="docs/BENCHMARKS.md#qwen4-decode-experiments">Benchmarks</a> ·
   <a href="docs/ENGINE_UPDATE.md">Updates</a>
 </p>
@@ -32,6 +31,12 @@ Istos generated **229.0 tokens/s** with IQ3_XXS weights and native multi-token p
 
 Measured in separate development runs on **one 24 GB RTX 3090**, a Ryzen 7 9800X3D and Windows 11. Prefill measures input speed. The other rows measure generation. [Test settings and limitations](docs/BENCHMARKS.md#qwen4-decode-experiments)
 
+## Get started
+
+Istos is currently available as source code for Windows. Qwen4 needs a prepared model, expert pack, tokenizer and expert profile. A standard GGUF download alone won’t run.
+
+[Developer guide](docs/BUILD.md) · [Qwen4 setup](docs/MODEL_AREAS.md#serve-a-prepared-qwen4-pack) · [MTP setup](tools/mtp/README.md) · [Report an issue](https://github.com/jonman122-a11y/Istos-engine/issues)
+
 ## Supported models
 
 Qwen4 selects eight of 256 experts per layer for each token. Istos keeps frequently used experts in VRAM, holds others in a configurable host RAM budget and loads the rest from SSD. The scheduler can run an expert as soon as its weights arrive while other transfers continue.
@@ -44,50 +49,6 @@ With `--spec 3`, the MTP draft layer proposes up to two additional tokens. Qwen4
 | **Qwen3.8-Flash-Next** | IQ3_S and experimental Trellis packs, speculative decoding, conversation checkpoints, [image embeddings](tools/vision/README.md) and [residual adapters](tools/training/qe_fit) |
 
 Istos also includes [DeepSeek CPU inspection and routing tools](docs/MODEL_AREAS.md#deepseek-cpu-tools) and experimental [Chatterbox Nano speech code](src/nano).
-
-## Build on Windows
-
-**For inference**, bring a compatible model, prepared expert pack, tokenizer and expert profile. The source release omits model weights, pack exporters and evaluation inputs. A stock GGUF alone is insufficient. [Check the Qwen4 input requirements](docs/MODEL_AREAS.md#serve-a-prepared-qwen4-pack) before building.
-
-Open an x64 Developer PowerShell for Visual Studio 2022 with C++ build tools, Git, CMake 3.26 or newer and Ninja. For the RTX 3090 build below, install CUDA Toolkit 13.0 with `nvcc` on `PATH`. Keep both repositories in the same parent directory.
-
-```powershell
-git clone https://github.com/jonman122-a11y/Istos-engine.git
-git clone https://github.com/ggml-org/llama.cpp.git
-git -C llama.cpp switch --detach 3cf03257f219afbe7334045ff7c6a06ac68c627d
-Set-Location Istos-engine
-$ggmlSource = (Resolve-Path ../llama.cpp).Path
-```
-
-### Qwen4
-
-```powershell
-cmake -S . -B build-qwen4 -G Ninja "-DQE_GGML_DIR=$ggmlSource" -DQE_CUDA=ON -DQE_CUDA_ARCH=86 -DQE_MODEL=QWEN4_35B
-cmake --build build-qwen4 --parallel 2
-```
-
-Run `build-qwen4/istos-qwen4.exe` with the [prepared pack example](docs/MODEL_AREAS.md#serve-a-prepared-qwen4-pack). The example uses UD-Q4_K_M. For the IQ3_XXS path, supply the matching assets and [draft runtime](tools/mtp/README.md), then follow the [MTP and split-head settings](docs/MODEL_AREAS.md#qwen4-draft-and-decode-settings).
-
-The native executable speaks the Strata protocol over standard input and output. Use the [Strata front end](https://github.com/Niko1221/Strata) for HTTP.
-
-### Flash-Next
-
-Each model uses a separate executable. To build `build-flash/istos.exe`, run these commands in the same shell.
-
-```powershell
-cmake -S . -B build-flash -G Ninja "-DQE_GGML_DIR=$ggmlSource" -DQE_CUDA=ON -DQE_CUDA_ARCH=86 -DQE_MODEL=FLASH_NEXT
-cmake --build build-flash --parallel 2
-```
-
-### CPU tests
-
-The [unit tests](tests/unit) use synthetic inputs and run without a GPU or model weights. Install Python 3.11 or later before configuring to include the CLI and process tests. Add `-DQE_VISION=ON` to include vision preprocessing.
-
-```powershell
-cmake -S . -B build-cpu -G Ninja "-DQE_GGML_DIR=$ggmlSource" -DQE_CUDA=OFF -DQE_TESTS=ON
-cmake --build build-cpu --parallel 2
-ctest --test-dir build-cpu --output-on-failure
-```
 
 ## Earlier comparisons
 
