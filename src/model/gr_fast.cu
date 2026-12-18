@@ -11,6 +11,12 @@
 #include <stdexcept>
 #include <string>
 
+#if defined(QE_PASCAL)
+#define QE_GR_CONSTANT
+#else
+#define QE_GR_CONSTANT __grid_constant__
+#endif
+
 namespace qe::model {
 
 namespace {
@@ -267,7 +273,7 @@ struct GrRows {
 };
 
 // grid (HC, T): gr_norm1_kernel for row blockIdx.y, xn of row t at xn + t * D
-__global__ void __launch_bounds__(THREADS) gr_norm_rows_kernel(const __grid_constant__ GrRows r, float* xn_all) {
+__global__ void __launch_bounds__(THREADS) gr_norm_rows_kernel(const QE_GR_CONSTANT GrRows r, float* xn_all) {
     const int tok = (int) blockIdx.y;
     const FusedGrArgs& a = r.a[tok];
     float* xn = xn_all + (size_t) tok * D;
@@ -306,7 +312,7 @@ __global__ void __launch_bounds__(THREADS) gr_norm_rows_kernel(const __grid_cons
 
 // gr_down1_kernel with one accumulator per token: each weight chunk is unpacked once and dotted with every row's xn
 template <int T>
-__global__ void __launch_bounds__(DOWN_WARPS * 32) gr_down_rows_kernel(const __grid_constant__ GrRows r, const float* __restrict__ xn) {
+__global__ void __launch_bounds__(DOWN_WARPS * 32) gr_down_rows_kernel(const QE_GR_CONSTANT GrRows r, const float* __restrict__ xn) {
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int rg = (int) blockIdx.x * DOWN_WARPS + warp;
     if (rg >= LR + HC) return;
@@ -354,7 +360,7 @@ __global__ void __launch_bounds__(DOWN_WARPS * 32) gr_down_rows_kernel(const __g
 
 // gr_up1c_kernel<COLS> over T rows: the warp's weight rows loaded once, each row's lo staged in shared memory
 template <int T, int COLS>
-__global__ void __launch_bounds__(THREADS) gr_up_rows_kernel(const __grid_constant__ GrRows r) {
+__global__ void __launch_bounds__(THREADS) gr_up_rows_kernel(const QE_GR_CONSTANT GrRows r) {
     constexpr int RPW = HC * COLS / WARPS;
     constexpr bool TWO = LR / 8 > 32;
     static_assert((HC * COLS) % WARPS == 0 && N % COLS == 0, "up rows per warp");
@@ -420,7 +426,7 @@ __global__ void __launch_bounds__(THREADS) gr_up_rows_kernel(const __grid_consta
 // 2 (down and up: the up half measured neutral), 0 off.
 constexpr int TW_ROWS = 2;
 template <int T>
-__global__ void __launch_bounds__(TW_ROWS * T * 32) gr_down_tw_kernel(const __grid_constant__ GrRows r, const float* __restrict__ xn) {
+__global__ void __launch_bounds__(TW_ROWS * T * 32) gr_down_tw_kernel(const QE_GR_CONSTANT GrRows r, const float* __restrict__ xn) {
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int rg = (int) blockIdx.x * TW_ROWS + warp % TW_ROWS;
     const int k = warp / TW_ROWS;
@@ -461,7 +467,7 @@ __global__ void __launch_bounds__(TW_ROWS * T * 32) gr_down_tw_kernel(const __gr
 // gr_up_rows_kernel<T, 2> with the tokens on warps: WARPS rows x T tokens, warp w = (row w % WARPS, token w / WARPS);
 // the same per-(row, token) operations, each token's lo in shared memory, the same final column sums.
 template <int T>
-__global__ void __launch_bounds__(THREADS * T) gr_up_tw_kernel(const __grid_constant__ GrRows r) {
+__global__ void __launch_bounds__(THREADS * T) gr_up_tw_kernel(const QE_GR_CONSTANT GrRows r) {
     constexpr int COLS = 2;
     constexpr bool TWO = LR / 8 > 32;
     static_assert(HC * COLS == WARPS, "one row per warp and token");

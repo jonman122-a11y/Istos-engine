@@ -25,6 +25,7 @@
 
 #include "engine/hang_watch.hpp"
 #include "engine/protocol.hpp"
+#include "engine/score_recovery.hpp"
 #include "engine/strata_residency.hpp"
 #include "experts/traffic_profile.hpp"
 #include "hooks/adapter_file.hpp"
@@ -165,23 +166,28 @@ int score_command(const std::vector<std::string>& args) {
         if (h < 0 || !replay->adapter_activate(h, err)) { std::fprintf(stderr, "score: adapter: %s\n", err.c_str()); return 1; }
         std::fprintf(stderr, "score: adapter at layer %d, rank %d, scale %g\n", f.layer, f.rank, (double) (f.alpha * adapter_scale));
     }
-    std::FILE* out = std::fopen(out_file.c_str(), "wb");
-    if (!out) { std::fprintf(stderr, "score: cannot write %s\n", out_file.c_str()); return 1; }
     const int64_t V = replay->n_vocab();
+    if (dump_topk < 0 || dump_topk > V) {
+        std::fprintf(stderr, "score: --dump-topk must be within the vocabulary\n");
+        return 2;
+    }
     for (size_t si = 0; si < seqs.size(); ++si)   // token ids within the vocabulary, as serve checks (Zeus review 01, S7)
         for (int32_t t : seqs[si])
             if (t < 0 || (int64_t) t >= V) {
                 std::fprintf(stderr, "score: sequence %zu has a token id %d outside the vocabulary (0..%lld)\n", si, (int) t,
                              (long long) (V - 1));
-                std::fclose(out);
                 return 2;
             }
+    if (seqs.empty()) { std::fprintf(stderr, "score: no sequences\n"); return 1; }
+    score_detail::ScoreFile score_output, dump_output;
+    if (!score_output.open(out_file)) { std::fprintf(stderr, "score: cannot stage %s\n", out_file.c_str()); return 1; }
+    std::FILE* out = score_output.get();
     // --dump-topk: a binary record per row for distribution comparisons between two runs:
     //   header int32 'QTOP', K;  per row: int32 ids[K], float32 logprobs[K] (most likely first)
     std::FILE* dump = nullptr;
     if (dump_topk > 0 && !dump_file.empty()) {
-        dump = std::fopen(dump_file.c_str(), "wb");
-        if (!dump) { std::fprintf(stderr, "score: cannot write %s\n", dump_file.c_str()); return 1; }
+        if (!dump_output.open(dump_file)) { std::fprintf(stderr, "score: cannot stage %s\n", dump_file.c_str()); return 1; }
+        dump = dump_output.get();
         const int32_t head[2] = {0x504F5451, dump_topk};
         std::fwrite(head, 4, 2, dump);
     }
@@ -197,35 +203,25 @@ int score_command(const std::vector<std::string>& args) {
 #endif
     std::vector<float> logits((size_t) window * (size_t) V);
     const size_t row = (size_t) (g.hc * g.n_embd);
-    int failed = 0;
     for (size_t si = 0; si < seqs.size(); ++si) {
         const auto& ids = seqs[si];
         const int64_t P = (int64_t) ids.size() - 1;   // positions 0..n-2 are read; the last id is only a target
         const auto t0 = std::chrono::steady_clock::now();
+        int64_t p_start = 0;
+        bool tried_batch = false;
+        if (!score_detail::start_sequence(*replay, ids, keep > 0, batched_tail, p_start, tried_batch, err)) {
+            std::fprintf(stderr, "score: sequence %zu: %s\nscore: discarding this run's score and dump\n", si, err.c_str());
+            return 1;
+        }
+        if (tried_batch) {
+            if (p_start == 0) std::fprintf(stderr, "score: sequence %zu: no prompt chunk fits; read in windows\n", si);
+            std::fprintf(stderr, "score: sequence %zu: %lld positions read batched, %lld scored in windows\n", si,
+                         (long long) p_start, (long long) (P - p_start));
+        }
         std::fprintf(out, "SEQ %zu %zu\n", si, ids.size());
         std::vector<std::vector<float>> cap(cap_layers.size());
-        bool ok = replay->reset(err);
         int64_t rows = 0;
-        replay->set_defer_commit(keep > 0);
-        int64_t p_start = 0;
-        if (batched_tail > 0 && P > (int64_t) batched_tail + 64 && replay->prompt_chunk_max() > 0) {
-            const int64_t pre = P - batched_tail;
-            const int64_t cmax = replay->prompt_begin(pre, err);
-            ok = cmax >= 0;
-            if (cmax == 0) std::fprintf(stderr, "score: sequence %zu: no prompt chunk fits; read in windows\n", si);
-            for (int64_t q = 0; q < pre && ok && cmax > 0;) {
-                const int Tc = (int) std::min<int64_t>(cmax, pre - q);
-                ok = replay->prompt_chunk(ids.data() + q, ids.data() + q + 1, q, Tc, err);
-                q += Tc;
-            }
-            std::string e2;
-            const bool ended = replay->prompt_end(e2);
-            if (ok && !ended) { ok = false; err = e2; }
-            p_start = cmax > 0 ? pre : 0;
-            if (ok) std::fprintf(stderr, "score: sequence %zu: %lld positions read batched, %lld scored in windows\n", si,
-                                 (long long) p_start, (long long) (P - p_start));   // actual (0: fell back to windows)
-        }
-        for (int64_t p = p_start; p < P && ok;) {
+        for (int64_t p = p_start; p < P;) {
             const int T = (int) std::min<int64_t>(window, last_alone && p < P - 1 ? P - 1 - p : P - p);
             const int kept = keep > 0 ? std::min(keep, T) : T;
             // QE_SCORE_COUNTS=1: the routed-entry counts (cumulative) before a sequence's last window, so a run's
@@ -233,11 +229,18 @@ int score_command(const std::vector<std::string>& args) {
             if (p + T >= P && std::getenv("QE_SCORE_COUNTS") != nullptr)
                 std::fprintf(stderr, "score: sequence %zu before its last window (positions %lld-%lld): %s\n", si, (long long) p,
                              (long long) (p + T - 1), replay->expert_counts().c_str());
-            ok = replay->forward_window(ids.data() + p, p, T, logits.data(), cap_layers, capture_dir.empty() ? nullptr : &cap, err);
-            if (ok && keep > 0) ok = replay->commit(kept, err);
+            if (!replay->forward_window(ids.data() + p, p, T, logits.data(), cap_layers, capture_dir.empty() ? nullptr : &cap, err) ||
+                (keep > 0 && !replay->commit(kept, err))) {
+                std::fprintf(stderr, "score: sequence %zu: %s\nscore: discarding this run's score and dump\n", si, err.c_str());
+                return 1;
+            }
+            if (!capture_dir.empty() && !score_detail::keep_capture_rows(cap, row, (size_t) rows, T, kept)) {
+                std::fprintf(stderr, "score: sequence %zu: incomplete capture at position %lld\n", si, (long long) p);
+                return 1;
+            }
             p += kept;
             const int64_t p0 = p - kept;
-            for (int t = 0; t < kept && ok; ++t) {
+            for (int t = 0; t < kept; ++t) {
                 const std::string line = hooks::format_score_row(logits.data() + (size_t) t * (size_t) V, V, p0 + t + 1,
                                                                  ids[(size_t) (p0 + t + 1)], topk, {});
                 std::fprintf(out, "%s\n", line.c_str());
@@ -271,41 +274,47 @@ int score_command(const std::vector<std::string>& args) {
             }
         }
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        if (!ok) {
-            std::fprintf(stderr, "score: sequence %zu: %s\n", si, err.c_str());
-            std::fprintf(out, "ERR score: %s\n", err.c_str());
-            ++failed;
-            continue;
-        }
         std::fprintf(out, "DONE score %lld %zu %.1f ok\n", (long long) rows, ids.size(), ms);
         std::fflush(out);
         std::fprintf(stderr, "score: sequence %zu: %lld rows in %.1f s\n", si, (long long) rows, ms / 1000.0);
         if (!capture_dir.empty() && !cap_layers.empty()) {
             hooks::CaptureLayout c;
             c.n_layers = g.n_layers; c.hc = g.hc; c.n_embd = g.n_embd; c.k = g.n_expert_used;
-            c.from = 0; c.to = P;
+            c.from = p_start; c.to = P;
             c.layers = cap_layers;
-            c.token_ids.assign(ids.begin(), ids.begin() + P);
+            c.token_ids.assign(ids.begin() + p_start, ids.begin() + P);
             c.extra = "\"engine\":\"istos 0.0.1\",\"replay\":\"score\"";
             hooks::CaptureWriter w;
             char name[64];
             std::snprintf(name, sizeof name, "/engine-seq%03zu.cap", si);
             bool wok = w.open(capture_dir + name, c, err);
-            for (int64_t p = 0; p < P && wok; ++p) {
+            for (int64_t p = 0; p < rows && wok; ++p) {
                 std::vector<const float*> r;
                 for (auto& v : cap) r.push_back(v.data() + (size_t) p * row);
                 wok = w.write_record(r);
+                if (!wok) err = "record write failed";
             }
-            if (!wok || !w.finish(err)) std::fprintf(stderr, "score: capture: %s\n", err.c_str());
+            if (!wok || !w.finish(err)) {
+                std::fprintf(stderr, "score: capture: %s\n", err.c_str());
+                return 1;
+            }
         }
     }
-    if (dump) std::fclose(dump);
-    std::fclose(out);
+    const bool score_closed = score_output.close();
+    const bool dump_closed = dump_output.close();
+    if (!score_closed || !dump_closed) {
+        std::fprintf(stderr, "score: could not write complete score or dump\n");
+        return 1;
+    }
+    if (!dump_output.publish() || !score_output.publish()) {
+        std::fprintf(stderr, "score: could not publish score or dump\n");
+        return 1;
+    }
     std::fprintf(stderr, "score: %s\n", replay->expert_counts().c_str());
     if (std::getenv("QE_PROFILE") != nullptr)   // the per-phase profile, with the prompt path's staging counts
         std::fprintf(stderr, "score: %s\n", replay->profile_report().c_str());
-    std::fprintf(stderr, "score: %zu sequences, %d failed\n", seqs.size(), failed);
-    return failed == 0 && !seqs.empty() ? 0 : 1;
+    std::fprintf(stderr, "score: %zu sequences, 0 failed\n", seqs.size());
+    return 0;
 }
 
 }  // namespace qe

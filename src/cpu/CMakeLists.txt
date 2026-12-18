@@ -1,0 +1,33 @@
+cmake_minimum_required(VERSION 3.26)
+project(istos_cpu LANGUAGES C CXX)
+if(NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
+  message(FATAL_ERROR "Istos CPU requires x64 MSVC")
+endif()
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_MSVC_RUNTIME_LIBRARY MultiThreaded)
+if(NOT ISTOS_SRC)
+  get_filename_component(ISTOS_SRC "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
+endif()
+foreach(flag BUILD_SHARED_LIBS LLAMA_BUILD_COMMON LLAMA_BUILD_TOOLS LLAMA_BUILD_TESTS
+             LLAMA_BUILD_SERVER LLAMA_BUILD_APP LLAMA_BUILD_EXAMPLES LLAMA_OPENSSL
+             GGML_NATIVE GGML_OPENMP GGML_CPU_REPACK GGML_BACKEND_DL GGML_AVX512
+             GGML_AVX_VNNI GGML_CUDA GGML_VULKAN GGML_RPC GGML_BLAS GGML_CCACHE
+             GGML_CPU_ALL_VARIANTS GGML_LLAMAFILE)
+  set(${flag} OFF CACHE BOOL "" FORCE)
+endforeach()
+foreach(flag GGML_CPU GGML_AVX GGML_AVX2 GGML_SSE42)
+  set(${flag} ON CACHE BOOL "" FORCE)
+endforeach()
+add_subdirectory("${CMAKE_BINARY_DIR}/llama-src" llama-build EXCLUDE_FROM_ALL)
+set(CMAKE_CXX_STANDARD 20)
+add_library(istos_pipe STATIC)
+foreach(file engine/protocol engine/serve_loop engine/journal engine/hang_watch
+             engine/telemetry engine/ws_trim util/json)
+  target_sources(istos_pipe PRIVATE "${ISTOS_SRC}/${file}.cpp")
+endforeach()
+target_include_directories(istos_pipe PUBLIC "${ISTOS_SRC}")
+target_compile_options(istos_pipe PRIVATE /utf-8 /EHsc)
+target_compile_definitions(istos_pipe PUBLIC QE_MODEL_QWEN4_35B=1)
+add_executable(istos-cpu cpu_main.cpp cpu_backend.cpp phase_check.cpp)
+target_link_libraries(istos-cpu PRIVATE istos_pipe llama psapi)
+target_compile_options(istos-cpu PRIVATE /W4 /WX /utf-8 /EHsc /permissive-)

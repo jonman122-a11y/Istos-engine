@@ -6,7 +6,7 @@
 </h1>
 
 <p align="center">
-  Run Qwen mixture-of-experts models locally on one NVIDIA GPU.
+  Run Qwen mixture-of-experts models locally on an NVIDIA GPU or an AVX2 CPU.
 </p>
 
 <p align="center">
@@ -37,9 +37,9 @@ Measured in separate development runs on **one 24 GB RTX 3090**, a Ryzen 7 9800X
 
 Extract the full ZIP to a new folder and open **Istos.exe**. The unsigned preview opens in its own window using [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/). Run **System tests → Run quick checks** before downloading a model. Sharing starts off. For Qwen4, the **IQ3_XXS** download is 25.2 GiB and preparation needs about 56.4 GiB of free disk space.
 
-Memory and GPU estimates are advisory. The packaged CUDA engines target NVIDIA SM 8.6, 8.9 and 12.0. **GTX 1060** users can run diagnostics without downloading weights. The supplied engines cannot generate on Pascal.
+Memory and GPU estimates are advisory. The packaged CUDA engines target NVIDIA SM 8.6, 8.9 and 12.0. **GTX 1060** users can run diagnostics without downloading weights. Preview 3.2 cannot generate on Pascal.
 
-Building from source requires a prepared model, expert pack, tokenizer and expert profile. Desktop handles preparation for its two listed models.
+**Source builds** now include [CPU-only chat](src/cpu/README.md) and an experimental [6 GiB GTX 1060 backend](docs/BUILD.md#gtx-1060-with-6-gib) for Qwen4 IQ3_XXS. The CPU version reads two original GGUF files. CUDA source builds need a prepared model, expert pack, tokenizer and expert profile. Desktop handles preparation for its two listed models.
 
 [Developer guide](docs/BUILD.md) · [Qwen4 setup](docs/MODEL_AREAS.md#serve-a-prepared-qwen4-pack) · [MTP setup](tools/mtp/README.md) · [Report an issue](https://github.com/jonman122-a11y/Istos-engine/issues)
 

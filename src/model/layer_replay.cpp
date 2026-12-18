@@ -14,6 +14,7 @@
 #include "model/read_settings.hpp"
 #include "model/host_store.hpp"
 #include "model/replay_settings.hpp"
+#include "model/replay_graph.hpp"
 #include "model/prompt_memory.hpp"
 #include "model/lookahead.hpp"
 #include "model/worker_pool.hpp"
@@ -224,7 +225,12 @@ struct GpuLayerReplay::Impl {
         const size_t need = (bytes + 255) & ~(size_t) 255;
         if (blob_chunks.empty() || blob_chunk_used + need > blob_chunk_size) {
             void* c = nullptr;
+#ifdef QE_PASCAL
+            // The first 40 IQ3 slots fit in a single 64 MiB allocation on the 1060.
+            const size_t sz = std::max<size_t>((size_t) 64 << 20, need);
+#else
             const size_t sz = std::max<size_t>((size_t) 512 << 20, need);
+#endif
             if (cudaMalloc(&c, sz) != cudaSuccess) { err = "replay: no VRAM for the expert cache"; return nullptr; }
             blob_chunks.push_back(c);
             blob_chunk_sizes.push_back(sz);
@@ -312,11 +318,11 @@ struct GpuLayerReplay::Impl {
         if (!prompt_readfile) model->prefetch_experts(lt, &e, 1);
         // assembled outside the lock; if another thread stored the same expert meanwhile, its copy is the one used.
         // A place not published (a failed read, or the other copy won) goes back to the free list (Zeus review 01, Z6)
-        auto give_back = [&]() { hs.give_back(need, p); };
-        if (!(prompt_readfile ? model->expert_blob_read(lt, e, p, err) : model->expert_blob_to(lt, e, p, err))) { give_back(); return nullptr; }
-        uint8_t* expected = nullptr;
-        if (!slot.compare_exchange_strong(expected, p, std::memory_order_acq_rel)) { give_back(); return expected; }
-        return p;
+        if (!(prompt_readfile ? model->expert_blob_read(lt, e, p, err) : model->expert_blob_to(lt, e, p, err))) {
+            hs.give_back(need, p);
+            return nullptr;
+        }
+        return hs.publish(slot, need, p);
     }
     // The expert cache's loans to a prompt read: the records and the policy are in model/prompt_memory.hpp. The loan
     // and its return, which order the copies and free and reallocate the chunk, are lend_chunk and restore_lent below.
@@ -780,6 +786,11 @@ struct GpuLayerReplay::Impl {
     // device-side acceptance (fused_tail): the full-window graph's head wait deferred; the accepted row and the picks
     // on the device; {a, picks} in mapped page-locked memory
     bool defer_head_wait = false, win_full = false, head_pending = false, tail_pending = false;
+    void clear_window() {
+        win_open = win_ple = win_full = head_pending = tail_pending = false;
+        wtab_pos0 = -1;
+        pos_uploaded = -1;
+    }
     Dev acc_picks, acc_a;
     int32_t* acc_host = nullptr;
     Dev hp_ids_d, hp_arg_scr;
@@ -791,18 +802,39 @@ struct GpuLayerReplay::Impl {
     // an exchange (Strata's resident RAM mode, resident_stage_swaps): the member's bytes are copied back from VRAM
     // into a place of the store before the newcomer's overwrite them; once landed the member is read from the store
     // and the newcomer's store place is recycled (it is in VRAM now)
-    struct Pend { int l, e; void* dev; int out; uint8_t* back; const uint8_t* in_host; size_t need; bool staged = false; };
+    struct Pend {
+        int l, e;
+        void* dev;
+        int out;
+        uint8_t* back;
+        const uint8_t* in_host;
+        size_t need, need_back;   // different size classes in a mixed pack
+        bool staged;
+    };
     // the round's staging for newcomers past the host store's cap (page-locked, QE_ADAPT_STAGE slots, default 96);
     // reused by the next round, which starts only once this round's copies have landed (apply_pending)
     uint8_t* adapt_stage = nullptr;
     int adapt_stage_n = 0;
     bool adapt_from_file = true;
-    long n_adapt_file = 0;
+    long n_adapt_file = 0, n_adapt_recycled = 0;
+    uint64_t adapt_recycled_bytes = 0;
     std::vector<Pend> pend;
+    // A failed copy fence or pointer-table update can leave the two tiers out of sync.
+    // Resetting the sequence cannot repair the cache, so never reuse its staging in that case.
+    bool adapt_failed = false;
+    bool cache_ready(std::string& err) const {
+        if (!adapt_failed) return true;
+        err = "replay: adaptive cache failure requires a new replay";
+        return false;
+    }
     bool apply_pending(std::string& err) {
+        if (!cache_ready(err)) return false;
         if (pend.empty()) return true;
         const auto tw0 = std::chrono::steady_clock::now();
-        if (!ok(cudaEventSynchronize(ev_adapt), "adaptive copies", err)) return false;
+        if (!ok(cudaEventSynchronize(ev_adapt), "adaptive copies", err)) {
+            adapt_failed = true;
+            return false;
+        }
         if (prof) prof_adapt_wait += std::chrono::duration<double>(std::chrono::steady_clock::now() - tw0).count();
         const int64_t NE = g.n_expert;
         std::vector<char> changed(layers.size(), 0);
@@ -812,17 +844,25 @@ struct GpuLayerReplay::Impl {
             changed[(size_t) (q.l - lo)] = 1;
             if (q.back != nullptr) {
                 const size_t base = (size_t) (q.l - lo) * (size_t) NE;
-                hs.at_index(base + (size_t) q.out).store(q.back, std::memory_order_release);
+                // A batched read can have filled this slot while the download was pending.
+                if (hs.publish(hs.at_index(base + (size_t) q.out), q.need_back, q.back) != q.back) {
+                    ++n_adapt_recycled;
+                    adapt_recycled_bytes += q.need_back;
+                }
                 if (!q.staged)   // the newcomer's store place is free now (a staged one had none)
                     hs.retire(base + (size_t) q.e, q.need, const_cast<uint8_t*>(q.in_host));
             }
         }
         pend.clear();
         for (size_t i = 0; i < layers.size(); ++i)
-            if (changed[i] && !sync_tab(layers[i], err)) return false;
+            if (changed[i] && !sync_tab(layers[i], err)) {
+                adapt_failed = true;
+                return false;
+            }
         return true;
     }
     bool adapt_round(std::string& err) {
+        if (!cache_ready(err)) return false;
         if (!pend.empty()) return true;   // the previous copies are still in flight (as Strata)
         const auto tr0 = std::chrono::steady_clock::now();
         struct RoundTime { Impl* m; std::chrono::steady_clock::time_point t0;
@@ -924,6 +964,19 @@ struct GpuLayerReplay::Impl {
                 n_adapt_file += (long) missing.size();
             }
             if (prof) prof_adapt_get += std::chrono::duration<double>(std::chrono::steady_clock::now() - tg0).count();
+            // Keep unpublished buffers out of the free list until copies are known to be finished.
+            // The outgoing members have left the device tables even if the round cannot complete.
+            pend.reserve(swaps.size());
+            auto fail_round = [&]() {
+                adapt_failed = true;
+                const bool drained = cudaStreamSynchronize(as) == cudaSuccess;
+                (void) cudaGetLastError();
+                if (drained)
+                    for (const Pend& q : pend)
+                        if (q.back != nullptr) hs.give_back(q.need_back, q.back);
+                pend.clear();
+                return false;
+            };
             for (size_t si = 0; si < swaps.size(); ++si) {
                 const Swap& sw = swaps[si];
                 LayerState& st = layers[(size_t) (sw.l - lo)];
@@ -933,20 +986,7 @@ struct GpuLayerReplay::Impl {
                 const size_t bytes = (size_t) st.lt.experts.blob_bytes();       // the slot (every expert of the layer fits)
                 // each expert's own bytes: equal to the slot for the served formats, smaller for a mixed trellis pack
                 const size_t in_bytes = expert_bytes(st.lt, sw.in), out_bytes = expert_bytes(st.lt, sw.out);
-                // a failure partway: the copies already queued are waited for and the round's entries dropped
-                // (their slots leave the cache), so no later round refills the staging under a copy in flight
-                // (the device tables follow the slots that left: Zeus review 01, Z6)
-                auto fail_round = [&]() {
-                    cudaStreamSynchronize(as);
-                    (void) cudaGetLastError();
-                    pend.clear();
-                    changed[(size_t) (sw.l - lo)] = 1;
-                    for (size_t i = 0; i < layers.size(); ++i) {
-                        std::string e2;
-                        if (changed[i]) (void) sync_tab(layers[i], e2);
-                    }
-                    return false;
-                };
+                changed[(size_t) (sw.l - lo)] = 1;
                 // a member never used (QE_PRELOAD=0): its share of the budget, with no expert bytes in it yet, so
                 // nothing is copied back from it (Zeus review 01, Z1)
                 const bool fresh = dev == nullptr;
@@ -966,21 +1006,16 @@ struct GpuLayerReplay::Impl {
                     std::lock_guard<std::mutex> lk(hs.mu);
                     back = hs.carve(need_back);
                 }
+                pend.push_back({sw.l, sw.in, dev, sw.out, back, src, need, need_back, staged[si] != 0});
                 if (back != nullptr && !ok(cudaMemcpyAsync(back, dev, out_bytes, cudaMemcpyDeviceToHost, as), "cache swap back", err)) return fail_round();
                 if (!ok(cudaMemcpyAsync(dev, src, in_bytes, cudaMemcpyHostToDevice, as), "cache swap upload", err)) return fail_round();
-                pend.push_back({sw.l, sw.in, dev, sw.out, back, src, need, staged[si] != 0});
-                changed[(size_t) (sw.l - lo)] = 1;
                 ++n_swaps;
                 if (st.trellis) ++n_swaps_trellis;
             }
-            if (!pend.empty() && !ok(cudaEventRecord(ev_adapt, as), "adapt event", err)) {
-                cudaStreamSynchronize(as);
-                pend.clear();
-                return false;
-            }
+            if (!pend.empty() && !ok(cudaEventRecord(ev_adapt, as), "adapt event", err)) return fail_round();
             (void) cudaStreamQuery(as);   // WDDM: hand the copies to the GPU now (Strata #2188)
             for (size_t i = 0; i < layers.size(); ++i)
-                if (changed[i] && !sync_tab(layers[i], err)) return false;
+                if (changed[i] && !sync_tab(layers[i], err)) return fail_round();
         }
         const float decay = (float) cfg.adapt_decay;
         for (float& h : heat) h *= decay;
@@ -1166,39 +1201,38 @@ struct GpuLayerReplay::Impl {
             if (!ok(cudaMemcpyAsync(d.dst, d.src, (size_t) d.words * 4, cudaMemcpyDeviceToDevice, cs), what, err)) return false;
         return true;
     }
-    long n_graph_launch = 0, n_graph_fail = 0;
+    GraphCounts part_graphs, window_graphs[3][kMaxWindow + 1];   // layers 1..N-1, full, full with a split head
     template <class F>
-    bool graph_run(LayerState::GraphSlot& g, int key, F&& enqueue) {
-        if (g.exec != nullptr && g.key == key) {
-            ++n_graph_launch;
+    bool graph_run(LayerState::GraphSlot& g, int key, F&& enqueue, GraphCounts* window = nullptr) {
+        if (!graphs) return enqueue();   // also the per-layer calls inside a window recording
+        auto capture = [&] {
+            if (cudaStreamBeginCapture(cs, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+                (void) cudaGetLastError();
+                return false;
+            }
+            bool queued = false;
+            try { queued = enqueue(); } catch (...) { queued = false; }
+            cudaGraph_t graph = nullptr;
+            const bool ended = cudaStreamEndCapture(cs, &graph) == cudaSuccess && graph != nullptr;
+            const bool ready = queued && ended && cudaGraphInstantiate(&g.exec, graph, 0) == cudaSuccess;
+            if (graph != nullptr) cudaGraphDestroy(graph);
+            if (!ready) {
+                g.exec = nullptr;
+                (void) cudaGetLastError();
+            }
+            return ready;
+        };
+        return (window ? *window : part_graphs).run(g, key, enqueue, capture, [&] {
             return cudaGraphLaunch(g.exec, cs) == cudaSuccess;
-        }
-        if (!graphs || g.exec != nullptr || g.failed || g.seen < 2) {
-            ++g.seen;
-            return enqueue();
-        }
-        if (cudaStreamBeginCapture(cs, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
-            g.failed = true;
-            ++n_graph_fail;
-            (void) cudaGetLastError();
-            return enqueue();
-        }
-        bool queued = false;
-        try { queued = enqueue(); } catch (...) { queued = false; }
-        cudaGraph_t graph = nullptr;
-        const bool ended = cudaStreamEndCapture(cs, &graph) == cudaSuccess && graph != nullptr;
-        if (queued && ended && cudaGraphInstantiate(&g.exec, graph, 0) == cudaSuccess) {
-            cudaGraphDestroy(graph);
-            g.key = key;
-            ++n_graph_launch;
-            return cudaGraphLaunch(g.exec, cs) == cudaSuccess;
-        }
-        if (graph != nullptr) cudaGraphDestroy(graph);
-        g.exec = nullptr;
-        g.failed = true;
-        ++n_graph_fail;
-        (void) cudaGetLastError();
-        return enqueue();   // nothing ran during the capture: the plain launches now
+        });
+    }
+    template <class F>
+    bool window_run(int T, bool full, std::string& err, F&& body) {
+        const bool split = full && split_now(T);
+        auto& slot = !full ? whole_g[T] : split ? full_split_g[T] : full_g[T];
+        auto& counts = window_graphs[!full ? 0 : split ? 2 : 1][T];
+        return resident_window(graphs, fold_pending, n_fast, n_gpu, g.n_layers - (full ? 0 : 1), T * g.n_expert_used,
+                               err, [&](auto enqueue) { return graph_run(slot, 0, enqueue, &counts); }, body);
     }
     // Every captured graph the replay owns, for one visitor. drop_graphs, and through it the destructor, release them
     // all here, so a new graph slot is listed once. (Nyx review 05: drop_graphs had left out full_split_g, so its
@@ -1239,7 +1273,7 @@ struct GpuLayerReplay::Impl {
                !sk::rlora().covers(0) && whole_ok(T);
     }
     bool whole_ok(int T) {
-        const bool on = settings.win_whole;   // QE_WIN_WHOLE
+        const bool on = settings.window_graphs_allowed();   // QE_WIN_WHOLE requires QE_WIN_FAST
         const bool row_override = settings.row_override;   // QE_EXPERT_F64 or QE_REPLAY_FLIP
         if (!on || !graphs || T < 2 || T > kMaxWindow || !cfg.full_model || !dev_hits || ev_ids == nullptr || row_override ||
             cfg.experts != ReplayConfig::Experts::Strata || trace != nullptr || prof_gpu || lo != 0 || hi != (int) g.n_layers)
@@ -2283,13 +2317,10 @@ std::unique_ptr<GpuLayerReplay> GpuLayerReplay::create(const ReplayConfig& cfg, 
 
 bool GpuLayerReplay::reset(std::string& err) {
     Impl& m = *p_;
-    m.ple_prev[0] = m.ple_prev[1] = -1;
-    m.win_open = m.win_ple = false;
+    if (!m.cache_ready(err)) return false;
 #if defined(QE_MODEL_QWEN4_35B)
     if (m.dflash2) { m.dflash2->reset(); m.tap_check_seen = false; }
 #endif
-    m.wtab_pos0 = -1;
-    m.pos_uploaded = -1;
     if (m.ple_hist.p && !ok(cudaMemsetAsync(m.ple_hist.p, 0, m.ple_hist.bytes, m.cs), "reset", err)) return false;
     for (auto& st : m.layers)
         for (Dev* d : {&st.gdn, &st.k_q, &st.v_q, &st.k_scale, &st.v_scale, &st.idx_tail, &st.idx_dead, &st.idx_pooled,
@@ -2299,6 +2330,8 @@ bool GpuLayerReplay::reset(std::string& err) {
             if (d->p && n > 0 && !ok(cudaMemsetAsync(d->p, 0, n, m.cs), "reset", err)) return false;
         }
     if (!ok(cudaStreamSynchronize(m.cs), "reset sync", err)) return false;
+    m.ple_prev[0] = m.ple_prev[1] = -1;
+    m.clear_window();
     if (m.vc_on && m.vc_cur > m.vc_start) {   // a new sequence: the returned cells are lent again (they are zero now)
         std::fprintf(stderr, "istos: QE_VAR_CONTEXT: cells %lld-%lld lent again\n", (long long) m.vc_start, (long long) m.vc_cur);
         m.vc_cur = m.vc_start;
@@ -2390,6 +2423,7 @@ bool GpuLayerReplay::save_state(StateSnapshot& snap, std::string& err, int64_t k
 
 bool GpuLayerReplay::load_state(const StateSnapshot& snap, std::string& err) {
     Impl& m = *p_;
+    if (!m.cache_ready(err)) return false;
     auto pieces = running_pieces();
     size_t st_n = 0;
     for (auto& pc : pieces) st_n += pc.second;
@@ -2408,12 +2442,11 @@ bool GpuLayerReplay::load_state(const StateSnapshot& snap, std::string& err) {
         if (!ok(cudaMemcpyAsync(p, h, b, cudaMemcpyHostToDevice, m.cs), "checkpoint load", err)) return false;
         h += b;
     }
+    if (!ok(cudaStreamSynchronize(m.cs), "checkpoint load", err)) return false;
     m.ple_prev[0] = snap.ple_prev[0];
     m.ple_prev[1] = snap.ple_prev[1];
-    m.win_open = m.win_ple = false;
-    m.wtab_pos0 = -1;
-    m.pos_uploaded = -1;
-    return ok(cudaStreamSynchronize(m.cs), "checkpoint load", err);
+    m.clear_window();
+    return true;
 }
 
 // phase 0: the whole token up to its router; 1: only up to the attention-side read (R, mixed and inj_attn are
@@ -3738,8 +3771,27 @@ std::string GpuLayerReplay::profile_report() {
                   (double) m.prof_cpu_jobs / (double) m.prof_tokens, (double) m.prof_cpu_miss.load() / (double) m.prof_tokens,
                   (double) m.prof_pcie / (double) m.prof_tokens);
     s += buf;
+    // Nested layer calls are part of the enclosing graph. Count only top-level dispatches.
+    s += m.graphs ? "; graph dispatch enabled" : "; graph dispatch disabled";
+    long launches = m.part_graphs.launches, failed = m.part_graphs.failed;
+    auto report_graph = [&](const char* kind, int width, GraphCounts& counts) {
+        if (counts.launches || counts.failed || counts.warmup || counts.plain || counts.launch_failed) {
+            std::snprintf(buf, sizeof buf, "; graphs %s T%d: warmup %ld, captures %ld, launches %ld, capture failures %ld, plain %ld, launch failures %ld",
+                          kind, width, counts.warmup, counts.captures, counts.launches, counts.failed, counts.plain, counts.launch_failed);
+            s += buf;
+        }
+        counts = {};
+    };
+    report_graph("parts", 0, m.part_graphs);   // all widths, including commits
+    for (int kind = 0; kind < 3; ++kind)
+        for (int t = 2; t <= Impl::kMaxWindow; ++t) {
+            auto& counts = m.window_graphs[kind][t];
+            launches += counts.launches;
+            failed += counts.failed;
+            report_graph(kind == 0 ? "layers" : kind == 1 ? "full" : "split", t, counts);
+        }
     std::snprintf(buf, sizeof buf, "; graph launches %ld, sequences left plain %ld; cache swaps %ld (trellis layers %ld); entries gpu %lld pcie %lld cpu %lld skipped %lld; layer steps without the router wait %lld",
-                  m.n_graph_launch, m.n_graph_fail, m.n_swaps, m.n_swaps_trellis, (long long) m.n_gpu, (long long) m.n_pcie, (long long) m.n_cpu, (long long) m.n_skip, (long long) m.n_fast);
+                  launches, failed, m.n_swaps, m.n_swaps_trellis, (long long) m.n_gpu, (long long) m.n_pcie, (long long) m.n_cpu, (long long) m.n_skip, (long long) m.n_fast);
     m.n_swaps = 0;
     m.n_swaps_trellis = 0;
     m.n_gpu = m.n_pcie = m.n_cpu = m.n_skip = m.n_fast = 0;
@@ -3769,6 +3821,11 @@ std::string GpuLayerReplay::profile_report() {
                   m.prof_adapt_wait * 1000.0 / (double) m.prof_tokens, m.n_adapt_file);
     m.n_adapt_file = 0;
     s += buf;
+    std::snprintf(buf, sizeof buf, "; duplicate swap buffers recycled %ld (%llu bytes)",
+                  m.n_adapt_recycled, (unsigned long long) m.adapt_recycled_bytes);
+    s += buf;
+    m.n_adapt_recycled = 0;
+    m.adapt_recycled_bytes = 0;
     m.prof_adapt_round = m.prof_adapt_get = m.prof_adapt_wait = 0;
     if (m.prof_gpu && m.gp_layers > 0) {
         std::snprintf(buf, sizeof buf, "; trellis gpu ms/token: front %.2f, cached kernels %.2f, copy wait %.2f, miss kernels %.2f, copies %.2f (%ld layer windows)",
@@ -3793,7 +3850,6 @@ std::string GpuLayerReplay::profile_report() {
     for (double& v : m.prof_cpu_part) v = 0;
     m.prof_first_use = 0;
     m.prof_cpu_rows = 0;
-    m.n_graph_launch = 0;
     m.prof_windows = m.prof_tokens = m.prof_cpu_jobs = m.prof_pcie = 0;
     m.prof_cpu_miss.store(0);
     return s;
@@ -3823,17 +3879,13 @@ bool GpuLayerReplay::forward_window(const int32_t* tokens, int64_t pos0, int T, 
         // the host side first, then one graph: the device work of the window (see full_g)
         if (!embed_window(tokens, T, err, nullptr, 1) || !ple_window(tokens, ple_rows, T, err, 1) || !window_tables(pos0, T, err))
             return false;
-        bool okl = true;
-        const bool okg = m.graph_run(m.split_now(T) ? m.full_split_g[T] : m.full_g[T], 0, [&]() -> bool {
-            m.graphs = false;
-            okl = embed_window(tokens, T, err, nullptr, 2) && step_window(0, nullptr, pos0, T, nullptr, err) &&
-                  ple_window(tokens, ple_rows, T, err, 2);
-            for (int k = 1; k < (int) m.g.n_layers && okl; ++k) okl = step_window(k, nullptr, pos0, T, nullptr, err);
-            okl = okl && head_window(T, logits, err, 2);
-            m.graphs = true;
-            return okl;
-        });
-        if (!okg || !okl) {
+        if (!m.window_run(T, true, err, [&]() -> bool {
+            if (!embed_window(tokens, T, err, nullptr, 2) || !step_window(0, nullptr, pos0, T, nullptr, err) ||
+                !ple_window(tokens, ple_rows, T, err, 2)) return false;
+            for (int k = 1; k < (int) m.g.n_layers; ++k)
+                if (!step_window(k, nullptr, pos0, T, nullptr, err)) return false;
+            return head_window(T, logits, err, 2);
+        })) {
             if (err.empty()) err = "replay: the window's full graph failed";
             return false;
         }
@@ -3841,9 +3893,6 @@ bool GpuLayerReplay::forward_window(const int32_t* tokens, int64_t pos0, int T, 
         m.win_open = true;
         m.win_T = T;
         m.win_pos0 = pos0;
-        m.fold_pending = true;
-        m.n_fast += m.g.n_layers;
-        m.n_gpu += (int64_t) m.g.n_layers * T * m.g.n_expert_used;
         m.tick(Impl::P_FRONT);
         m.win_full = true;
         if (m.defer_head_wait && m.defer_commit && m.mtp) {
@@ -3871,18 +3920,14 @@ bool GpuLayerReplay::forward_window(const int32_t* tokens, int64_t pos0, int T, 
         if (l == 1 && cap == nullptr && m.whole_ok(T)) {
             // layers 1..n-1 in one graph (QE_WIN_WHOLE). Their position tables first: a capture copies no host memory
             if (!window_tables(pos0, T, err)) return false;
-            bool okl = true;
-            const bool okg = m.graph_run(m.whole_g[T], 0, [&]() -> bool {
-                m.graphs = false;
-                for (int k = 1; k < (int) m.g.n_layers && okl; ++k) okl = step_window(k, nullptr, pos0, T, nullptr, err);
-                m.graphs = true;
-                return okl;
-            });
-            if (!okg || !okl) {
+            if (!m.window_run(T, false, err, [&]() -> bool {
+                for (int k = 1; k < (int) m.g.n_layers; ++k)
+                    if (!step_window(k, nullptr, pos0, T, nullptr, err)) return false;
+                return true;
+            })) {
                 if (err.empty()) err = "replay: the window's layer graph failed";
                 return false;
             }
-            m.fold_pending = true;   // (win_back sets it on the host; a launched graph did not run it)
             break;
         }
         float* out = nullptr;
@@ -4635,6 +4680,7 @@ bool GpuLayerReplay::Impl::step_gpu_experts(Impl& m, LayerState& st, int l, cons
 
 bool GpuLayerReplay::step_window(int l, const float* in, int64_t pos0, int T, float* out, std::string& err) {
     Impl& m = *p_;
+    if (!m.cache_ready(err)) return false;
     if (l < m.lo || l >= m.hi) { err = "replay: layer " + std::to_string(l) + " not loaded"; return false; }
     Impl::LayerState& st = m.layers[(size_t) (l - m.lo)];
     const int64_t N = m.g.n_embd, HC = m.g.hc, K = m.g.n_expert_used;
@@ -5112,7 +5158,7 @@ bool GpuLayerReplay::Impl::lend_chunk(std::string& err) {
     const size_t sz = blob_chunk_sizes.back();
     CacheLoans::Lent ln;
     ln.bytes = sz;
-    ln.used = blob_chunk_used;
+    ln.used = CacheLoans::saved_used(sz, blob_chunk_size, blob_chunk_used);
     std::vector<char> changed(layers.size(), 0);
     // the chunk's experts, and their bytes back to the host before the chunk goes (QE_LOAN_HOST_COPY=0: no copy; read
     // from the file instead)
@@ -5203,11 +5249,12 @@ bool GpuLayerReplay::Impl::restore_lent(std::string& err) {
                 if (!blob_chunks.empty() && blob_chunks.back() == c) {
                     blob_chunks.pop_back();
                     blob_chunk_sizes.pop_back();
-                    blob_chunk_used = blob_chunk_size = 0;
                 }
                 cudaFree(c);
                 (void) cudaGetLastError();
             }
+            // Even a failed allocation (c == nullptr) may follow a successful return of an older chunk.
+            blob_chunk_used = blob_chunk_size = 0;
             for (size_t i = 0; i < layers.size(); ++i) {
                 std::string e2;
                 if (changed[i]) (void) sync_tab(layers[i], e2);
@@ -5285,6 +5332,7 @@ bool GpuLayerReplay::Impl::restore_lent(std::string& err) {
 
 int GpuLayerReplay::prompt_begin(int64_t n, std::string& err) {
     Impl& m = *p_;
+    if (!m.cache_ready(err)) return -1;
     if (prompt_chunk_max() <= 0 || n <= 0) return 0;
     // QE_VERIFY_CACHE=1 (diagnostic): every cached expert's VRAM bytes against the model file's, and every stored
     // expert's host bytes too, before the read; mismatches are printed
@@ -6103,6 +6151,7 @@ bool GpuLayerReplay::Impl::prompt_ffn(Impl& m, const PromptWs& w, strata::prefil
 // expert :2965-3040, the quantised expert products :3918-3948, the combine :4075, the write :4162).
 bool GpuLayerReplay::prompt_chunk(const int32_t* tokens, const int32_t* next_tokens, int64_t pos0, int T, std::string& err) {
     Impl& m = *p_;
+    if (!m.cache_ready(err)) return false;
     namespace pf = strata::prefill;
     const auto& g = m.g;
     const int64_t N = g.n_embd, HC = g.hc, D = HC * N, LR = g.hc_lr, C = g.ssm_conv_channels;

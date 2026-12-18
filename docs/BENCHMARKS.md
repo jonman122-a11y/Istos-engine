@@ -129,3 +129,46 @@ On December 13 a later development build retained CUDA graphs when a request sel
 - **Output checks.** All 14 replies matched the previous serving build across seven tasks, each run greedily and with sampling. A separate eight-pair direct check measured 229.5 versus 227.7 tok/s with matching token IDs. This timing was observational. The [controlled graph comparison](#qwen4-decode-experiments) above determined the speed verdict.
 
 The [source release checks](ENGINE_UPDATE.md#evidence-and-contributors) covered compilation and offline tests. The rates here come from development hardware and builds. The original prompts, prepared weights and serving configuration are separate from the source release.
+
+## Development comparisons
+
+These are Windows development measurements. They describe the test conditions so you can repeat the comparisons with your own inputs. The original tasks, experimental weights and prototype kernels are separate from this source release. Compare complete token IDs, stop reasons and draft counts within a model before interpreting timing. Keep prompt processing, time to first token, generation after the first token and total wall time separate.
+
+### Smaller systems
+
+**CPU-only IQ3_XXS.** A 16 GiB DDR3 laptop with an i7-4700MQ and an SSD ran the [two original GGUFs](../src/cpu/README.md#model-files) at four threads, a 1,024-token context, FP16 KV and batch 16. One supervised run including integrity checks and warm-up took 129.75 s to become ready. Two greedy turns took 39.64 and 29.00 s. Both matched the expected replies. Peak sampled working set was 8,050 MiB under the 8 GiB limit. A separate batch-34 test changed first-reply IDs in both repetitions. Keep batch size fixed for output comparisons.
+
+**Laptop GPU split.** Staging 1,515 expert slices on a 2 GiB GT 740M increased mean request time by 9.1% and 15.8% on two inputs with one thread per physical core. Each comparison ran CPU, split, split, CPU after separate warm-ups. Output IDs, stops and shadow arithmetic matched. The long decode needed 3,509 offload groups and about 1.16 GB of readback over 63 token intervals. The split remains outside the CPU backend.
+
+**Pascal startup.** A GTX 1060 with 6 GiB, an i7-10700K and 64 GiB DDR4 ran the [4,096-token profile](BUILD.md#gtx-1060-with-6-gib). An external paging guard stopped the cold attempt before readiness. Two short greedy turns matched after a separate paced read of the files. Warm startup timings cannot predict cold startup.
+
+For a longer warm test, use the same prepared IQ3_XXS pack, int8 KV, 960 cache units, fixed placement, CPU misses, buffered reads and no drafting. Run A, B, D, D, B, A with fresh processes. Replay the same 16 greedy inputs with fixed histories, up to 513 input tokens and a 128-token limit on the last 14 replies. Time from harness startup through each response, excluding the separate integrity and cache checks.
+
+| Variant | Ready | Through reply 1 | Through reply 16 | Mean request to first token |
+| --- | ---: | ---: | ---: | ---: |
+| A · stock | 8.26 s | 9.33 s | 51.46 s | 1.034 s |
+| B · D plus `QE_PRELOAD=0` | 5.58 s | 7.39 s | 50.28 s | 1.039 s |
+| D · `QE_PROMPT_MIN=16` and `--short-read 16` | 7.77 s | 8.75 s | 50.07 s | 0.922 s |
+
+B and D agreed on every reply. Both diverged from A on one follow-up, returning 17 tokens instead of three. The final number was correct, but the required format failed. Deferring preload shifted work to the first request. Keep the stock settings when comparing outputs. In a separate audit, raising the limit to 384 let both previously capped coding answers finish in all three variants. This audit checked final numbers without executing generated code.
+
+### Placement under a fixed GPU budget
+
+An instrumented RTX 3090 trial used Qwen4 IQ3_XXS, 73,728 positions, int8 KV, 28 GiB of host expert memory and GPU arithmetic for misses. Disable drafting, reuse and swaps. Calibrate on three requests and run three different greedy requests twice per layout. All four constrained layouts allocated nine 512 MiB chunks at 3,200 cache units. Each arm measured 282 post-first tokens.
+
+| Layout | Decode tok/s | Demand MiB per token | Complete fast layers |
+| --- | ---: | ---: | ---: |
+| Neutral profile order | 53.30 | 234.80 | 0 |
+| Complete layers first | 57.69 | 227.00 | 16 |
+| Popular experts per byte | 64.73 | 153.93 | 0 |
+| Price complete layers against displaced experts | 64.63 | 153.93 | 0 |
+
+The calibrated policy selected the same experts as popularity alone. One coding task accounted for 69% of the time saved and had a related calibration task. At 9,400 units both full controls used all 40 fast layers with zero transfers. All 36 output streams matched across corresponding inputs. A restricted cache on a 3090 cannot establish performance on a smaller card.
+
+### Kernel and draft experiments
+
+- **Three-bit Trellis.** Use the [router workload](#qwen4-decode-experiments) with all experts resident and uniform three-bit projections on layers 2–39. In six mirrored repetitions per arm on SM 8.6, a specialized product and parallel route planner took the two-word baseline from 126.38 to 180.62 tok/s. All 5,802 timed tokens and draft counts matched. Increasing unrolling from two to four tiles then improved a synthetic kernel test but yielded 181.36 versus 180.88 tok/s in the model, with overlapping ranges. This finding applies only to the uniform layout.
+- **Draft depth.** With IQ3_XXS on an RTX 3090, run 16 tasks at both low and disabled thinking, greedy, up to 320 generated tokens, with fresh histories. A standalone learned drafter at a cumulative confidence threshold of 0.35 achieved 171.83 tok/s with up to three guesses and 164.63 with eight. Native MTP with two guesses achieved 240.99. All streams and stops matched across seven runs with 9,671 timed IDs each. Only 120 of 1,205 proposals beyond depth three survived prefix verification. Positions five through eight reused the fourth learned bias. These measurements do not predict the result of training specifically for greater depth.
+- **Passive repetition checks.** Feed only committed reasoning IDs to [the observer](../tools/loop_watch/README.md). On 68 matched tasks per model, greedy with low thinking, 8,192 positions, int8 KV and a 3,072-token cap, online and offline checks agreed on all 136 streams. Both indicators flagged the same capped coding reply on an experimental Swift quant and none on IQ3_XXS. No flag appeared in 104 correct answers. The lone positive came from the examples used to design the checks. This provides no independent evidence that automatically stopping a response would improve results.
+
+The maintainer proposed the small-system, placement, drafting and loop experiments. Talos and the laptop tester ran the hardware comparisons. Nyx implemented and evaluated the experimental paths with contributions from Artemis on the engine and reference workloads, Ares on placement and drafting, and Hermes on profiling and evaluation.

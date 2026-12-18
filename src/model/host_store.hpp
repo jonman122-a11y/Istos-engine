@@ -86,6 +86,15 @@ public:
         std::lock_guard<std::mutex> lk(mu);
         free_list[need].push_back(p);
     }
+    // Publish a complete, privately carved candidate, or return the existing blob and recycle the candidate.
+    // The caller has finished writing the candidate and does not hold mu.
+    uint8_t* publish(std::atomic<uint8_t*>& slot, size_t need, uint8_t* candidate) {
+        uint8_t* winner = nullptr;
+        if (slot.compare_exchange_strong(winner, candidate, std::memory_order_acq_rel,
+                                         std::memory_order_acquire)) return candidate;
+        give_back(need, candidate);
+        return winner;
+    }
     // A published entry leaves the store: the entry is emptied (release store), then its place goes back to the free
     // list. The caller makes sure no copy still reads the place: the replay's adaptive tier calls it after its copies'
     // event. (Was open-coded in layer_replay.cpp's apply_pending; Nyx review 05.)

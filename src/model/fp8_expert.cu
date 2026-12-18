@@ -3,7 +3,9 @@
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#ifndef QE_PASCAL
 #include <mma.h>
+#endif
 
 #include <stdexcept>
 #include <string>
@@ -12,7 +14,9 @@ namespace qe::model {
 
 namespace {
 
+#ifndef QE_PASCAL
 using namespace nvcuda;
+#endif
 
 __device__ __forceinline__ float e4m3(uint32_t b) {
     const int e = (b >> 3) & 15, m = b & 7;
@@ -129,6 +133,7 @@ __global__ void __launch_bounds__(kEditThreads) fp8_edit_rows_kernel(const unsig
 }
 
 // trellis_gemm_kernel with the FP8 weight read: 64 features x 64 rows a block, WMMA 16x16x16, fp16 operands
+#ifndef QE_PASCAL
 constexpr int kBM = 64, kBN = 64, kThreads = 128, kLd = 24;
 __global__ void __launch_bounds__(kThreads) fp8_gemm_kernel(
         const unsigned long long* __restrict__ segs, int64_t weight_off, const int32_t* __restrict__ row_lo, const int32_t* __restrict__ row_hi,
@@ -199,6 +204,7 @@ __global__ void __launch_bounds__(kThreads) fp8_gemm_kernel(
     }
 }
 
+#endif
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) throw std::runtime_error(std::string("fp8 experts ") + what + ": " + cudaGetErrorString(e));
@@ -232,10 +238,14 @@ void fp8_gemm(const unsigned long long* segs, const int32_t* row_lo, const int32
               const float* X, const int32_t* x_src, int64_t ldx, float* Y, int64_t ldy, int y_col0, int rows, int cols,
               int64_t weight_off, void* stream) {
     if (n_exp <= 0 || max_rows <= 0) return;
+#ifdef QE_PASCAL
+    throw std::runtime_error("FP8 tensor-core prefill is unavailable on SM 61");
+#else
     if (rows % kBM || cols % 128 || ldx % 4 || weight_off % 16) throw std::runtime_error("fp8 gemm: the shape is not a multiple of 64 x 128");
     const dim3 grid((unsigned) ((max_rows + kBN - 1) / kBN), (unsigned) (rows / kBM), (unsigned) n_exp);
     fp8_gemm_kernel<<<grid, kThreads, 0, (cudaStream_t) stream>>>(segs, weight_off, row_lo, row_hi, X, x_src, ldx, Y, ldy, y_col0, rows, cols);
     check("gemm launch");
+#endif
 }
 
 void fp8_edit_rows(const unsigned long long* segs, const int32_t* row_lo, const int32_t* row_hi, int n_exp, int max_rows,

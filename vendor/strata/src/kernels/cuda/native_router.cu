@@ -352,6 +352,7 @@ __device__ __forceinline__ void route_plan_body(const float* __restrict__ logits
         if (lane < K) weights[lane] = selected * inverse_selected_sum;
     }
     __syncthreads();
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700
     if constexpr (GROUP) {   // Hermes's generate.py GROUP: one warp builds the plan for up to 4 tokens (32 picks)
         if (n_tok <= 4) {
             if (tk == 0) {
@@ -387,6 +388,8 @@ __device__ __forceinline__ void route_plan_body(const float* __restrict__ logits
             return;
         }
     }
+#endif
+    // Pascal uses the block plan for every token count.
     // ---- plan_cache_hits_par_kernel over the n = n_tok * K picks (thread i = entry i)
     const int n = n_tok * K;
     const int i = (int) (threadIdx.y * 32 + threadIdx.x);

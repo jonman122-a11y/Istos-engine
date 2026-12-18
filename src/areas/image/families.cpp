@@ -1,6 +1,7 @@
 // src/areas/image/families.cpp - see families.hpp.
 #include "areas/image/families.hpp"
 
+#include <limits>
 #include <map>
 #include <set>
 
@@ -17,7 +18,9 @@ int count_blocks(const StFile& f, const std::string& p, const std::string& group
 
 int dim_of(const StFile& f, const std::string& name, size_t axis) {
     const StTensor* t = f.find(name);
-    return t && t->shape.size() > axis ? (int) t->shape[axis] : -1;
+    if (!t || t->shape.size() <= axis) return -1;
+    const int64_t dim = t->shape[axis];
+    return dim > 0 && dim <= std::numeric_limits<int>::max() ? static_cast<int>(dim) : -1;
 }
 
 }  // namespace
@@ -69,7 +72,7 @@ bool zimage_config(const StFile& f, const std::string& p, ZImageConfig& c, std::
     c.noise_refiner = count_blocks(f, p, "noise_refiner");
     c.context_refiner = count_blocks(f, p, "context_refiner");
     if (c.dim <= 0 || c.head_dim <= 0 || c.ff <= 0 || c.cap_dim <= 0 || c.t_hidden <= 0 || c.adaln_in <= 0 ||
-        c.patch_in <= 0 || c.layers == 0) {
+        c.patch_in <= 0 || c.t_freq <= 0 || c.layers == 0) {
         problems.push_back("cannot read the configuration from the shapes");
         return false;
     }

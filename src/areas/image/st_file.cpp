@@ -4,14 +4,20 @@
 #include <algorithm>
 #include <cstdio>
 #include <filesystem>
+#include <limits>
 
 #include "util/json.hpp"
 
 namespace qe::image {
 
 int64_t StTensor::numel() const {
+    // An empty tensor has no elements even if its other dimensions are large.
+    if (std::find(shape.begin(), shape.end(), 0) != shape.end()) return 0;
     int64_t n = 1;
-    for (int64_t d : shape) n *= d;
+    for (int64_t dim : shape) {
+        if (dim < 0 || n > std::numeric_limits<int64_t>::max() / dim) return -1;
+        n *= dim;
+    }
     return n;
 }
 
@@ -33,10 +39,10 @@ bool parse_header(const std::string& text, uint64_t header_len, uint64_t file_by
     out.meta.clear();
     out.index.clear();
     if (header_len < text.size()) { err = "header text longer than its stored length"; return false; }
+    if (file_bytes < 8 || header_len > file_bytes - 8) { err = "file shorter than its header"; return false; }
     out.header_bytes = header_len;
     out.data_offset = 8 + header_len;
     out.file_bytes = file_bytes;
-    if (file_bytes < out.data_offset) { err = "file shorter than its header"; return false; }
     const uint64_t data_bytes = file_bytes - out.data_offset;
     auto root = qe::json::parse(text, err);
     if (!root) { err = "header JSON: " + err; return false; }
@@ -70,7 +76,13 @@ bool parse_header(const std::string& text, uint64_t header_len, uint64_t file_by
         t.begin = (uint64_t) *b;
         t.end = (uint64_t) *e;
         if (t.end > data_bytes) { err = name + ": data runs past the end of the file"; return false; }
-        if (t.bytes() != (uint64_t) t.numel() * (uint64_t) eb) {
+        const int64_t elements = t.numel();
+        const uint64_t element_bytes = static_cast<uint64_t>(eb);
+        if (elements < 0 || static_cast<uint64_t>(elements) > std::numeric_limits<uint64_t>::max() / element_bytes) {
+            err = name + ": tensor size overflows";
+            return false;
+        }
+        if (t.bytes() != static_cast<uint64_t>(elements) * element_bytes) {
             err = name + ": " + std::to_string(t.bytes()) + " bytes do not match " + t.dtype + " x shape";
             return false;
         }

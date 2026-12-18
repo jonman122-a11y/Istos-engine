@@ -2,6 +2,18 @@
 
 This update expands Qwen4 decoding and adds a standalone vision encoder, CPU model inspection tools and recovery tests. It includes source and synthetic fixtures. Bring your own compatible checkpoints, tokenizer, packs and profiles.
 
+## December 18 source update
+
+- Run IQ3_XXS in a [Windows CPU console](../src/cpu/README.md) with AVX2, or build a separate [Pascal text backend](BUILD.md#gtx-1060-with-6-gib). The Desktop 3.2 archive is unchanged. See the [physical checks and limitations](BENCHMARKS.md#smaller-systems).
+- Standalone scoring stops on reset, prompt, restoration or verification failure. Captures now keep only committed rows. Aggregate scores and top-k dumps are staged until processing and close succeed. Use distinct paths for `--out` and `--dump-file` in a fresh directory. Each file publishes separately, and earlier captures can survive a later error. Discard the entire run on nonzero exit.
+- A competing expert read now returns the unused allocation to the correct size pool. A failed memory return prevents further allocation from that space. Reset and checkpoint restore clear pending verification state.
+- `QE_WIN_FAST=0` disables both outer window graphs. For comparisons that isolate the fast path, set `QE_WIN_WHOLE=0` on **both** sides. Check the reported warm-ups, captures, launches, plain executions and failures by graph type and width. Per-layer graphs can still run.
+- [Inspect image model headers](BUILD.md#image-model-inspection) offline or [observe exact reasoning loops](../tools/loop_watch/README.md) in a caller-supplied stream. The observer has no effect on generation.
+
+The Windows release checks covered a standalone CPU build, a Qwen4 SM 6.1 build with CUDA 12.9, and Qwen4 and Flash-Next SM 8.6 builds with CUDA 13.0. All eight CPU CTest targets passed, including ten image CLI tests. Five native fixture checks lacked optional model files. No inference was run for publication.
+
+The maintainer proposed expanding hardware support and comparing loop indicators passively. Nyx integrated the backends, observer and replay fixes, with review from Zeus and Hermes on replay. The inspector builds on Artemis’s image model work. See [development comparisons](BENCHMARKS.md#development-comparisons) for further measurements and credits.
+
 ## Qwen4
 
 - Prepared IQ3_XXS packs can use grouped prompt processing when individual expert formats have no matrix-matrix kernel. For shared GGUF files, the loader maps the n-gram table directly. It can still read a separate table file.
@@ -26,7 +38,7 @@ A second regression sends a valid adapter request, a second request carrying an 
 
 ## Evidence and contributors
 
-The release was built on Windows with MSVC 2022, CUDA 13.0 and architecture 86. Both Qwen executables and the standalone vision encoder compiled. The CPU tests cover process handling, routing and image preprocessing. The BF16 converter reproduced all four files of an existing December 7 draft runtime byte for byte. Release validation did not run GPU inference.
+The earlier December 14 source release was built on Windows with MSVC 2022, CUDA 13.0 and architecture 86. Both Qwen executables and the standalone vision encoder compiled. The CPU tests cover process handling, routing and image preprocessing. The BF16 converter reproduced all four files of an existing December 7 draft runtime byte for byte. Release validation did not run GPU inference.
 
 The [measurement notes](BENCHMARKS.md#qwen4-decode-experiments) separate the development experiments from release testing. Rebuild both Qwen variants when upgrading. The new sources do not install or start a model service.
 

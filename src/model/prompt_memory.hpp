@@ -82,6 +82,12 @@ inline size_t prompt_loan_limit(size_t cap, bool lru, bool ram_adapt, double roo
 
 class CacheLoans {
 public:
+    // Only the active chunk has a known free suffix. After the first loan the cursor is invalid,
+    // so older chunks must return sealed even if restoring the active chunk later fails.
+    static size_t saved_used(size_t bytes, size_t active_size, size_t used) {
+        return active_size == bytes ? used : bytes;
+    }
+
     // one lent chunk
     struct Lent {
         size_t bytes = 0, used = 0;          // the chunk's size, and how much of it the cache had carved

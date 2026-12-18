@@ -48,6 +48,14 @@ elseif(NOT QE_MODEL STREQUAL "FLASH_NEXT")
   message(FATAL_ERROR "QE_MODEL must be FLASH_NEXT or QWEN4_35B")
 endif()
 
+# Isolate the Pascal port. Do not silently remove features from a multi-arch build.
+if(QE_CUDA AND QE_CUDA_ARCH STREQUAL "61-real")
+  if(NOT QE_MODEL STREQUAL "QWEN4_35B" OR CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13)
+    message(FATAL_ERROR "SM 61 research build requires Qwen4 and a compatible pre-13 CUDA toolkit")
+  endif()
+  add_compile_definitions(QE_PASCAL=1 STRATA_EXPERIMENTAL_SM60=1)
+endif()
+
 # Vendored Strata routine library (CPU kernels always; CUDA parts with QE_CUDA).
 add_subdirectory(vendor/strata)
 
@@ -106,6 +114,8 @@ target_link_libraries(istos PRIVATE qe_core qe_model qe_warnings)
 add_library(qe_image STATIC src/areas/image/st_file.cpp src/areas/image/families.cpp)
 target_include_directories(qe_image PUBLIC src)
 target_link_libraries(qe_image PUBLIC qe_core PRIVATE qe_warnings)
+add_executable(istos-image src/areas/image/image_main.cpp)
+target_link_libraries(istos-image PRIVATE qe_image qe_warnings)
 
 # Standalone CPU inspection, dequantization and T16 verification.
 add_executable(istos-deepseek src/areas/deepseek41/ds41_main.cpp src/areas/deepseek41/ds41_config.cpp
@@ -138,6 +148,8 @@ if(QE_TESTS)
   enable_testing()
   find_package(Python3 QUIET COMPONENTS Interpreter)
   if(Python3_Interpreter_FOUND)
+    add_test(NAME image_inspect_cli COMMAND "${Python3_EXECUTABLE}" -I -B
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/unit/test_image_cli.py" "$<TARGET_FILE:istos-image>")
     add_test(NAME deepseek_router_cli COMMAND "${Python3_EXECUTABLE}"
              "${CMAKE_CURRENT_SOURCE_DIR}/tests/link/test_deepseek_router_cli.py" $<TARGET_FILE:istos>)
     if(WIN32)
@@ -199,8 +211,11 @@ if(QE_TESTS)
     tests/unit/test_route_choice.cpp
     tests/unit/test_lookahead.cpp
     tests/unit/test_host_store.cpp
+    tests/unit/test_host_publication.cpp
+    tests/unit/test_score_recovery.cpp
     tests/unit/test_prompt_memory.cpp
     tests/unit/test_replay_settings.cpp
+    tests/unit/test_replay_graph.cpp
   )
   target_link_libraries(qe_unit_tests PRIVATE qe_core qe_model qe_image qe_warnings)
   target_include_directories(qe_unit_tests PRIVATE tests/unit)

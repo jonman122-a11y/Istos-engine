@@ -3,7 +3,9 @@
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#ifndef QE_PASCAL
 #include <mma.h>
+#endif
 
 #include <stdexcept>
 #include <string>
@@ -12,6 +14,7 @@ namespace qe::model {
 
 namespace {
 
+#ifndef QE_PASCAL
 using namespace nvcuda;
 
 constexpr int kBM = 64;    // output features per block
@@ -125,6 +128,7 @@ __global__ void __launch_bounds__(kThreads) trellis_gemm_kernel(
     }
 }
 
+#endif
 __global__ void trellis_swiglu_rows_kernel(const float* __restrict__ GU, float* __restrict__ H, int64_t r0, int64_t n, int ff) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n * ff) return;
@@ -145,6 +149,9 @@ void trellis_gemm(const unsigned long long* blobs, uint64_t seg_off, const int32
                   const float* X, const int32_t* x_src, int64_t ldx, float* Y, int64_t ldy, int y_col0, int rows, int cols,
                   int k, const void* lut, void* stream) {
     if (n_exp <= 0 || max_rows <= 0) return;
+#ifdef QE_PASCAL
+    throw std::runtime_error("Trellis tensor-core prefill is unavailable on SM 61");
+#else
     if (rows % kBM || cols % 16 || ldx % 4) throw std::runtime_error("trellis gemm: the shape is not a multiple of 64 x 16");
     const uint64_t words_off = ((uint64_t) rows * 2 + 15) & ~(uint64_t) 15;
     const dim3 grid((unsigned) ((max_rows + kBN - 1) / kBN), (unsigned) (rows / kBM), (unsigned) n_exp);
@@ -159,6 +166,7 @@ void trellis_gemm(const unsigned long long* blobs, uint64_t seg_off, const int32
         default: throw std::runtime_error("trellis gemm: bits per weight must be 1, 2, 3, 4 or 8 (int8-row)");
     }
     check("launch");
+#endif
 }
 
 void trellis_swiglu_rows(const float* GU, float* H, int64_t r0, int64_t n_rows, int ff, void* stream) {

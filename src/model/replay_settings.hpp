@@ -53,6 +53,8 @@ struct ReplaySettings {
     bool t1_skipw = true;         // QE_T1_SKIPW
     bool graph_last = true;       // QE_GRAPH_LAST
     bool win_fast = true;         // QE_WIN_FAST
+    // Capturing multiple layers requires the resident path without a host-side router wait.
+    bool window_graphs_allowed() const { return win_whole && win_fast; }
     bool win_sh_pair = true;      // QE_WIN_SH_PAIR
     bool fast_tail = true;        // QE_FAST_TAIL
     // QE_SH_PAIR1=1 (first character '1'; default off; measured neutral)
