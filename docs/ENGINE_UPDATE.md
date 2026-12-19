@@ -2,6 +2,12 @@
 
 This update expands Qwen4 decoding and adds a standalone vision encoder, CPU model inspection tools and recovery tests. It includes source and synthetic fixtures. Bring your own compatible checkpoints, tokenizer, packs and profiles.
 
+## Windows Desktop Preview 3.3
+
+[Download the Windows ZIP and checksum](https://github.com/jonman122-a11y/Istos-engine/releases/tag/v0.1.0-preview.3.3). Extract everything into a new folder and launch **Istos.exe**. On the IQ3_XXS card, Automatic selects a modern CUDA, 6 GiB Pascal or AVX2 CPU engine. The card and `.\Istos.exe doctor --json | Out-String` in PowerShell use the same estimates. A hardware check cannot guarantee that a model fits.
+
+Desktop includes per-tool controls and an optional local text API that shares the loaded model. Enable it after loading and use the displayed model ID and temporary key. Disabling the API revokes the key. The API and test sharing each start off. See [Get started](../README.md#get-started) for limits and setup.
+
 ## December 18 source update
 
 - Run IQ3_XXS in a [Windows CPU console](../src/cpu/README.md) with AVX2, or build a separate [Pascal text backend](BUILD.md#gtx-1060-with-6-gib). The Desktop 3.2 archive is unchanged. See the [physical checks and limitations](BENCHMARKS.md#smaller-systems).

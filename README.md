@@ -33,13 +33,21 @@ Measured in separate development runs on **one 24 GB RTX 3090**, a Ryzen 7 9800X
 
 ## Get started
 
-**[Download Istos Desktop 3.2 for Windows x64](https://github.com/jonman122-a11y/Istos-engine/releases/download/v0.1.0-preview.3.2/Istos-Desktop-0.1.0-preview.3.2-windows-x64.zip)** · [Release notes and checksum](https://github.com/jonman122-a11y/Istos-engine/releases/tag/v0.1.0-preview.3.2)
+**[Download Istos Desktop 3.3 for Windows x64](https://github.com/jonman122-a11y/Istos-engine/releases/download/v0.1.0-preview.3.3/Istos-Desktop-0.1.0-preview.3.3-windows-x64.zip)** · [Release notes and checksum](https://github.com/jonman122-a11y/Istos-engine/releases/tag/v0.1.0-preview.3.3)
 
-Extract the full ZIP to a new folder and open **Istos.exe**. The unsigned preview opens in its own window using [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/). Run **System tests → Run quick checks** before downloading a model. Sharing starts off. For Qwen4, the **IQ3_XXS** download is 25.2 GiB and preparation needs about 56.4 GiB of free disk space.
+Extract the entire ZIP into a new folder, open **Istos.exe** and run **System tests → Run quick checks**. This unsigned Windows x64 preview needs an AVX2 CPU and [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/). The app opens in its own window. Test sharing starts off.
 
-Memory and GPU estimates are advisory. The packaged CUDA engines target NVIDIA SM 8.6, 8.9 and 12.0. **GTX 1060** users can run diagnostics without downloading weights. Preview 3.2 cannot generate on Pascal.
+Choose **IQ3_XXS** and leave **Automatic** selected. The model card shows the proposed engine and memory settings before the 25.2 GiB download. Allow about 27.2 GiB of disk space for CPU setup or 56.4 GiB for GPU preparation. The first reply checks whether the model runs. Memory estimates are advisory.
 
-**Source builds** now include [CPU-only chat](src/cpu/README.md) and an experimental [6 GiB GTX 1060 backend](docs/BUILD.md#gtx-1060-with-6-gib) for Qwen4 IQ3_XXS. The CPU version reads two original GGUF files. CUDA source builds need a prepared model, expert pack, tokenizer and expert profile. Desktop handles preparation for its two listed models.
+| IQ3_XXS hardware | Automatic plan |
+| --- | --- |
+| NVIDIA SM 8.6, 8.9 or 12.0 | CUDA 13 with a cache and context sized for available memory. Blackwell is experimental. |
+| [6 GiB GTX 1060](docs/BUILD.md#gtx-1060-with-6-gib) | Experimental CUDA 12 hybrid with a 4,096-token window. The CPU runs experts missing from the GPU cache. |
+| 3 GiB GTX 1060, unsupported or unrecognized GPU | [AVX2 CPU](src/cpu/README.md), 1,024-token window and greedy text generation |
+
+**UD-Q4_K_M** requires a supported modern GPU. Model weights and the MTP draft used in the speed benchmarks are separate from the ZIP. For a hardware plan without a model download, run `.\Istos.exe doctor --json | Out-String` in PowerShell.
+
+**Local API** is optional. Load a model, enable the API in Chat and copy the temporary key into a local client. The base URL is `http://127.0.0.1:8080/v1`. Use Bearer authentication for `GET /models` and text-only `POST /chat/completions` with JSON or streaming replies. Disabling the API or unloading the model revokes the key.
 
 [Developer guide](docs/BUILD.md) · [Qwen4 setup](docs/MODEL_AREAS.md#serve-a-prepared-qwen4-pack) · [MTP setup](tools/mtp/README.md) · [Report an issue](https://github.com/jonman122-a11y/Istos-engine/issues)
 
