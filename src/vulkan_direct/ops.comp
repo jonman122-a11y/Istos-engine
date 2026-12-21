@@ -1,0 +1,264 @@
+#version 450
+#ifdef SHUFFLE
+#extension GL_KHR_shader_subgroup_shuffle : require
+#endif
+layout(local_size_x=128) in;
+#ifdef WINNER
+// Greedy only. Unsigned comparisons preserve subnormals, merge signed zeros,
+// choose the lowest index on ties and propagate any nonfinite input.
+layout(binding=0,std430) readonly buffer Input { uint raw[]; };
+layout(binding=1,std430) writeonly buffer Output { uvec2 winners[]; };
+layout(push_constant) uniform Options { uint count; uint finalPass; } p;
+shared uvec2 candidates[128];
+uvec2 choose(uvec2 a,uvec2 b) {
+    return b.x>a.x || (b.x==a.x && b.y<a.y) ? b : a;
+}
+void main() {
+    uint lane=gl_LocalInvocationIndex;
+    uint block=gl_WorkGroupID.x;
+    uvec2 top=uvec2(0u,0xffffffffu);
+    uint first=block*512u;
+    uint stop=min(first+512u,p.count);
+    for(uint i=first+lane;i<stop;i+=128u) {
+        if(p.finalPass!=0u) {
+            top=choose(top,uvec2(raw[2u*i],raw[2u*i+1u]));
+        } else {
+            uint bits=raw[i], mag=bits&0x7fffffffu;
+            uint key=mag>=0x7f800000u ? 0xffffffffu :
+                     bits>0x80000000u ? ~bits : (mag|0x80000000u);
+            top=choose(top,uvec2(key,i));
+        }
+    }
+    candidates[lane]=top;
+    barrier();
+    for(uint j=64u;j>0u;j>>=1u) {
+        if(lane<j) candidates[lane]=choose(candidates[lane],candidates[lane+j]);
+        barrier();
+    }
+    if(lane==0u) winners[block]=candidates[0];
+}
+#else
+layout(binding=0,std430) buffer Main { float x[]; };
+layout(binding=1,std430) readonly buffer Second { float w[]; };
+layout(binding=2,std430) writeonly buffer Output { float y[]; };
+layout(binding=3,std430) readonly buffer Other { float z[]; };
+layout(push_constant) uniform Arguments { uint dim; uint pos; uint ctx; uint flags; } p;
+#ifdef DYNAMIC
+layout(binding=4,std430) readonly buffer Step { uint currentId; uint currentPos; };
+#define POSITION currentPos
+#else
+#define POSITION p.pos
+#endif
+shared float tmp[128];
+
+float reduce(float v,bool maximum) {
+    uint i=gl_LocalInvocationIndex;
+    tmp[i]=v;
+    barrier();
+#ifdef SHUFFLE
+    // Keep exactly the 64,32,16,...,1 addition tree used by the 128-lane
+    // path. Only one subgroup reads the scratch before broadcasting the sum.
+    if(gl_SubgroupID==0u) {
+        uint a=gl_SubgroupInvocationID;
+        float lo=maximum?max(tmp[a],tmp[a+64]):tmp[a]+tmp[a+64];
+        float hi=maximum?max(tmp[a+32],tmp[a+96]):tmp[a+32]+tmp[a+96];
+        float z0=maximum?max(lo,hi):lo+hi;
+        for(uint s=16u;s>0u;s>>=1u) {
+            float peer=subgroupShuffleXor(z0,s);
+            z0=maximum?max(z0,peer):z0+peer;
+        }
+        if(a==0u) tmp[0]=z0;
+    }
+    barrier();
+#else
+    for(uint s=64;s>0;s>>=1) {
+        if(i<s) tmp[i]=maximum ? max(tmp[i],tmp[i+s]) : tmp[i]+tmp[i+s];
+        barrier();
+    }
+#endif
+    float r=tmp[0];
+    barrier();
+    return r;
+}
+
+#if defined(NORM)
+// Optionally fuse the preceding residual add with RMS normalization.
+void main() {
+    uint i=gl_LocalInvocationIndex, start=gl_WorkGroupID.x*p.dim;
+    float sum=0;
+    for(uint j=i;j<p.dim;j+=128) {
+        float v=x[start+j];
+        if(p.flags!=0) { v+=z[start+j]; x[start+j]=v; }
+        sum+=v*v;
+    }
+    float scale=inversesqrt(reduce(sum,false)/float(p.dim)+1e-6);
+    for(uint j=i;j<p.dim;j+=128) y[start+j]=x[start+j]*scale*w[j];
+}
+#elif defined(ROPE)
+// Qwen3 normalizes each Q/K head before rotating its paired halves.
+// Keys are transposed on write so neighboring lanes can read adjacent positions.
+void main() {
+    uint i=gl_LocalInvocationIndex, head=gl_WorkGroupID.x, t=gl_WorkGroupID.y;
+    // Packed single-token K follows Q in the Q workspace.
+    uint start=t*p.dim+head*128u+(p.flags==2u?4096u:0u);
+    float v=x[start+i];
+    float inv=inversesqrt(reduce(v*v,false)/128.0+1e-6);
+    uint j=i&63u;
+    float angle=float(POSITION+t)*pow(1000000.0,-float(j)/64.0);
+    float peer=x[start+(i^64u)]*inv*w[i^64u];
+    float result=v*inv*w[i]*cos(angle)+(i<64u?-peer:peer)*sin(angle);
+    uint index=p.flags==0 ? start+i : (head*128u+i)*p.ctx+POSITION+t;
+    y[index]=result;
+}
+#elif defined(ATTN)
+#ifdef LOCAL_SCORES
+shared float score[256];
+#else
+shared float score[4096];
+#endif
+shared float query[128];
+#if defined(DUO) && defined(KEY8)
+vec2 keyPair(uint row,uint first,uint second) {
+    return vec2(w[row+first],w[row+second]);
+}
+
+vec2 dotKeyPair(uint kv,uint first,uint second) {
+    vec2 sum=vec2(0.0);
+    for(uint j=0u;j<128u;j+=8u) {
+        uint row=(kv*128u+j)*p.ctx;
+        // Group the independent reads, then keep each FP32 sum in j order.
+        vec2 k0=keyPair(row,first,second);
+        vec2 k1=keyPair(row+p.ctx,first,second);
+        vec2 k2=keyPair(row+2u*p.ctx,first,second);
+        vec2 k3=keyPair(row+3u*p.ctx,first,second);
+        vec2 k4=keyPair(row+4u*p.ctx,first,second);
+        vec2 k5=keyPair(row+5u*p.ctx,first,second);
+        vec2 k6=keyPair(row+6u*p.ctx,first,second);
+        vec2 k7=keyPair(row+7u*p.ctx,first,second);
+        sum+=query[j]*k0;
+        sum+=query[j+1u]*k1;
+        sum+=query[j+2u]*k2;
+        sum+=query[j+3u]*k3;
+        sum+=query[j+4u]*k4;
+        sum+=query[j+5u]*k5;
+        sum+=query[j+6u]*k6;
+        sum+=query[j+7u]*k7;
+    }
+    return sum;
+}
+
+#ifdef SOLO_PREFIX
+float dotKey(uint kv,uint first) {
+    float sum=0.0;
+    for(uint j=0u;j<128u;j+=8u) {
+        uint row=(kv*128u+j)*p.ctx+first;
+        float k0=w[row], k1=w[row+p.ctx];
+        float k2=w[row+2u*p.ctx], k3=w[row+3u*p.ctx];
+        float k4=w[row+4u*p.ctx], k5=w[row+5u*p.ctx];
+        float k6=w[row+6u*p.ctx], k7=w[row+7u*p.ctx];
+        sum+=query[j]*k0;
+        sum+=query[j+1u]*k1;
+        sum+=query[j+2u]*k2;
+        sum+=query[j+3u]*k3;
+        sum+=query[j+4u]*k4;
+        sum+=query[j+5u]*k5;
+        sum+=query[j+6u]*k6;
+        sum+=query[j+7u]*k7;
+    }
+    return sum;
+}
+#endif
+#endif
+void main() {
+    uint i=gl_LocalInvocationIndex,h=gl_WorkGroupID.x,t=gl_WorkGroupID.y;
+    uint kv=h/4u, upto=POSITION+t+1u, base=(t*32u+h)*128u;
+    query[i]=x[base+i];
+    barrier();
+    float peak=-3.402823e38;
+#ifdef DUO
+    // The local kernel sees at most 256 positions. Each of the 128 lanes
+    // may own two keys. Fetch the query once, updating separate FP32 sums.
+    // Clamp the second read to valid history even on partial tiles.
+    if(i<upto) {
+        uint second=min(i+128u,upto-1u);
+#ifdef KEY8
+        vec2 pair;
+#ifdef SOLO_PREFIX
+        // Position is constant across the workgroup. For one tile the
+        // second key would always be discarded.
+        if(upto<=128u) pair=vec2(dotKey(kv,i),0.0);
+        else
+#endif
+            pair=dotKeyPair(kv,i,second);
+#else
+        vec2 pair=vec2(0.0);
+        for(uint j=0u;j<128u;j++) {
+            uint row=(kv*128u+j)*p.ctx;
+            pair+=query[j]*vec2(w[row+i],w[row+second]);
+        }
+#endif
+        pair*=0.08838834764831845;
+        peak=score[i]=pair.x;
+        if(i+128u<upto) {
+            score[i+128u]=pair.y;
+            peak=max(peak,pair.y);
+        }
+    }
+#else
+    for(uint s=i;s<upto;s+=128) {
+        float v=0;
+        for (uint j=0;j<128;j++)
+            v+=query[j]*w[(kv*128u+j)*p.ctx+s];
+        score[s]=v*0.08838834764831845;
+        peak=max(peak,score[s]);
+    }
+#endif
+    peak=reduce(peak,true);
+    float sum=0;
+    for(uint s=i;s<upto;s+=128) {
+        float a=exp(score[s]-peak);
+        score[s]=a;
+        sum+=a;
+    }
+    float den=reduce(sum,false);
+    float value=0;
+    uint col=kv*128u+i, s=0u;
+#ifdef STRIPES
+    // Independent accumulators change the sum order. Accumulate the
+    // partial final group separately without reading any masked values.
+    vec4 lanes=vec4(0.0);
+    for(;s+3u<upto;s+=4u) {
+        uint k=s*1024u+col;
+        lanes.x+=score[s]*z[k];
+        lanes.y+=score[s+1u]*z[k+1024u];
+        lanes.z+=score[s+2u]*z[k+2048u];
+        lanes.w+=score[s+3u]*z[k+3072u];
+    }
+    value=(lanes.x+lanes.y)+(lanes.z+lanes.w);
+#elif defined(ROLL)
+    // Expose independent value reads without changing addition order.
+    for(;s+7u<upto;s+=8u) {
+        uint k=s*1024u+col;
+        vec4 a=vec4(z[k],z[k+1024u],z[k+2048u],z[k+3072u]);
+        vec4 b=vec4(z[k+4096u],z[k+5120u],z[k+6144u],z[k+7168u]);
+        value+=score[s]*a.x;
+        value+=score[s+1u]*a.y;
+        value+=score[s+2u]*a.z;
+        value+=score[s+3u]*a.w;
+        value+=score[s+4u]*b.x;
+        value+=score[s+5u]*b.y;
+        value+=score[s+6u]*b.z;
+        value+=score[s+7u]*b.w;
+    }
+#endif
+    for(;s<upto;s++) value+=score[s]*z[s*1024u+col];
+    y[base+i]=value/den;
+}
+#elif defined(SWIGLU)
+void main() {
+    uint i=gl_GlobalInvocationID.x;
+    float g=x[i];
+    y[i]=(g/(1.0+exp(-g)))*w[i];
+}
+#endif
+#endif

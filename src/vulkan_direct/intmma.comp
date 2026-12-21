@@ -1,0 +1,118 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_cooperative_matrix : require
+#pragma use_vulkan_memory_model
+
+// Each workgroup processes 64 tokens and 4*WIDTH output rows. The
+// Q6_K scale changes every 16 inputs, so apply it after each signed
+// integer matrix product, not after the full K reduction.
+#ifdef NARROW
+#define WIDTH 8
+#else
+#define WIDTH 16
+#endif
+#define ROWS (4*WIDTH)
+#ifdef PAD32
+#define DEPTH 32
+#define WSTRIDE 68u
+#else
+#define DEPTH 16
+#define WSTRIDE 36u
+#endif
+#define A coopmat<int8_t,gl_ScopeSubgroup,16,DEPTH,gl_MatrixUseA>
+#define B coopmat<int8_t,gl_ScopeSubgroup,DEPTH,WIDTH,gl_MatrixUseB>
+#define I coopmat<int,gl_ScopeSubgroup,16,WIDTH,gl_MatrixUseAccumulator>
+#define C coopmat<float,gl_ScopeSubgroup,16,WIDTH,gl_MatrixUseAccumulator>
+layout(local_size_x=256) in;
+layout(binding=0,std430) readonly buffer Weights { uint w[]; };
+layout(binding=1,std430) readonly buffer Packed { uint x[]; };
+layout(binding=2,std430) writeonly buffer Output { float y[]; };
+layout(push_constant) uniform Arguments {
+    uint K; uint M; uint N; uint inputOffset; uint outputOffset;
+} p;
+shared uint act[64u*36u];
+shared uint weights[ROWS*WSTRIDE];
+shared float ad[64u*4u];
+shared float wd[ROWS*8u];
+
+uint decode4(uint lo,uint hi,uint shift) {
+    uint code=(lo&0x0f0f0f0fu)|(((hi>>shift)&0x03030303u)<<4u);
+    return ((code|0x80808080u)-0x20202020u)^0x80808080u;
+}
+
+void main() {
+    uint lane=gl_LocalInvocationIndex;
+    uint token=64u*gl_WorkGroupID.x, row=ROWS*gl_WorkGroupID.y;
+    uint startT=(gl_SubgroupID>>1)*16u;
+    uint startR=(gl_SubgroupID&1u)*(2u*WIDTH);
+    C sum0=C(0.0), sum1=C(0.0);
+    for(uint k=0;k<p.K;k+=128u) {
+        // One lane per Q8 group. The cache padding of the final
+        // 64-token tile must never be read from the packed input.
+        uint t=lane>>2, group=lane&3u;
+        uint src=9u*((token+t)*(p.K>>5u)+(k>>5u)+group);
+        bool valid=token+t<p.N;
+        for(uint j=0;j<8u;j++)
+            act[t*36u+8u*group+j]=valid?x[src+j]:0u;
+#ifdef PAD32
+        // Each dot consumes only its first 16 values. B zeros the other
+        // half. Supply defined inputs even at the right edge of the tile.
+        act[t*36u+32u+group]=0u;
+#endif
+        ad[group*64u+t]=valid?uintBitsToFloat(x[src+8u]):0.0;
+        uint part=lane&15u;
+        uint h=(k>>7)&1u;
+        for(uint r=lane>>4;r<ROWS;r+=16u) {
+            uint base=((row+r)*(p.K>>8u)+(k>>8u))*53u;
+            uint low=w[base+h*16u+part];
+            uint high=w[base+32u+h*8u+(part&7u)];
+            uint shift=(part>>3u)*2u;
+            uint w0=r*WSTRIDE+(part>>2u)*(DEPTH/4u)+(part&3u);
+            uint w1=w0+DEPTH;
+            weights[w0]=decode4(low,high,shift);
+            weights[w1]=decode4(low>>4u,high,shift+4u);
+#ifdef PAD32
+            weights[w0+4u]=0u;
+            weights[w1+4u]=0u;
+#endif
+            if(part<8u) {
+                int scales=int(w[base+48u+2u*h+(part>>2u)]);
+                wd[part*ROWS+r]=float(bitfieldExtract(scales,int(part&3u)*8,8))
+                                *unpackHalf2x16(w[base+52u]).x;
+            }
+        }
+        barrier();
+        for(uint g=0;g<8u;g++) {
+            A a;
+            B b0,b1;
+            // Strides are in units of the packed uint array.
+            coopMatLoad(a,act,startT*36u+4u*g,36u,gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(b0,weights,startR*WSTRIDE+(DEPTH/4u)*g,WSTRIDE,gl_CooperativeMatrixLayoutColumnMajor);
+            coopMatLoad(b1,weights,(startR+WIDTH)*WSTRIDE+(DEPTH/4u)*g,WSTRIDE,gl_CooperativeMatrixLayoutColumnMajor);
+#ifdef SAT
+            I d0=coopMatMulAdd(a,b0,I(0),gl_MatrixOperandsSaturatingAccumulation);
+            I d1=coopMatMulAdd(a,b1,I(0),gl_MatrixOperandsSaturatingAccumulation);
+#else
+            I d0=coopMatMulAdd(a,b0,I(0)), d1=coopMatMulAdd(a,b1,I(0));
+#endif
+            // Broadcast scales using zero stride. This preserves fragment
+            // coordinates without relying on any vendor's lane mapping.
+            C sx,s0,s1;
+            coopMatLoad(sx,ad,(g>>1)*64u+startT,0u,gl_CooperativeMatrixLayoutColumnMajor);
+            coopMatLoad(s0,wd,g*ROWS+startR,0u,gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(s1,wd,g*ROWS+startR+WIDTH,0u,gl_CooperativeMatrixLayoutRowMajor);
+            C f0=C(d0), f1=C(d1);
+            for(int i=0;i<sum0.length();i++) {
+                sum0[i]+=f0[i]*s0[i]*sx[i];
+                sum1[i]+=f1[i]*s1[i]*sx[i];
+            }
+        }
+        barrier();
+    }
+    // As in prefill.comp, the destination has 64-token padding.
+    uint at=p.outputOffset+(token+startT)*p.M+row+startR;
+    coopMatStore(sum0,y,at,p.M,gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(sum1,y,at+WIDTH,p.M,gl_CooperativeMatrixLayoutRowMajor);
+}

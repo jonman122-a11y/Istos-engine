@@ -59,6 +59,11 @@ endif()
 # Vendored Strata routine library (CPU kernels always; CUDA parts with QE_CUDA).
 add_subdirectory(vendor/strata)
 
+option(ISTOS_DIRECT_VULKAN "Build the standalone Qwen3-8B Q6_K Vulkan engine" OFF)
+if(ISTOS_DIRECT_VULKAN)
+  add_subdirectory(src/vulkan_direct)
+endif()
+
 # Owned, CPU-side core: formats, traffic profiles, placement, tuning file, protocol parsing.
 add_library(qe_core STATIC
   src/experts/formats.cpp

@@ -30,6 +30,8 @@ public:
     virtual ~Backend() = default;
     virtual int64_t n_vocab() const = 0;
     virtual protocol::InfoFields info() const = 0;
+    // Explicit foreground-cache wipe, serialized with requests. Only advertised on supporting workers.
+    virtual bool reset() { return false; }
     // One request: may emit RESUME, PP and T lines through `out`; checks `stop` between prompt chunks and between
     // decode windows and then ends with finish=cancel. Never prints DONE itself.
     virtual GenOutcome generate(const GenRequest& req, const LineOut& out, const std::atomic<bool>& stop) = 0;

@@ -4,7 +4,12 @@
 #include <psapi.h>
 #include <intrin.h>
 #include "cpu_backend.hpp"
+#include "greedy.hpp"
+#include "prefix_checkpoint.hpp"
 #include "working_set.hpp"
+#ifdef ISTOS_VULKAN
+#include "vk_device.hpp"
+#endif
 #include "engine/journal.hpp"
 #include "engine/telemetry.hpp"
 #include "engine/ws_trim.hpp"
@@ -13,8 +18,8 @@
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
-#include <limits>
 #include <stdexcept>
+#include <string_view>
 #include <thread>
 
 namespace {
@@ -78,11 +83,26 @@ void memory_admission() {
     std::fprintf(stderr, "Working set: verified hard maximum=%zu MiB\n", limit / MiB);
     if (usage().available < 4096) throw std::runtime_error("less than 4 GiB available after memory check");
 }
+// Retain the low-memory pilot minimum. A direct operator can request extra
+// reserve without changing the hard working-set admission or the watchdog.
+const char* reserve_base() {
+    char value[2]{};
+    if (GetEnvironmentVariableA("QE_WS_TRIM_BELOW_GIB", value, 2) == 1) {
+        switch (value[0]) {
+            case '4': return "4";
+            case '5': return "5";
+            case '6': return "6";
+            case '7': return "7";
+            case '8': return "8";
+        }
+    }
+    return "3";
+}
 void protect(bool smoke) {
     memory_admission();
-    if (_putenv_s("QE_WS_TRIM_BELOW_GIB", "3") || _putenv_s("QE_WS_TRIM_MODE", "") ||
+    if (_putenv_s("QE_WS_TRIM_BELOW_GIB", reserve_base()) || _putenv_s("QE_WS_TRIM_MODE", "") ||
         _putenv_s("QE_WS_TRIM_SEC", "0") || _putenv_s("QE_SERVE_INPUT", ""))
-        throw std::runtime_error("unable to set memory safeguards");
+        throw std::runtime_error("unable to set pilot limits");
     ws_trim::start();
     std::thread([smoke] {
         const auto start = GetTickCount64();
@@ -105,14 +125,35 @@ struct Settings {
     std::string action;
     Options opts{"models/IQ3_XXS.gguf", "models/PLE-IQ4_NL.gguf", 4};
 };
-Settings parse(const std::vector<std::string>& args) {
+bool ordinary_cpu_environment([[maybe_unused]] const wchar_t* name, [[maybe_unused]] std::wstring_view expected) {
+#ifdef ISTOS_VULKAN
+    return false;
+#else
+    wchar_t setting[16]{};
+    const DWORD length = GetEnvironmentVariableW(name, setting, 16);
+    return length < 16 && std::wstring_view(setting, length) == expected;
+#endif
+}
+
+PrefixMode prefix_from_environment() {
+    if (ordinary_cpu_environment(L"ISTOS_CPU_PREFIX", L"aligned-branch")) return PrefixMode::AlignedBranch;
+    return ordinary_cpu_environment(L"ISTOS_CPU_PREFIX", L"aligned") ? PrefixMode::Aligned : PrefixMode::Off;
+}
+
+Settings parse(const std::vector<std::string>& args, [[maybe_unused]] PrefixMode prefix_env = PrefixMode::Off,
+               [[maybe_unused]] bool greedy_env = false) {
     Settings s;
     if (args.empty()) throw std::invalid_argument("choose --smoke, --chat, --serve, --self-test --phase-check or --memory-check");
     s.action = args.front();
+#ifdef ISTOS_VULKAN
+    if (s.action == "--vulkan-probe" && args.size() == 1) return s;
+#endif
     if ((s.action == "--self-test" || s.action == "--phase-check" || s.action == "--memory-check") && args.size() == 1) return s;
     if (s.action != "--chat" && s.action != "--serve" && s.action != "--smoke")
         throw std::invalid_argument("unrecognized CPU mode");
     bool threads = false, main = false, table = false, batch = false, context = false;
+    [[maybe_unused]] bool prefix_arg = false;
+    bool greedy_arg = false;
     for (size_t i = 1; i < args.size(); i += 2) {
         if (i+1 == args.size() || args[i+1].empty()) throw std::invalid_argument("missing argument");
         const auto& v = args[i+1];
@@ -130,6 +171,20 @@ Settings parse(const std::vector<std::string>& args) {
             const auto parsed = std::from_chars(v.data(), end, s.opts.context_size);
             if (parsed.ec != std::errc{} || parsed.ptr != end || !valid_context_size(s.opts.context_size))
                 throw std::invalid_argument("context must be 256, 512, 1024 or 2048");
+        } else if (!greedy_arg && args[i] == "--greedy") {
+            if (v != "scalar" && v != "avx2") throw std::invalid_argument("greedy expects scalar or avx2");
+            greedy_arg = true;
+            s.opts.avx2_greedy = v == "avx2";
+        } else if (!prefix_arg && args[i] == "--prefix-cache") {
+#ifdef ISTOS_VULKAN
+            throw std::invalid_argument("prefix cache requires the ordinary CPU build");
+#else
+            if (s.action != "--serve" || (v != "aligned" && v != "aligned-branch" && v != "off"))
+                throw std::invalid_argument("prefix cache expects aligned, aligned-branch or off and requires --serve");
+            prefix_arg = true;
+            if (v == "aligned") s.opts.prefix_mode = PrefixMode::Aligned;
+            if (v == "aligned-branch") s.opts.prefix_mode = PrefixMode::AlignedBranch;
+#endif
         } else if (!s.opts.profile && args[i] == "--profile") {
             if (v != "phases") throw std::invalid_argument("profile expects phases");
             s.opts.profile = true;
@@ -141,6 +196,10 @@ Settings parse(const std::vector<std::string>& args) {
             s.opts.table = v;
         } else throw std::invalid_argument("unsupported or repeated argument");
     }
+#ifndef ISTOS_VULKAN
+    if (!prefix_arg && s.action == "--serve") s.opts.prefix_mode = prefix_env;
+    if (!greedy_arg && s.action == "--serve") s.opts.avx2_greedy = greedy_env;
+#endif
     if (main != table) throw std::invalid_argument("supply both GGUF paths together");
     return s;
 }
@@ -189,19 +248,133 @@ bool check_desktop_protocol() {
         probe.requests[0].max_new == 501 && probe.requests[0].ids == std::vector<int64_t>{1, 2, 3} &&
         probe.requests[1].ids == std::vector<int64_t>{1, 2, 3, 248046, 4, 5};
 }
+bool check_prefix_cache() {
+    constexpr std::array<int32_t, 9> ids{1, 2, 3, 4, 5, 6, 7, 8, 9};
+    constexpr std::array<int32_t, 9> edited{1, 2, 3, 4, 9, 6, 7, 8, 9};
+    const auto short_prefix = std::span(ids).first(4);
+    const auto long_prefix = std::span(ids).first(8);
+    if (prefix_boundary(0, 16) != 0 || prefix_boundary(16, 16) != 0 ||
+        prefix_boundary(17, 16) != 16 || prefix_boundary(64, 32) != 32 ||
+        prefix_boundary(69, 34) != 68 || prefix_boundary(2040, 16) != 2032)
+        return false;
+
+    const auto write = [](uint8_t* data, size_t size) {
+        std::fill_n(data, size, uint8_t{42});
+        return size;
+    };
+    const auto read = [](const uint8_t* data, size_t size) {
+        return std::all_of(data, data + size, [](uint8_t byte) { return byte == 42; }) ? size : 0;
+    };
+    PrefixCheckpoint foreground, pending, public_template;
+    if (!foreground.capture(short_prefix, 4, 4, write) ||
+        foreground.match(ids) != 4 || foreground.match(edited) != 4 ||
+        foreground.match(short_prefix) || !foreground.restore(read))
+        return false;
+    if (pending.capture(long_prefix, 8, 7, write) ||
+        pending.capture(long_prefix, 8, 8, [](uint8_t*, size_t) { return 0; }) ||
+        pending.bytes() || pending.count() || !foreground.restore(read))
+        return false;
+
+    if (!public_template.capture(short_prefix, 4, 4, write) ||
+        !pending.capture(long_prefix, 8, 8, write))
+        return false;
+    foreground.swap(pending);
+    if (foreground.match(ids) != 8 || foreground.match(long_prefix) ||
+        foreground.match(edited) || !foreground.restore(read) ||
+        foreground.restore([](const uint8_t*, size_t) { return 0; }))
+        return false;
+    // Reset removes the foreground's match regardless of prompt equality.
+    foreground.clear();
+    return !foreground.count() && !foreground.match(ids) && !foreground.restore(read) &&
+        public_template.match(edited) == 4 && public_template.restore(read);
+}
+
+bool check_branch_checkpoints() {
+    constexpr std::array<int32_t, 9> ids{1, 2, 3, 4, 5, 6, 7, 8, 9};
+    constexpr std::array<int32_t, 9> edited{1, 2, 3, 4, 9, 6, 7, 8, 9};
+    const auto tokens = std::span(ids);
+    PrefixHistory history;
+    const auto write = [](uint8_t* data, size_t size) {
+        std::fill_n(data, size, uint8_t{42});
+        return size;
+    };
+    const auto read = [](PrefixCheckpoint& checkpoint, int count) {
+        return count == checkpoint.count() && checkpoint.restore([](const uint8_t* data, size_t size) {
+            return std::all_of(data, data + size, [](uint8_t byte) { return byte == 42; }) ? size : 0;
+        });
+    };
+    if (!history.public_template.capture(tokens.first(2), 2, history.remaining_bytes(), write)) return false;
+    {
+        PrefixCheckpoint saved;
+        if (!saved.capture(tokens.first(4), 4, history.remaining_bytes(), write)) return false;
+        history.publish(saved, true);
+    }
+    {
+        PrefixCheckpoint saved;
+        if (!saved.capture(tokens.first(8), 8, history.remaining_bytes(), write)) return false;
+        history.publish(saved, true);
+    }
+    if (history.remaining_bytes() != prefix_cache_bytes - 14 ||
+        history.restore_best(ids, read) != 8 || history.restore_best(edited, read) != 4 ||
+        history.restore_best(tokens.first(4), read) != 2)
+        return false;
+
+    // Skipped and short capture cannot replace either committed checkpoint.
+    PrefixCheckpoint failed;
+    if (failed.capture(tokens.first(8), 8, 7, write) ||
+        failed.capture(tokens.first(8), 8, 8, [](uint8_t*, size_t) { return 0; }))
+        return false;
+    history.publish(failed, true);
+    if (history.restore_best(ids, read) != 8 || history.restore_best(edited, read) != 4)
+        return false;
+
+    // A failed restore must move on to the next exact match.
+    if (history.restore_best(ids, [&](auto& checkpoint, int count) {
+            if (count != 8) return read(checkpoint, count);
+            checkpoint.clear();
+            return false;
+        }) != 4)
+        return false;
+    history.clear_private();
+    return history.restore_best(ids, read) == 2 && history.remaining_bytes() == prefix_cache_bytes - 2 &&
+           !history.foreground.count() && !history.previous.count() &&
+           prefix_snapshot_has_room(513, 512, 1) && !prefix_snapshot_has_room(512, 512, 1) &&
+           !prefix_snapshot_has_room(0, 0, 1) && !prefix_snapshot_has_room(513, 512, 0);
+}
+
 int selftest() {
     const auto base = parse({"--serve"}).opts;
     const auto test = parse({"--serve", "--batch", "34", "--profile", "phases", "--threads", "3",
                              "--ctx", "2048"}).opts;
-    if (base.profile || base.batch != 16 || base.threads != 4 ||
+#ifndef ISTOS_VULKAN
+    if (parse({"--serve", "--prefix-cache", "aligned"}).opts.prefix_mode != PrefixMode::Aligned ||
+        parse({"--serve", "--prefix-cache", "aligned-branch"}).opts.prefix_mode != PrefixMode::AlignedBranch ||
+        parse({"--serve"}, PrefixMode::Aligned).opts.prefix_mode != PrefixMode::Aligned ||
+        parse({"--serve"}, PrefixMode::AlignedBranch).opts.prefix_mode != PrefixMode::AlignedBranch ||
+        parse({"--serve", "--prefix-cache", "aligned"}, PrefixMode::AlignedBranch).opts.prefix_mode != PrefixMode::Aligned ||
+        parse({"--serve", "--prefix-cache", "off"}, PrefixMode::AlignedBranch).opts.prefix_mode != PrefixMode::Off ||
+        parse({"--chat"}, PrefixMode::AlignedBranch).opts.prefix_mode != PrefixMode::Off)
+        return 1;
+#else
+    if (parse({"--serve"}, PrefixMode::AlignedBranch).opts.prefix_mode != PrefixMode::Off ||
+        prefix_from_environment() != PrefixMode::Off ||
+        ordinary_cpu_environment(L"ISTOS_CPU_GREEDY", L"avx2")) return 1;
+#endif
+#ifndef ISTOS_VULKAN
+    if (!parse({"--serve"}, PrefixMode::Off, true).opts.avx2_greedy ||
+        parse({"--serve", "--greedy", "scalar"}, PrefixMode::Off, true).opts.avx2_greedy ||
+        parse({"--chat"}, PrefixMode::Off, true).opts.avx2_greedy)
+        return 1;
+#endif
+    if (!check_greedy() || base.avx2_greedy ||
+        !parse({"--serve", "--greedy", "avx2"}).opts.avx2_greedy ||
+        !check_prefix_cache() || !check_branch_checkpoints() || base.prefix_mode != PrefixMode::Off ||
+        base.profile || base.batch != 16 || base.threads != 4 ||
         base.context_size != default_context_size || !test.profile ||
         test.batch != 34 || test.threads != 3 || test.context_size != 2048 || !check_desktop_protocol()) return 1;
-    const float values[]{-2, 4, 4, 1};
-    const float bad[]{0, std::numeric_limits<float>::quiet_NaN()};
     auto r = protocol::parse_command("GEN 3 temp=0 1 2 3");
     if (r.kind != protocol::CommandKind::Gen || !r.error.empty() || !supported(r.gen) ||
-        r.gen.ids.size() != 3 || greedy(values, 4) != 1 || greedy(bad, 2) != -1 ||
-        greedy(nullptr, 1) != -1 || parse({"--smoke", "--threads", "2"}).opts.threads != 2) return 1;
+        r.gen.ids.size() != 3 || parse({"--smoke", "--threads", "2"}).opts.threads != 2) return 1;
     r.gen.temperature = 0.2f;
     if (supported(r.gen)) return 1;
     serve::LineQueue q;
@@ -248,8 +421,23 @@ bool answer(Engine& engine, const std::string& input, bool smoke) {
     memory_report("Complete");
     return !smoke || (response == "OK" && d.finish == protocol::Finish::Stop);
 }
-int run(const Settings& s) {
+int run(Settings s) {
     if (!has_cpu()) throw std::runtime_error("CPU needs AVX2, FMA, F16C, BMI2 and OS AVX support");
+#ifdef ISTOS_VULKAN
+    if (s.action == "--vulkan-probe") {
+        try {
+            const auto a = istos_vk::probe();
+            // Local pipe only. The adapter key is never included in test reports.
+            std::printf("{\"vendor\":%u,\"device\":%u,\"driver\":%u,\"api\":%u,"
+                        "\"free_mib\":%llu,\"total_mib\":%llu,\"key\":\"%s\"}\n",
+                        a.vendor, a.device, a.driver, a.api, a.free_mib, a.total_mib, a.key.c_str());
+            return 0;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "Vulkan unavailable: %s\n", e.what());
+            return 5;
+        }
+    }
+#endif
     if (s.action == "--self-test") return selftest();
     if (s.action == "--phase-check") {
         if (!phase_check()) throw std::runtime_error("synthetic phase check failed");
@@ -262,10 +450,40 @@ int run(const Settings& s) {
         std::puts("PASS  working-set check only, no model loaded");
         return 0;
     }
+#ifdef ISTOS_VULKAN
+    if (s.action != "--serve" || s.opts.profile || s.opts.context_size != 1024 ||
+        s.opts.threads != 4 || s.opts.batch != 16)
+        throw std::invalid_argument("Vulkan requires the managed IQ3 text preset");
+    char depth[4]{};
+    size_t depth_len{};
+    if (getenv_s(&depth_len, depth, sizeof(depth), "ISTOS_VK_LAYERS") || depth_len < 2)
+        throw std::invalid_argument("missing Vulkan layer count");
+    for (int allowed : {1, 4, 8, 16, 32}) {
+        if (std::to_string(allowed) == depth) s.opts.vk_layers = allowed;
+    }
+    if (!s.opts.vk_layers) throw std::invalid_argument("invalid Vulkan layer count");
+    const auto device = istos_vk::probe();
+    if (device.free_mib < 1024u + 512u * static_cast<unsigned>(s.opts.vk_layers) ||
+        usage().available < 5120)
+        throw std::runtime_error("insufficient Vulkan or host headroom");
+    char expected[65]{};
+    size_t length{};
+    if (getenv_s(&length, expected, sizeof(expected), "ISTOS_VK_EXPECT") ||
+        length != sizeof(expected) || device.key != expected)
+        throw std::runtime_error("unverified Vulkan adapter");
+    if (_putenv_s("GGML_VK_VISIBLE_DEVICES", std::to_string(device.ordinal).c_str()) ||
+        _putenv_s("GGML_VK_ALLOW_SYSMEM_FALLBACK", ""))
+        throw std::runtime_error("cannot isolate Vulkan device");
+#endif
     verify_file(s.opts.model, main_size);
     verify_file(s.opts.table, table_size);
-    std::fprintf(stderr, "Istos CPU  Qwen4 IQ3_XXS  threads=%d  context=%d  FP16 KV  greedy  batch=%d  profile=%s\n",
+#ifdef ISTOS_VULKAN
+    std::fprintf(stderr, "Istos Vulkan 03  Qwen4 IQ3_XXS  %d target blocks  FP16 KV  greedy\n", s.opts.vk_layers);
+#else
+    std::fprintf(stderr, "Istos CPU 04  Qwen4 IQ3_XXS  threads=%d  context=%d  FP16 KV  greedy  batch=%d  profile=%s\n",
                  s.opts.threads, s.opts.context_size, s.opts.batch, s.opts.profile ? "phases" : "off");
+#endif
+    if (s.opts.avx2_greedy) std::fputs("CPU greedy selector: avx2\n", stderr);
     memory_report("Before");
     protect(s.action == "--smoke");
     auto start = GetTickCount64();
@@ -299,7 +517,11 @@ int run(const Settings& s) {
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     int rc = 1;
-    try { rc = run(parse(std::vector<std::string>(argv+1, argv+argc))); }
+    try {
+        rc = run(parse(std::vector<std::string>(argv+1, argv+argc),
+                       prefix_from_environment(),
+                       ordinary_cpu_environment(L"ISTOS_CPU_GREEDY", L"avx2")));
+    }
     catch (const std::invalid_argument& e) { std::fprintf(stderr, "Usage error: %s\n", e.what()); rc = 2; }
     catch (const std::exception& e) { std::fprintf(stderr, "Istos CPU: %s\n", e.what()); }
     std::fflush(stderr);

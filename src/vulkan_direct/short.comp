@@ -1,0 +1,90 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+// Qwen3-8B only. Sums here have a different FP32 order. Require the
+// ordinary fixed-stream, greedy and chunk-boundary checks independently.
+layout(push_constant) uniform Arguments { uint dim; uint pos; uint ctx; uint flags; } p;
+shared float scratch[32];
+float total(float v) {
+    float group=subgroupAdd(v);
+    if(subgroupElect()) scratch[gl_SubgroupID]=group;
+    barrier();
+    if(gl_SubgroupID==0u) {
+        uint i=gl_SubgroupInvocationID;
+        float sum=subgroupAdd(i<gl_NumSubgroups?scratch[i]:0.0);
+        if(i==0u) scratch[0]=sum;
+    }
+    barrier();
+    return scratch[0];
+}
+
+#ifdef RMS
+// A workgroup owns one full row. Retain the entire residual in registers
+// across the reduction, including when the update is fused.
+layout(local_size_x=512) in;
+layout(binding=0,std430) buffer Main { vec4 x[]; };
+layout(binding=1,std430) readonly buffer Scale { vec4 w[]; };
+layout(binding=2,std430) writeonly buffer Output { vec4 y[]; };
+layout(binding=3,std430) readonly buffer Update { vec4 z[]; };
+void main() {
+    uint i=gl_LocalInvocationIndex, j=gl_WorkGroupID.x*1024u+i;
+    vec4 a=x[j], b=x[j+512u];
+    if(p.flags!=0u) {
+        a+=z[j];
+        b+=z[j+512u];
+        x[j]=a;
+        x[j+512u]=b;
+    }
+    float inv=inversesqrt(total(dot(a,a)+dot(b,b))*(1.0/4096.0)+1e-6);
+    y[j]=(a*inv)*w[i];
+    y[j+512u]=(b*inv)*w[i+512u];
+}
+#else
+// Only dispatch when the whole prefix fits. One lane per score, two
+// independent value slices per head channel. All inactive scores are masked.
+layout(local_size_x=256) in;
+layout(binding=0,std430) readonly buffer Query { float x[]; };
+layout(binding=1,std430) readonly buffer Keys { float w[]; };
+layout(binding=2,std430) writeonly buffer Output { float y[]; };
+layout(binding=3,std430) readonly buffer Values { float z[]; };
+shared float scores[256];
+shared float query[128];
+shared float halves[128];
+void main() {
+    uint i=gl_LocalInvocationIndex,h=gl_WorkGroupID.x,t=gl_WorkGroupID.y;
+    uint kv=h/4u, upto=p.pos+t+1u, base=(t*32u+h)*128u;
+    if(i<128u) query[i]=x[base+i];
+    barrier();
+    float v=-3.402823e38;
+    if(i<upto) {
+        vec4 sum=vec4(0.0);
+        for(uint j=0u;j<128u;j+=4u) {
+            uint k=(kv*128u+j)*p.ctx+i;
+            sum.x+=query[j]*w[k];
+            sum.y+=query[j+1]*w[k+p.ctx];
+            sum.z+=query[j+2]*w[k+2*p.ctx];
+            sum.w+=query[j+3]*w[k+3*p.ctx];
+        }
+        v=((sum.x+sum.y)+(sum.z+sum.w))*0.08838834764831845;
+    }
+    float group=subgroupMax(v);
+    if(subgroupElect()) scratch[gl_SubgroupID]=group;
+    barrier();
+    if(gl_SubgroupID==0u) {
+        uint l=gl_SubgroupInvocationID;
+        float m=subgroupMax(l<8u?scratch[l]:-3.402823e38);
+        if(l==0u) scratch[0]=m;
+    }
+    barrier();
+    float a=i<upto?exp(v-scratch[0]):0.0;
+    scores[i]=a;
+    barrier(); // scratch can now be reused for the sum
+    float den=total(a);
+    uint c=i&127u, col=kv*128u+c;
+    float partial=0.0;
+    for(uint s=i&128u;s<min(upto,(i&128u)+128u);s++)
+        partial+=scores[s]*z[s*1024u+col];
+    if(i>=128u) halves[c]=partial;
+    barrier();
+    if(i<128u) y[base+i]=(partial+halves[c])/den;
+}
+#endif

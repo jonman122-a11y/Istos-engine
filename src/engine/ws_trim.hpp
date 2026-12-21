@@ -1,8 +1,10 @@
 // src/engine/ws_trim.hpp - the working-set trim, shared by every engine binary and on by default.
 //
-// Holds the system's available RAM at about QE_WS_TRIM_BELOW_GIB (default 6; 0 turns it off): a regulator, not a
-// dump (owner 2026-12-05: a flat line at the level, neither pushing out too much nor letting too much in; no hard
-// floor, it never limits growth or refuses work).
+// Holds available RAM around QE_WS_TRIM_BELOW_GIB (default 6 GiB, 0 disables the regulator).
+// Repeated approaches within 500 MiB of the base or sustained pressure below it raise the target
+// in 1 GiB steps, up to 2 GiB above the base. Both base and boost are capped at half of physical RAM.
+// The boost decays during sustained headroom. QE_WS_TRIM_ADAPTIVE=0 holds the configured level
+// exactly. The regulator is best-effort. It neither limits process growth nor refuses work.
 // - Every QE_WS_TRIM_TICK_MS (default 250) it reads available RAM. Below the level it releases only the shortfall
 //   plus QE_WS_TRIM_HYST_GIB (default 0.25) from the process's large read-only file views (the model files'
 //   mappings, found with VirtualQuery): VirtualUnlock on an unlocked range takes its resident pages out of the
@@ -12,7 +14,7 @@
 //   (expert caches' host arenas, staging) is locked and stays regardless.
 // - QE_WS_TRIM_MODE=full: the earlier behaviour (empty the whole working set, at most every QE_WS_TRIM_MIN_GAP_SEC),
 //   for comparison. QE_WS_TRIM_SEC=S also empties it every S seconds (default 0, off).
-// Reported on stderr once at start and in a journal "ws_trim" event every 10 s while it releases.
+// The active target is reported on stderr at startup and when it changes, and in journal "ws_trim" events.
 #pragma once
 
 namespace qe::ws_trim {
@@ -22,7 +24,30 @@ struct Config {
     double hyst_gib = 0.25;     // release up to level + this
     double tick_ms = 250.0;
     bool full = false;          // QE_WS_TRIM_MODE=full
+    bool adaptive = true;       // QE_WS_TRIM_ADAPTIVE=0 uses the fixed level
     double every_sec = 0.0, min_gap_sec = 1.0;   // full mode / periodic
+};
+
+/// Time is monotonic seconds. All capacity and availability values are physical RAM in GiB.
+class Reserve {
+public:
+    Reserve(const Config& config, double total_gib);
+    double base_gib() const { return base_gib_; }
+    double target_gib() const { return target_gib_; }
+    void observe(double avail_gib, double now_sec);
+private:
+    double base_gib_;
+    double target_gib_;
+    double max_gib_;
+    double continuity_sec_;
+    double last_sample_sec_ = -1.0;
+    double pressure_sec_ = -1.0;
+    double critical_sec_ = -1.0;
+    double below_sec_ = -1.0;
+    double headroom_sec_ = -1.0;
+    double changed_sec_ = -1.0;
+    bool near_ = false;
+    bool critical_ = false;
 };
 
 /// The switches above.
@@ -33,5 +58,7 @@ double release_goal_gib(const Config& c, double avail_gib);
 bool due(const Config& c, double avail_gib, double since_last_sec);
 /// Starts the trim thread (once; does nothing when off). Prints one line to stderr.
 void start();
+/// Current reserve target in GiB, or 0 when inactive or before the first valid sample.
+double current_target_gib();
 
 }  // namespace qe::ws_trim

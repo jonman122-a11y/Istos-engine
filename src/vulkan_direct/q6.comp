@@ -1,0 +1,485 @@
+#version 450
+// 256 weights per block. The loader aligns only the 16-bit block multiplier.
+// Matrix axes are [output, input], activations are [token, input].
+#if defined(SHORT) || defined(WIDE)
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#endif
+#if defined(COOP16) || defined(COOP8) || defined(VECTOR) || defined(PANEL) || defined(COMPACT)
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_cooperative_matrix : require
+#pragma use_vulkan_memory_model
+#endif
+layout(binding=0,std430) readonly buffer Weights { uint w[]; };
+layout(binding=1,std430) readonly buffer Input { vec4 x[]; };
+layout(binding=2,std430) writeonly buffer Output { float y[]; };
+#ifdef DYNAMIC
+layout(binding=4,std430) readonly buffer Step { uint currentId; uint currentPos; };
+#endif
+#ifdef PACKED
+layout(binding=3,std430) readonly buffer KeyWeights { uint kw[]; };
+layout(binding=4,std430) readonly buffer ValueWeights { uint vw[]; };
+layout(binding=5,std430) writeonly buffer ValueCache { float vc[]; };
+// All workgroup lanes read the same projection. Q and K are stored in
+// adjacent slices of the existing Q scratch. V goes straight to its cache.
+uint loadWord(uint at) {
+    uint pair=gl_WorkGroupID.x;
+    if(pair>=2560u) return vw[at];
+    if(pair>=2048u) return kw[at];
+    return w[at];
+}
+#define WORD(at) loadWord(at)
+#else
+#define WORD(at) w[at]
+#endif
+#if defined(PAIR) && !defined(TWINS)
+layout(binding=3,std430) readonly buffer Up { uint other[]; };
+#endif
+#ifdef PAIR
+shared float upPartial[4];
+#endif
+layout(push_constant) uniform Arguments {
+    uint K; uint M; uint N; uint inputOffset; uint outputOffset;
+    uint rowBase; uint rowCount; uint tokenId;
+} p;
+
+vec4 unpackQ(uint low, uint high, uint shift) {
+    uint u = (low & 0x0f0f0f0fu) | (((high >> shift) & 0x03030303u) << 4u);
+#ifdef PAIRBITS
+    // Same signed Q6 digits as the prompt kernel, keeping FP32 dot order.
+    vec2 even = unpackHalf2x16((u & 0x003f003fu) | 0x64006400u);
+    vec2 odd = unpackHalf2x16(((u>>8) & 0x003f003fu) | 0x64006400u);
+    return vec4(even.x, odd.x, even.y, odd.y) - 1056.0;
+#else
+    return vec4(u & 255u, (u >> 8) & 255u, (u >> 16) & 255u, u >> 24) - 32.0;
+#endif
+}
+// Addresses for the two code planes, scales and block multiplier, in uints.
+uvec4 addresses(uint block) {
+#ifdef PLANES
+    uint b=block&31u;
+    return (block>>5)*1696u + uvec4(b*32u,1024u+b*16u,1536u+b*4u,1664u+b);
+#else
+    return block*53u+uvec4(0u,32u,48u,52u);
+#endif
+}
+float scale(uint word, uint group) {
+    return float(bitfieldExtract(int(word), int(group & 3u)*8, 8));
+}
+vec4 four(uint row, uint col) {
+    uvec4 base = addresses(row * (p.K >> 8) + (col >> 8));
+    uint pos = col & 255u;
+    uint part = (pos >> 5) & 3u;
+    uint low = w[base.x + (pos >> 7)*16u + ((pos >> 2)&15u)];
+    uint high = w[base.y + (pos >> 7)*8u + ((pos >> 2)&7u)];
+    float d = unpackHalf2x16(w[base.w]).x * scale(w[base.z+(pos>>6)],pos>>4);
+    return d * unpackQ(low >> ((part>>1)*4u),high,2u*part);
+}
+
+#ifdef EMBED
+layout(local_size_x=128) in;
+void main() {
+    uint t=gl_WorkGroupID.y;
+#ifdef DYNAMIC
+    uint id=currentId;
+#else
+    uint id=p.N==1 ? p.tokenId : floatBitsToUint(x[t>>2][t&3u]);
+#endif
+    if (id < p.rowBase || id >= p.rowBase+p.rowCount) return;
+    uint col=4u*gl_GlobalInvocationID.x;
+    vec4 e=four(id-p.rowBase,col);
+    for(uint i=0;i<4;i++) y[t*p.K+col+i]=e[i];
+}
+#elif defined(COOP16) || defined(COOP8) || defined(COMPACT)
+// Each subgroup accumulates a 32x32 or 16x32 result. Padded output rows are never
+// exposed to attention, RoPE or the tokenizer.
+#ifdef WARPS
+layout(local_size_x=256) in;
+#define HEIGHT 16u
+#else
+layout(local_size_x=128) in;
+#define HEIGHT 32u
+#endif
+#ifdef COMPACT
+#define STEP 32u
+#elif defined(SLAB)
+#define STEP 128u
+#else
+#define STEP 64u
+#endif
+#define STRIDE (STEP+8u)
+shared float16_t weights[64*STRIDE];
+shared float16_t activations[64*STRIDE];
+#ifndef COOP8
+#define WIDTH 16
+#else
+#define WIDTH 8
+#endif
+#define MAT_A coopmat<float16_t,gl_ScopeSubgroup,16,16,gl_MatrixUseA>
+#define MAT_B coopmat<float16_t,gl_ScopeSubgroup,16,WIDTH,gl_MatrixUseB>
+#define MAT_C coopmat<float,gl_ScopeSubgroup,16,WIDTH,gl_MatrixUseAccumulator>
+void main() {
+    uint lane=gl_LocalInvocationIndex;
+    uint first=64u*gl_WorkGroupID.x,tok=64u*gl_WorkGroupID.y;
+    uint row=(gl_SubgroupID&1u)*32u, t=(gl_SubgroupID>>1u)*HEIGHT;
+    MAT_C acc[(HEIGHT/16u)*(32/WIDTH)];
+    for(uint i=0;i<(HEIGHT/16u)*(32/WIDTH);i++) acc[i]=MAT_C(0.0);
+    for(uint k=0;k<p.K;k+=STEP) {
+#ifdef SLAB
+        // One low word contains both nibbles at distance 64, within a
+        // 128-value half block. Preserve the original FP32 dequantization.
+        uint off=4u*(lane&15u), shift=((lane>>3u)&1u)*2u;
+        for(uint i=lane>>4;i<64u;i+=gl_WorkGroupSize.x/16u) {
+            uvec4 base=addresses((first+i)*(p.K>>8)+(k>>8));
+            uint halfBlock=(k>>7)&1u;
+            uint lo=w[base.x+16u*halfBlock+(lane&15u)];
+            uint hi=w[base.y+8u*halfBlock+(lane&7u)];
+            float d=unpackHalf2x16(w[base.w]).x;
+            uint sc=base.z+2u*halfBlock;
+            vec4 a=unpackQ(lo,hi,shift)*(d*scale(w[sc],off>>4u));
+            vec4 b=unpackQ(lo>>4u,hi,shift+4u)*(d*scale(w[sc+1],off>>4u));
+            uint at=(p.inputOffset+(tok+i)*p.K+k+off)>>2;
+            vec4 ax=tok+i<p.N?x[at]:vec4(0), bx=tok+i<p.N?x[at+16u]:vec4(0);
+            for(uint j=0;j<4;j++) {
+                uint dst=i*STRIDE+off+j;
+                weights[dst]=float16_t(a[j]);
+                weights[dst+64u]=float16_t(b[j]);
+                activations[dst]=float16_t(ax[j]);
+                activations[dst+64u]=float16_t(bx[j]);
+            }
+        }
+#else
+        uint offset=4u*(lane%(STEP/4u));
+        for(uint i=lane/(STEP/4u);i<64;i+=gl_WorkGroupSize.x*4u/STEP) {
+            vec4 vals=four(first+i,k+offset);
+            vec4 input4=tok+i<p.N ? x[(p.inputOffset+(tok+i)*p.K+k+offset)>>2] : vec4(0);
+            for(uint j=0;j<4;j++) {
+                weights[i*STRIDE+offset+j]=float16_t(vals[j]);
+                activations[i*STRIDE+offset+j]=float16_t(input4[j]);
+            }
+        }
+#endif
+        barrier();
+        for(uint s=0;s<STEP;s+=16u) {
+            MAT_A a0;
+            coopMatLoad(a0,activations,t*STRIDE+s,STRIDE,gl_CooperativeMatrixLayoutRowMajor);
+#ifndef WARPS
+            MAT_A a1;
+            coopMatLoad(a1,activations,(t+16u)*STRIDE+s,STRIDE,gl_CooperativeMatrixLayoutRowMajor);
+#endif
+            for(uint j=0;j<32/WIDTH;j++) {
+                MAT_B b;
+                coopMatLoad(b,weights,(row+j*WIDTH)*STRIDE+s,STRIDE,gl_CooperativeMatrixLayoutColumnMajor);
+#ifdef WARPS
+                acc[j]=coopMatMulAdd(a0,b,acc[j]);
+#else
+                acc[2*j]=coopMatMulAdd(a0,b,acc[2*j]);
+                acc[2*j+1]=coopMatMulAdd(a1,b,acc[2*j+1]);
+#endif
+            }
+        }
+        barrier();
+    }
+    for(uint j=0;j<32/WIDTH;j++) {
+        uint at=p.outputOffset+(tok+t)*p.M+first+row+j*WIDTH;
+#ifdef WARPS
+        coopMatStore(acc[j],y,at,p.M,gl_CooperativeMatrixLayoutRowMajor);
+#else
+        coopMatStore(acc[2*j],y,at,p.M,gl_CooperativeMatrixLayoutRowMajor);
+        coopMatStore(acc[2*j+1],y,at+p.M*16u,p.M,gl_CooperativeMatrixLayoutRowMajor);
+#endif
+    }
+}
+#elif defined(VECTOR) || defined(PANEL)
+// Each subgroup owns 32 columns and 32 or 48 rows of the result. The
+// cooperative loader indexes vectors in units of four half values.
+layout(local_size_x=128) in;
+#if defined(PANEL)
+#define PROMPT 96
+#else
+#define PROMPT 64
+#endif
+#define FRAGMENTS (PROMPT/32)
+#define LEFT coopmat<float16_t,gl_ScopeSubgroup,16,16,gl_MatrixUseA>
+#define RIGHT coopmat<float16_t,gl_ScopeSubgroup,16,16,gl_MatrixUseB>
+#define TOTAL coopmat<float,gl_ScopeSubgroup,16,16,gl_MatrixUseAccumulator>
+shared f16vec4 weights[64*18];
+shared f16vec4 activations[PROMPT*18];
+void main() {
+    uint lane=gl_LocalInvocationIndex;
+    uint first=64u*gl_WorkGroupID.x,tok=PROMPT*gl_WorkGroupID.y;
+    uint row=(gl_SubgroupID&1u)*32u, t=(gl_SubgroupID>>1u)*(PROMPT/2);
+    TOTAL acc[2*FRAGMENTS];
+    for(int i=0;i<2*FRAGMENTS;i++) acc[i]=TOTAL(0.0);
+    for(uint k=0;k<p.K;k+=64u) {
+        uint off=lane&15u;
+        for(uint i=lane>>4;i<64;i+=8u)
+            weights[i*18u+off]=f16vec4(four(first+i,k+4u*off));
+        for(uint i=lane>>4;i<PROMPT;i+=8u)
+            activations[i*18u+off]=f16vec4(x[((p.inputOffset+(tok+i)*p.K+k)>>2)+off]);
+        barrier();
+        for(uint s=0;s<16;s+=4u) {
+            RIGHT a; RIGHT b;
+            coopMatLoad(a,weights,row*18u+s,18u,gl_CooperativeMatrixLayoutColumnMajor);
+            coopMatLoad(b,weights,(row+16u)*18u+s,18u,gl_CooperativeMatrixLayoutColumnMajor);
+            for(uint j=0;j<FRAGMENTS;j++) {
+                LEFT v;
+                coopMatLoad(v,activations,(t+j*16u)*18u+s,18u,gl_CooperativeMatrixLayoutRowMajor);
+                acc[2*j]=coopMatMulAdd(v,a,acc[2*j]);
+                acc[2*j+1]=coopMatMulAdd(v,b,acc[2*j+1]);
+            }
+        }
+        barrier();
+    }
+    for(uint j=0;j<FRAGMENTS;j++) {
+        uint at=p.outputOffset+(tok+t+j*16u)*p.M+first+row;
+        coopMatStore(acc[2*j],y,at,p.M,gl_CooperativeMatrixLayoutRowMajor);
+        coopMatStore(acc[2*j+1],y,at+16u,p.M,gl_CooperativeMatrixLayoutRowMajor);
+    }
+}
+#elif defined(TILED)
+// One group evaluates 64 output features and 32 prompt positions. One unpack
+// of each weight serves all positions. Padding separates shared-memory banks.
+layout(local_size_x=16,local_size_y=8) in;
+shared float ws[32][65];
+shared float xs[32][33];
+void main() {
+    uint lane=gl_LocalInvocationIndex, a=gl_LocalInvocationID.x, b=gl_LocalInvocationID.y;
+    uint row=64u*gl_WorkGroupID.x, tok=32u*gl_WorkGroupID.y;
+    mat4 acc=mat4(0.0);
+    for(uint k=0u;k<p.K;k+=32u) {
+        uint offset=4u*(lane&7u);
+        for (uint r=lane>>3;r<64u;r+=16u) {
+            vec4 v=four(row+r,k+offset);
+            for (uint j=0;j<4;j++) ws[offset+j][r]=v[j];
+        }
+        for (uint t=lane>>3;t<32;t+=16u) {
+            vec4 v=tok+t<p.N ? x[(p.inputOffset+(tok+t)*p.K+k+offset)>>2] : vec4(0);
+            for (uint j=0;j<4;j++) xs[offset+j][t]=v[j];
+        }
+        barrier();
+        for(uint j=0u;j<32u;j++) {
+            vec4 v=vec4(ws[j][a],ws[j][a+16],ws[j][a+32],ws[j][a+48]);
+            for(uint i=0;i<4;i++) acc[i]+=v*xs[j][b+i*8u];
+        }
+        barrier();
+    }
+    for(uint i=0;i<4;i++) {
+        uint t=tok+b+i*8u;
+        if (t<p.N) for(uint j=0;j<4;j++)
+            y[p.outputOffset+t*p.M+row+a+j*16u]=acc[i][j];
+    }
+}
+#else
+#if defined(FFTWIN) || defined(FFHALF)
+// Single-token FFN. Keep the four block chains and the final sum tree of
+// the WIDE PAIR path while changing their assignment to rows or subgroups.
+#ifdef FFTWIN
+layout(local_size_x=128) in;
+shared vec4 ffnPartial[4];
+#else
+layout(local_size_x=64) in;
+shared vec4 ffnPartial[2];
+#endif
+
+vec2 ffnAccumulate(vec2 acc,uint row,uint b,uint blocks,uint lane,
+                   vec4 x0,vec4 x1) {
+    uvec4 base=addresses(row*blocks+b);
+    uint group=(lane>>4)*8u+((lane>>2)&3u);
+    uint shift=((lane>>3)&1u)*2u;
+    uint lo=base.x+lane, hi=base.y+(lane>>4)*8u+(lane&7u);
+    uint sc=base.z+(group>>2);
+    uint low=w[lo],high=w[hi];
+    float g0=dot(unpackQ(low,high,shift),x0)*scale(w[sc],group);
+    float g1=dot(unpackQ(low>>4,high,shift+4u),x1)*scale(w[sc+1u],group);
+    acc.x+=(g0+g1)*unpackHalf2x16(w[base.w]).x;
+#ifdef TWINS
+    uint stride=53u*blocks;
+    uint ul=w[lo+stride],uh=w[hi+stride];
+    float u0=dot(unpackQ(ul,uh,shift),x0)*scale(w[sc+stride],group);
+    float u1=dot(unpackQ(ul>>4,uh,shift+4u),x1)*scale(w[sc+stride+1u],group);
+    acc.y+=(u0+u1)*unpackHalf2x16(w[base.w+stride]).x;
+#else
+    uint ul=other[lo],uh=other[hi];
+    float u0=dot(unpackQ(ul,uh,shift),x0)*scale(other[sc],group);
+    float u1=dot(unpackQ(ul>>4,uh,shift+4u),x1)*scale(other[sc+1u],group);
+    acc.y+=(u0+u1)*unpackHalf2x16(other[base.w]).x;
+#endif
+    return acc;
+}
+
+void main() {
+    uint lane=gl_SubgroupInvocationID;
+    uint group=gl_SubgroupID;
+    uint start=(p.inputOffset>>2)+(lane>>4)*32u+(lane&15u);
+    uint blocks=p.K>>8;
+#if defined(FFTWIN) || defined(TWINS)
+    uint row=2u*gl_WorkGroupID.x;
+#else
+    uint row=gl_WorkGroupID.x;
+#endif
+    vec4 sums=vec4(0.0);
+    for(uint b=group;b<blocks;b+=4u) {
+        uint off=start+b*64u;
+        vec4 x0=x[off],x1=x[off+16u];
+        sums.xy=ffnAccumulate(sums.xy,row,b,blocks,lane,x0,x1);
+#ifdef FFTWIN
+        sums.zw=ffnAccumulate(sums.zw,row+1u,b,blocks,lane,x0,x1);
+#else
+        // A second chain uses blocks 2/3 on the two subgroups.
+        sums.zw=ffnAccumulate(sums.zw,row,b+2u,blocks,lane,x[off+128u],x[off+144u]);
+#endif
+    }
+    sums=subgroupAdd(sums);
+    if(subgroupElect()) ffnPartial[group]=sums;
+    barrier();
+    if(gl_LocalInvocationIndex==0u) {
+#ifdef FFTWIN
+        vec4 v=(ffnPartial[0]+ffnPartial[1])+(ffnPartial[2]+ffnPartial[3]);
+        y[p.outputOffset+row]=(v.x/(1.0+exp(-v.x)))*v.y;
+        y[p.outputOffset+row+1u]=(v.z/(1.0+exp(-v.z)))*v.w;
+#else
+        vec4 v=ffnPartial[0]+ffnPartial[1];
+        vec2 pair=v.xy+v.zw;
+#ifdef TWINS
+        y[p.outputOffset+row]=pair.x;
+        y[p.outputOffset+row+1u]=pair.y;
+#else
+        y[p.outputOffset+row]=(pair.x/(1.0+exp(-pair.x)))*pair.y;
+#endif
+#endif
+    }
+}
+#elif defined(CHANNELS)
+// Four independent rows per workgroup. One subgroup owns a row, with
+// four separate block chains in the original lane/reduction order.
+layout(local_size_x=128) in;
+void main() {
+    uint row=4u*gl_WorkGroupID.x+gl_SubgroupID;
+    uint lane=gl_SubgroupInvocationID;
+    uint group=(lane>>4)*8u+((lane>>2)&3u);
+    uint i=(lane>>4)*32u+(lane&15u);
+    uint shift=(lane>>3&1u)*2u;
+    vec4 sums=vec4(0);
+    for(uint b=0u;b<16u;b+=4u) {
+        for(uint c=0u;c<4u;c++) {
+            uvec4 base=addresses(row*16u+b+c);
+            uint low=w[base.x+lane],high=w[base.y+(lane>>4)*8u+(lane&7u)];
+            uint sc=base.z+(group>>2);
+            uint off=(b+c)*64u+i;
+            float s0=dot(unpackQ(low,high,shift),x[off])*scale(w[sc],group);
+            float s1=dot(unpackQ(low>>4,high,shift+4u),x[off+16u])*scale(w[sc+1],group);
+            sums[c]+=(s0+s1)*unpackHalf2x16(w[base.w]).x;
+        }
+    }
+    sums=subgroupAdd(sums);
+    if(subgroupElect())
+        y[p.outputOffset+row]=(sums.x+sums.y)+(sums.z+sums.w);
+}
+#else
+#ifdef SHORT
+layout(local_size_x=32) in;
+#else
+layout(local_size_x=128) in;
+shared float partial[128];
+#endif
+void main() {
+    uint lane=gl_LocalInvocationIndex, row=gl_WorkGroupID.x, token=gl_WorkGroupID.y;
+#ifdef TWINS
+    row*=2u;
+#endif
+#ifdef PACKED
+    uint outputRow=row;
+    if(row>=5120u) row-=5120u;
+    else if(row>=4096u) row-=4096u;
+#endif
+    uint part=lane&31u, group=(part>>4)*8u + ((part>>2)&3u);
+    uint i=(part>>4)*32u+(part&15u);
+    uint start=(p.inputOffset+token*p.K)>>2;
+#if defined(FIXED) || defined(PACKED)
+    const uint blocks=16u;
+#else
+    uint blocks=p.K>>8;
+#endif
+    float sum=0.0;
+#ifdef PAIR
+    float upSum=0.0;
+#endif
+    for(uint b=lane>>5;b<blocks;b+=(gl_WorkGroupSize.x>>5)) {
+        uvec4 base=addresses(row*blocks+b);
+        uint lo=base.x+part, hi=base.y+(part>>4)*8u+(part&7u);
+        uint sc=base.z+(group>>2);
+        uint low=WORD(lo), high=WORD(hi);
+        uint shift=(part>>3&1u)*2u;
+        vec4 x0=x[start+b*64u+i], x1=x[start+b*64u+i+16u];
+        float s0=dot(unpackQ(low,high,shift),x0)*scale(WORD(sc),group);
+        float s1=dot(unpackQ(low>>4,high,shift+4u),x1)*scale(WORD(sc+1),group);
+        sum+=(s0+s1)*unpackHalf2x16(WORD(base.w)).x;
+#ifdef PAIR
+#ifdef TWINS
+        uint stride=53u*blocks;
+        uint ul=WORD(lo+stride),uh=WORD(hi+stride);
+        float u0=dot(unpackQ(ul,uh,shift),x0)*scale(WORD(sc+stride),group);
+        float u1=dot(unpackQ(ul>>4,uh,shift+4u),x1)*scale(WORD(sc+stride+1u),group);
+        upSum+=(u0+u1)*unpackHalf2x16(WORD(base.w+stride)).x;
+#else
+        uint ul=other[lo], uh=other[hi];
+        float u0=dot(unpackQ(ul,uh,shift),x0)*scale(other[sc],group);
+        float u1=dot(unpackQ(ul>>4,uh,shift+4u),x1)*scale(other[sc+1],group);
+        upSum+=(u0+u1)*unpackHalf2x16(other[base.w]).x;
+#endif
+#endif
+    }
+#ifdef SHORT
+    sum=subgroupAdd(sum);
+    if(subgroupElect()) y[p.outputOffset+token*p.M+row]=sum;
+#elif defined(PAIR)
+    sum=subgroupAdd(sum);
+    upSum=subgroupAdd(upSum);
+    if(subgroupElect()) {
+        partial[gl_SubgroupID]=sum;
+        upPartial[gl_SubgroupID]=upSum;
+    }
+    barrier();
+    if(lane==0) {
+        float g=(partial[0]+partial[1])+(partial[2]+partial[3]);
+        float u=(upPartial[0]+upPartial[1])+(upPartial[2]+upPartial[3]);
+#ifdef PACKED
+        if(outputRow>=5120u) {
+            uint at=p.outputOffset+(outputRow-5120u);
+            vc[at]=g;
+            vc[at+1u]=u;
+        } else {
+            y[outputRow]=g;
+            y[outputRow+1u]=u;
+        }
+#elif defined(TWINS)
+#ifdef DYNAMIC
+        uint dst=currentPos*1024u+row;
+#else
+        uint dst=p.outputOffset+token*p.M+row;
+#endif
+        y[dst]=g;
+        y[dst+1u]=u;
+#else
+        y[row]=(g/(1.0+exp(-g)))*u;
+#endif
+    }
+#elif defined(WIDE)
+    sum=subgroupAdd(sum);
+    if(subgroupElect()) partial[gl_SubgroupID]=sum;
+    barrier();
+    if(lane==0) y[p.outputOffset+token*p.M+row]=(partial[0]+partial[1])+(partial[2]+partial[3]);
+#else
+    partial[lane]=sum;
+    barrier();
+    for(uint width=64u;width>0;width>>=1) {
+        if(lane<width) partial[lane]+=partial[lane+width];
+        barrier();
+    }
+    if(lane==0) y[p.outputOffset+token*p.M+row]=partial[0];
+#endif
+}
+#endif
+#endif

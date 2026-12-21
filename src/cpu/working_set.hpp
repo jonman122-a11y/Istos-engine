@@ -4,7 +4,11 @@
 namespace qe::cpu::ws {
 constexpr size_t MiB = 1024u * 1024u;
 constexpr size_t floor_bytes = 3072 * MiB;
+#ifdef ISTOS_LIMITED_WS
+constexpr size_t ceiling_bytes = 7168 * MiB;
+#else
 constexpr size_t ceiling_bytes = 8192 * MiB;
+#endif
 struct Limits {
     size_t minimum;
     size_t maximum;

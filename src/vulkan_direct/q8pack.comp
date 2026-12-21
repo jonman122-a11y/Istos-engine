@@ -1,0 +1,31 @@
+#version 450
+#extension GL_KHR_shader_subgroup_shuffle : require
+// Each group of eight lanes owns 32 consecutive FP32 activations.
+// The signed integer codes use eight words, followed by the FP32 scale.
+layout(local_size_x=128) in;
+#ifdef ROUNDTRIP
+layout(binding=1,std430) buffer Input { vec4 x[]; };
+#else
+layout(binding=1,std430) readonly buffer Input { vec4 x[]; };
+layout(binding=2,std430) writeonly buffer Packed { uint q[]; };
+#endif
+layout(push_constant) uniform Arguments { uint K; uint M; uint N; } p;
+void main() {
+    uint i=gl_GlobalInvocationID.x;
+    if(i>=p.N*(p.K>>2)) return;
+    vec4 a=x[i], v=abs(a);
+    float m=max(max(v.x,v.y),max(v.z,v.w));
+    m=max(m,subgroupShuffleXor(m,4u));
+    m=max(m,subgroupShuffleXor(m,2u));
+    m=max(m,subgroupShuffleXor(m,1u));
+    float d=m/127.0;
+    ivec4 codes=d>0.0?ivec4(clamp(roundEven(a/d),-127.0,127.0)):ivec4(0);
+#ifdef ROUNDTRIP
+    x[i]=vec4(codes)*d;
+#else
+    uvec4 b=uvec4(codes)&255u;
+    uint at=(i>>3)*9u;
+    q[at+(i&7u)]=b.x|(b.y<<8)|(b.z<<16)|(b.w<<24);
+    if((i&7u)==0u) q[at+8u]=floatBitsToUint(d);
+#endif
+}

@@ -66,7 +66,7 @@ ArgsResult parse_engine_args(const std::vector<std::string>& argv);
 std::optional<int> strata_flag_arity(std::string_view flag);
 
 // ------------------------------------------------------------------------------------------------ commands
-enum class CommandKind { Gen, Stop, Quit, Vram, Score, Pin, Adapter, Save, Restore, Batch, Unknown };
+enum class CommandKind { Gen, Stop, Quit, Vram, Score, Pin, Adapter, Save, Restore, Batch, Unknown, Reset };
 
 struct GenRequest {
     bool image = false;                  // GENI
@@ -141,6 +141,7 @@ struct InfoFields {
     bool logit_bias = false;             // INFO logit_bias=1 only once the engine applies biases
     std::string mode = "fast";
     std::string engine;                  // version string
+    bool cpu_prefix = false;
 };
 std::string info_line(const InfoFields& f);
 std::string ready_line(int64_t max_context);         // "READY <ctx> stop"

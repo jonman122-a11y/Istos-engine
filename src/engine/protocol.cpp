@@ -211,6 +211,7 @@ Command parse_command(std::string_view line) {
     c.raw = std::string(line);
     if (line == "STOP") { c.kind = CommandKind::Stop; return c; }
     if (line == "QUIT") { c.kind = CommandKind::Quit; return c; }
+    if (line == "RESET") { c.kind = CommandKind::Reset; return c; }
     if (starts_with(line, "VRAM")) {
         c.kind = CommandKind::Vram;
         std::string_view rest = line.substr(4);
@@ -467,6 +468,7 @@ std::string info_line(const InfoFields& f) {
          " conversation_cache_slots=" + std::to_string(f.conversation_cache_slots) +
          " conversation_cache_min_free_mib=" + std::to_string(f.conversation_cache_min_free_mib) +
          " conversation_cache_min_tokens=" + std::to_string(f.conversation_cache_min_tokens);
+    if (f.cpu_prefix) s += " cpu_prefix=1";
     s += " vram_elastic=0 mode=" + f.mode + " engine=" + f.engine + "\n";
     return s;
 }

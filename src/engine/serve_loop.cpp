@@ -1,4 +1,5 @@
 #include "engine/serve_loop.hpp"
+#include "engine/resource_control.hpp"
 #include "engine/telemetry.hpp"
 
 #include "engine/hang_watch.hpp"
@@ -121,10 +122,14 @@ static GenOutcome guarded(F&& f) {
 int run_serve(Backend& backend, const LoopOptions& opt, LineQueue& in, const LineOut& raw_out) {
     // Istos Monitor and the journal (engine/telemetry.hpp; no-ops unless the serve started them): every T line counts
     // one generated token
-    const LineOut out = [&raw_out](const std::string& l) {
+    resources::Pacer pacer;
+    bool generating = false;
+    const LineOut out = [&](const std::string& l) {
         if (l.size() > 2 && l[0] == 'T' && l[1] == ' ') telemetry::token();
         raw_out(l);
         hang::note_output();
+        if (generating && (l.rfind("T ", 0) == 0 || l.rfind("PP ", 0) == 0) &&
+            !in.stop_flag().load(std::memory_order_relaxed)) pacer.progress();
     };
     const protocol::InfoFields info = backend.info();
     telemetry::set_extra([&backend] { return backend.status_json(); });
@@ -137,6 +142,10 @@ int run_serve(Backend& backend, const LoopOptions& opt, LineQueue& in, const Lin
         switch (c.kind) {
             case CommandKind::Quit:
                 return 0;
+            case CommandKind::Reset:
+                if (info.cpu_prefix && backend.reset()) out("RESET OK\n");
+                else out(protocol::err_line("RESET unavailable"));
+                continue;
             case CommandKind::Stop:   // only reachable if a caller bypassed LineQueue; stale between requests
                 continue;
             case CommandKind::Vram:
@@ -222,7 +231,10 @@ int run_serve(Backend& backend, const LoopOptions& opt, LineQueue& in, const Lin
         if (!why.empty()) { out(protocol::err_line(why)); continue; }
         const auto t0 = std::chrono::steady_clock::now();
         telemetry::request_begin("gen", (int64_t) c.gen.ids.size(), c.gen.max_new);
+        pacer.begin();
+        generating = true;
         GenOutcome r = guarded([&] { return backend.generate(c.gen, out, in.stop_flag()); });
+        generating = false;
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         switch (r.kind) {
             case GenOutcome::Kind::Done:

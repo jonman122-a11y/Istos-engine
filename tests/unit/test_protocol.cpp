@@ -4,6 +4,7 @@
 
 #include "engine/protocol.hpp"
 #include "engine/serve_loop.hpp"
+#include "engine/resource_control.hpp"
 #include "model/dflash2_tap_check.hpp"
 #include <limits>
 #include "qe_test.hpp"
@@ -256,6 +257,9 @@ TEST(score_command_parsing) {
 namespace {
 
 struct FakeBackend : qe::serve::Backend {
+    bool caching = false;
+    unsigned resets = 0;
+    bool reset() override { ++resets; return caching; }
     bool placement_fixed() const override { return true; }   // a test double that states its guarantee
     int requests = 0;
     std::function<void(int step)> on_step;   // test hook (e.g. push STOP mid-request)
@@ -266,6 +270,7 @@ struct FakeBackend : qe::serve::Backend {
         f.context = 64;
         f.kv = "int8";
         f.engine = "fake";
+        f.cpu_prefix = caching;
         return f;
     }
     GenOutcome score(const ScoreRequest& req, const qe::serve::LineOut& out, const std::atomic<bool>& stop) override {
@@ -317,6 +322,33 @@ struct Rig {
 };
 
 }  // namespace
+
+TEST(desktop_cache_wipe_is_explicit_and_serial) {
+    Rig a;
+    CHECK(a.run({"RESET"}) == 0);
+    CHECK(a.be.resets == 0 && a.out.back().rfind("ERR ", 0) == 0);
+    Rig b;
+    b.be.caching = true;
+    CHECK(b.run({"GEN 1 2,3", "RESET", "RESET other"}) == 0);
+    CHECK(b.out.front().find(" cpu_prefix=1 ") != std::string::npos);
+    CHECK(b.be.requests == 1 && b.be.resets == 1);
+    CHECK(b.out[b.out.size()-2] == "RESET OK\n");
+    CHECK(b.out.back().rfind("ERR ", 0) == 0);
+}
+
+TEST(desktop_pacing_has_expiry_and_limits) {
+    using namespace qe::resources;
+    CHECK(level((100U << 2) | 2U, 125) == 2);
+    CHECK(level((100U << 2) | 1U, 126) == 0);
+    CHECK(level((100U << 2) | 3U, 101) == 0);
+    CHECK(level((100U << 2) | 2U, 99) == 0);
+    CHECK(level(0xfffffffdU, 0) == 1);
+    unsigned credit = 0;
+    CHECK(budget(1, 64, credit) == 0);
+    CHECK(budget(1, 64, credit) == 16);
+    CHECK(budget(2, 60000, credit) == 120);
+    CHECK(budget(0, 60000, credit) == 0 && credit == 0);
+}
 
 TEST(dflash_rejects_mtp_threshold_before_touching_backend_state) {
     for (bool dflash : {false, true}) {

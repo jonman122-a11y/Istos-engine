@@ -1,0 +1,354 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#if defined(FFN_DIRECT_A) || defined(PREFILL_PACK_A)
+#extension GL_EXT_shader_16bit_storage : require
+#endif
+#ifndef PREFILL_PACK_A
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_cooperative_matrix : require
+#pragma use_vulkan_memory_model
+#endif
+
+#ifdef PREFILL_PACK_A
+layout(local_size_x=128) in;
+layout(binding=1,std430) readonly buffer Input { vec4 x[]; };
+layout(binding=2,std430) writeonly buffer Packed { f16vec4 packed[]; };
+layout(push_constant) uniform Arguments {
+    uint K; uint M; uint N; uint inputOffset; uint outputOffset;
+    uint rowBase; uint rowCount; uint tokenId;
+} p;
+
+// Make padded rows readable by every subgroup, using the same half conversion
+// as the inline staging path. Offsets count scalar elements.
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint vecsPerToken = p.K>>2;
+    if (i >= ((p.N+63u)&~63u)*vecsPerToken) return;
+    vec4 values = i < p.N*vecsPerToken ? x[(p.inputOffset>>2)+i] : vec4(0.0);
+    packed[(p.outputOffset>>2)+i] = f16vec4(values);
+}
+#else
+
+#if (defined(FFN_WIDE) || defined(FFN_DIRECT_A)) && (!defined(HALFSLAB) || defined(PANELPAIR) || defined(REUSE96))
+#error FFN modes require the 64-token HALFSLAB path
+#endif
+#if defined(FFN_FUSED) && (!defined(HALFSLAB) || !defined(LOOKAHEAD) || !defined(FFN_BAND) || defined(PANELPAIR) || defined(REUSE96) || defined(FFN_WIDE) || defined(FFN_DIRECT_A))
+#error Fused gate/up requires the banded 64-token HALFSLAB LOOKAHEAD path
+#endif
+#ifdef FFN_WIDE
+layout(local_size_x=512) in;
+#define TOKENS 64u
+#define ROWS 128u
+#elif defined(PANELPAIR) || (defined(REUSE96) && !defined(HALFSLAB))
+layout(local_size_x=384) in;
+#define TOKENS 96u
+#elif defined(HALFSLAB) && !defined(REUSE96)
+layout(local_size_x=256) in;
+#define TOKENS 64u
+#else
+#error Select REUSE96 or HALFSLAB
+#endif
+#ifndef ROWS
+#define ROWS 64u
+#endif
+
+layout(binding=0,std430) readonly buffer Weights { uint w[]; };
+#ifdef FFN_DIRECT_A
+layout(binding=1,std430) readonly buffer Input { float16_t x[]; };
+#else
+layout(binding=1,std430) readonly buffer Input { vec4 x[]; };
+#endif
+layout(binding=2,std430) writeonly buffer Output { float y[]; };
+#ifdef FFN_FUSED
+layout(binding=3,std430) readonly buffer Up { uint up[]; };
+#endif
+layout(push_constant) uniform Arguments {
+    uint K; uint M; uint N; uint inputOffset; uint outputOffset;
+    uint rowBase; uint rowCount; uint tokenId;
+} p;
+
+#ifdef FFN_PITCH
+#define STRIDE 80u
+#else
+#define STRIDE 72u
+#endif
+#define MAT_A coopmat<float16_t,gl_ScopeSubgroup,16,16,gl_MatrixUseA>
+#define MAT_B coopmat<float16_t,gl_ScopeSubgroup,16,16,gl_MatrixUseB>
+#define MAT_C coopmat<float,gl_ScopeSubgroup,16,16,gl_MatrixUseAccumulator>
+shared float16_t weights[ROWS*STRIDE];
+#ifndef FFN_DIRECT_A
+shared float16_t activations[TOKENS*STRIDE];
+#endif
+
+vec4 unpackQ(uint low, uint high, uint shift) {
+    uint u = (low & 0x0f0f0f0fu) | (((high >> shift) & 0x03030303u) << 4u);
+#ifdef FFN_DIGITS
+    // A binary32 value at 2^23 has unit spacing. Inject each exact
+    // unsigned six-bit integer and subtract both the base and the Q6 bias.
+    uvec4 codes = uvec4(u, u>>8, u>>16, u>>24) & 63u;
+    return uintBitsToFloat(codes | 0x4b000000u) - 8388640.0;
+#elif defined(FFN_PAIRBITS)
+    // Same identity for half at 2^10. Reassemble even and odd byte pairs.
+    vec2 even = unpackHalf2x16((u & 0x003f003fu) | 0x64006400u);
+    vec2 odd = unpackHalf2x16(((u>>8) & 0x003f003fu) | 0x64006400u);
+    return vec4(even.x, odd.x, even.y, odd.y) - 1056.0;
+#else
+    return vec4(u & 255u, (u >> 8) & 255u, (u >> 16) & 255u, u >> 24) - 32.0;
+#endif
+}
+
+uvec4 addresses(uint block) {
+    return block*53u + uvec4(0u,32u,48u,52u);
+}
+
+float scale(uint word, uint group) {
+    return float(bitfieldExtract(int(word), int(group & 3u)*8, 8));
+}
+
+void storeWeights(uint localRow, uint offset, f16vec4 values) {
+    for (uint j=0u; j<4u; j++) weights[localRow*STRIDE+offset+j] = values[j];
+}
+
+#ifndef FFN_DIRECT_A
+f16vec4 fetchInput(uint localToken, uint token, uint k, uint offset) {
+    vec4 input4 = token+localToken < p.N
+        ? x[(p.inputOffset+(token+localToken)*p.K+k+offset)>>2] : vec4(0.0);
+    return f16vec4(input4);
+}
+
+void storeInput(uint localToken, uint offset, f16vec4 a) {
+    for (uint j=0u; j<4u; j++) activations[localToken*STRIDE+offset+j] = a[j];
+}
+
+void stageInput(uint localToken, uint token, uint k, uint offset) {
+    storeInput(localToken, offset, fetchInput(localToken, token, k, offset));
+}
+#endif
+
+void accumulate(uint row, uint token,
+#ifdef FFN_DIRECT_A
+                uint k,
+#endif
+                inout MAT_C acc0, inout MAT_C acc1) {
+    for (uint s=0u; s<64u; s+=16u) {
+        MAT_A a;
+        MAT_B b0;
+        MAT_B b1;
+#ifdef FFN_DIRECT_A
+        coopMatLoad(a, x, p.inputOffset+token*p.K+k+s, p.K, gl_CooperativeMatrixLayoutRowMajor);
+#else
+        coopMatLoad(a, activations, token*STRIDE+s, STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+#endif
+        coopMatLoad(b0, weights, row*STRIDE+s, STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+#ifdef FFN_FUSED
+        coopMatLoad(b1, weights, (row+32u)*STRIDE+s, STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+#else
+        coopMatLoad(b1, weights, (row+16u)*STRIDE+s, STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+#endif
+        acc0 = coopMatMulAdd(a, b0, acc0);
+        acc1 = coopMatMulAdd(a, b1, acc1);
+    }
+}
+
+#ifdef REUSE96
+vec4 four(uint row, uint col) {
+    uvec4 base = addresses(row*(p.K>>8)+(col>>8));
+    uint pos = col & 255u;
+    uint part = (pos>>5) & 3u;
+    uint low = w[base.x+(pos>>7)*16u+((pos>>2)&15u)];
+    uint high = w[base.y+(pos>>7)*8u+((pos>>2)&7u)];
+    float d = unpackHalf2x16(w[base.w]).x * scale(w[base.z+(pos>>6)], pos>>4);
+    return d * unpackQ(low>>((part>>1)*4u), high, 2u*part);
+}
+#else
+// The second nibble represents a K offset 64 higher. Keep its already rounded
+// fragment in registers until the same shared tile becomes available again.
+f16vec4 stagePair(uint first, uint token, uint k, uint localRow, uint offset
+#ifdef FFN_FUSED
+                  , bool upProjection
+#endif
+                  ) {
+#ifdef FFN_FUSED
+    // Each pair occupies the same logical output row in separate buffers.
+    uvec4 base = addresses((first+(localRow&31u))*(p.K>>8)+(k>>8));
+#define READ_WEIGHT(at) (upProjection ? up[at] : w[at])
+#else
+    uvec4 base = addresses((first+localRow)*(p.K>>8)+(k>>8));
+#define READ_WEIGHT(at) w[at]
+#endif
+    uint halfBlock = (k>>7) & 1u;
+    uint word = offset >> 2;
+    uint low = READ_WEIGHT(base.x+16u*halfBlock+word);
+    uint high = READ_WEIGHT(base.y+8u*halfBlock+(word&7u));
+    uint shift = (word>>3)*2u;
+    float d = unpackHalf2x16(READ_WEIGHT(base.w)).x;
+    uint sc = base.z+2u*halfBlock;
+    float d0 = d * scale(READ_WEIGHT(sc), offset>>4);
+    float d1 = d * scale(READ_WEIGHT(sc+1u), offset>>4);
+#undef READ_WEIGHT
+    storeWeights(localRow, offset, f16vec4(d0 * unpackQ(low, high, shift)));
+#if !defined(FFN_DIRECT_A) && !defined(FFN_WIDE)
+    stageInput(localRow, token, k, offset);
+#endif
+    return f16vec4(d1 * unpackQ(low>>4, high, shift+4u));
+}
+
+#if !defined(FFN_DIRECT_A) && !defined(FFN_WIDE)
+void stageSecond(f16vec4 values, uint token, uint k, uint localRow, uint offset) {
+    storeWeights(localRow, offset, values);
+    stageInput(localRow, token, k+64u, offset);
+}
+#endif
+#endif
+
+void main() {
+    uint lane = gl_LocalInvocationIndex;
+#ifdef FFN_FUSED
+    uint first = 32u*(gl_WorkGroupID.x+gl_NumWorkGroups.x*gl_WorkGroupID.z);
+#elif defined(FFN_BAND)
+    // X enumerates one or eight adjacent output tiles. Y traverses
+    // all token panels before Z advances to another band of weights.
+    uint first = ROWS*(gl_WorkGroupID.x+gl_NumWorkGroups.x*gl_WorkGroupID.z);
+#else
+    uint first = ROWS*gl_WorkGroupID.x;
+#endif
+    uint token = TOKENS*gl_WorkGroupID.y;
+#ifdef FFN_WIDE
+    uint row = (gl_SubgroupID&3u)*32u;
+    uint localToken = (gl_SubgroupID>>2)*16u;
+#elif defined(FFN_FUSED)
+    uint row = (gl_SubgroupID&1u)*16u;
+    uint localToken = (gl_SubgroupID>>1)*16u;
+#else
+    uint row = (gl_SubgroupID&1u)*32u;
+    uint localToken = (gl_SubgroupID>>1)*16u;
+#endif
+    uint localRow = lane>>4;
+    uint offset = 4u*(lane&15u);
+    MAT_C acc0 = MAT_C(0.0);
+    MAT_C acc1 = MAT_C(0.0);
+#ifdef REUSE96
+    for (uint k=0u; k<p.K; k+=64u) {
+        for (uint r=localRow; r<64u; r+=24u)
+            storeWeights(r, offset, f16vec4(four(first+r, k+offset)));
+        for (uint t=localRow; t<TOKENS; t+=24u)
+            stageInput(t, token, k, offset);
+        barrier();
+        accumulate(row, localToken, acc0, acc1);
+        barrier();
+    }
+#elif defined(FFN_DIRECT_A) || defined(FFN_WIDE)
+    // Four slices load all weight rows for either local size. The wide tile
+    // shares two activation slices across 128 output rows.
+    const uint slice = ROWS/4u;
+    for (uint k=0u; k<p.K; k+=128u) {
+#ifndef FFN_DIRECT_A
+        f16vec4 next0 = fetchInput(localRow, token, k+64u, offset);
+        f16vec4 next1 = fetchInput(localRow+slice, token, k+64u, offset);
+        stageInput(localRow, token, k, offset);
+        stageInput(localRow+slice, token, k, offset);
+#endif
+        f16vec4 second0 = stagePair(first, token, k, localRow, offset);
+        f16vec4 second1 = stagePair(first, token, k, localRow+slice, offset);
+        f16vec4 second2 = stagePair(first, token, k, localRow+2u*slice, offset);
+        f16vec4 second3 = stagePair(first, token, k, localRow+3u*slice, offset);
+        barrier();
+#ifdef FFN_DIRECT_A
+        accumulate(row, token+localToken, k, acc0, acc1);
+#else
+        accumulate(row, localToken, acc0, acc1);
+#endif
+        barrier();
+        storeWeights(localRow, offset, second0);
+        storeWeights(localRow+slice, offset, second1);
+        storeWeights(localRow+2u*slice, offset, second2);
+        storeWeights(localRow+3u*slice, offset, second3);
+#ifndef FFN_DIRECT_A
+        storeInput(localRow, offset, next0);
+        storeInput(localRow+slice, offset, next1);
+#endif
+        barrier();
+#ifdef FFN_DIRECT_A
+        accumulate(row, token+localToken, k+64u, acc0, acc1);
+#else
+        accumulate(row, localToken, acc0, acc1);
+#endif
+        barrier();
+    }
+#else
+    for (uint k=0u; k<p.K; k+=128u) {
+#ifdef PANELPAIR
+        // 24 lane groups stage 96 token rows and only 64 weight rows.
+        // Do not even form a weight address for the 32 excess rows.
+        f16vec4 second0 = stagePair(first, token, k, localRow, offset);
+        f16vec4 second1 = stagePair(first, token, k, localRow+24u, offset);
+        f16vec4 second2 = f16vec4(0.0);
+        if(localRow<16u) second2 = stagePair(first, token, k, localRow+48u, offset);
+        else stageInput(localRow+48u, token, k, offset);
+        stageInput(localRow+72u, token, k, offset);
+#else
+#ifdef LOOKAHEAD
+        // Hoist the second activation reads across the first matrix product.
+        f16vec4 next0 = fetchInput(localRow, token, k+64u, offset);
+        f16vec4 next1 = fetchInput(localRow+16u, token, k+64u, offset);
+        f16vec4 next2 = fetchInput(localRow+32u, token, k+64u, offset);
+        f16vec4 next3 = fetchInput(localRow+48u, token, k+64u, offset);
+#endif
+#ifdef FFN_FUSED
+        f16vec4 second0 = stagePair(first, token, k, localRow, offset, false);
+        f16vec4 second1 = stagePair(first, token, k, localRow+16u, offset, false);
+        f16vec4 second2 = stagePair(first, token, k, localRow+32u, offset, true);
+        f16vec4 second3 = stagePair(first, token, k, localRow+48u, offset, true);
+#else
+        f16vec4 second0 = stagePair(first, token, k, localRow, offset);
+        f16vec4 second1 = stagePair(first, token, k, localRow+16u, offset);
+        f16vec4 second2 = stagePair(first, token, k, localRow+32u, offset);
+        f16vec4 second3 = stagePair(first, token, k, localRow+48u, offset);
+#endif
+#endif
+        barrier();
+        accumulate(row, localToken, acc0, acc1);
+        barrier();
+#ifdef PANELPAIR
+        stageSecond(second0, token, k, localRow, offset);
+        stageSecond(second1, token, k, localRow+24u, offset);
+        if(localRow<16u) stageSecond(second2, token, k, localRow+48u, offset);
+        else stageInput(localRow+48u, token, k+64u, offset);
+        stageInput(localRow+72u, token, k+64u, offset);
+#elif defined(LOOKAHEAD)
+        storeWeights(localRow, offset, second0);
+        storeWeights(localRow+16u, offset, second1);
+        storeWeights(localRow+32u, offset, second2);
+        storeWeights(localRow+48u, offset, second3);
+        storeInput(localRow, offset, next0);
+        storeInput(localRow+16u, offset, next1);
+        storeInput(localRow+32u, offset, next2);
+        storeInput(localRow+48u, offset, next3);
+#else
+        stageSecond(second0, token, k, localRow, offset);
+        stageSecond(second1, token, k, localRow+16u, offset);
+        stageSecond(second2, token, k, localRow+32u, offset);
+        stageSecond(second3, token, k, localRow+48u, offset);
+#endif
+        barrier();
+        accumulate(row, localToken, acc0, acc1);
+        barrier();
+    }
+#endif
+    uint at = p.outputOffset+(token+localToken)*p.M+first+row;
+#ifdef FFN_FUSED
+    // The last participating subgroup may store through its 16-token tile.
+    // The host pads mid to 64 tokens and consumes only the valid rows.
+    if (token+localToken >= p.N) return;
+    for (int i=0; i<acc0.length(); i++) {
+        float g = acc0[i];
+        acc0[i] = (g/(1.0+exp(-g)))*acc1[i];
+    }
+    coopMatStore(acc0, y, at, p.M, gl_CooperativeMatrixLayoutRowMajor);
+#else
+    coopMatStore(acc0, y, at, p.M, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(acc1, y, at+16u, p.M, gl_CooperativeMatrixLayoutRowMajor);
+#endif
+}
+#endif

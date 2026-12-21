@@ -1,0 +1,107 @@
+#version 450
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x=256) in;
+layout(binding=0,std430) readonly buffer Weights { uint w[]; };
+layout(binding=1,std430) readonly buffer Input { uint x[]; };
+layout(binding=2,std430) writeonly buffer Output { float y[]; };
+layout(push_constant) uniform Arguments {
+    uint K; uint M; uint N; uint inputOffset; uint outputOffset;
+    uint rowBase; uint rowCount; uint tokenId;
+} p;
+
+// One workgroup writes 32 output rows by 32 tokens. Adjacent X groups read
+// the same weights. Every K step consumes one Q6 block and eight Q8 blocks.
+const uint ROWS = 32u;
+const uint TOKENS = 32u;
+const uint WEIGHT_PITCH = ROWS+1u;
+const uint INPUT_PITCH = 72u;
+shared uint weightCodes[64u*WEIGHT_PITCH];
+shared uint weightScales[4u*WEIGHT_PITCH];
+shared float weightFactors[ROWS];
+shared uint activationWords[TOKENS*INPUT_PITCH];
+
+uint signedCodes(uint low, uint high, uint shift) {
+    uint q = (low & 0x0f0f0f0fu) | (((high>>shift) & 0x03030303u)<<4u);
+    // Reserve a high bit in each byte so subtracting 32 cannot borrow across
+    // byte boundaries. Restore the two's complement sign after subtraction.
+    return ((q | 0x80808080u)-0x20202020u)^0x80808080u;
+}
+
+void stageWeights(uint lane, uint firstRow, uint block, uint blocksPerRow) {
+    uint part = lane & 15u;
+    uint shift = (part>>3u)*2u;
+    for (uint r=lane>>4u; r<ROWS; r+=16u) {
+        uint base = 53u*((firstRow+r)*blocksPerRow+block);
+        [[unroll]] for (uint halfBlock=0u; halfBlock<2u; halfBlock++) {
+            uint low = w[base+16u*halfBlock+part];
+            uint high = w[base+32u+8u*halfBlock+(part&7u)];
+            uint at = WEIGHT_PITCH*(32u*halfBlock+part)+r;
+            weightCodes[at] = signedCodes(low, high, shift);
+            weightCodes[at+16u*WEIGHT_PITCH] = signedCodes(low>>4u, high, shift+4u);
+        }
+        if (part<4u) weightScales[part*WEIGHT_PITCH+r] = w[base+48u+part];
+        if (part==0u) weightFactors[r] = unpackHalf2x16(w[base+52u]).x;
+    }
+}
+
+void stageInput(uint lane, uint firstToken, uint block, uint wordsPerToken) {
+    for (uint i=lane; i<TOKENS*INPUT_PITCH; i+=gl_WorkGroupSize.x) {
+        uint localToken = i/INPUT_PITCH;
+        uint token = firstToken+localToken;
+        uint word = i-localToken*INPUT_PITCH;
+        activationWords[i] = token<p.N ? x[token*wordsPerToken+block*INPUT_PITCH+word] : 0u;
+    }
+}
+
+ivec4 dotTokens(uint packedWeights, uvec4 index) {
+    int q = int(packedWeights);
+    return ivec4(dotPacked4x8EXT(q, int(activationWords[index.x])),
+                 dotPacked4x8EXT(q, int(activationWords[index.y])),
+                 dotPacked4x8EXT(q, int(activationWords[index.z])),
+                 dotPacked4x8EXT(q, int(activationWords[index.w])));
+}
+
+void main() {
+    uint lane = gl_LocalInvocationIndex;
+    uint firstRow = ROWS*gl_WorkGroupID.y;
+    uint firstToken = TOKENS*gl_WorkGroupID.x;
+    uint row = lane & (ROWS-1u);
+    uvec4 tokens = uvec4(lane>>5u)+uvec4(0u,8u,16u,24u);
+    uvec4 inputBase = tokens*INPUT_PITCH;
+    uint blocksPerRow = p.K>>8u;
+    uint wordsPerToken = (p.K>>5u)*9u;
+    vec4 total = vec4(0.0);
+    for (uint block=0u; block<blocksPerRow; block++) {
+        stageWeights(lane, firstRow, block, blocksPerRow);
+        stageInput(lane, firstToken, block, wordsPerToken);
+        barrier();
+        vec4 blockSum = vec4(0.0);
+        for (uint group=0u; group<8u; group++) {
+            uvec4 at = inputBase+9u*group;
+            uint weightBase = 8u*group*WEIGHT_PITCH+row;
+            ivec4 lo = ivec4(0);
+            ivec4 hi = ivec4(0);
+            [[unroll]] for (uint j=0u; j<4u; j++) {
+                lo += dotTokens(weightCodes[weightBase+j*WEIGHT_PITCH], at+j);
+                hi += dotTokens(weightCodes[weightBase+(j+4u)*WEIGHT_PITCH], at+j+4u);
+            }
+            int scales = int(weightScales[(group>>1u)*WEIGHT_PITCH+row]);
+            int shift = int(group&1u)*16;
+            // Two 16-value Q6 groups share this Q8 scale. Combine their signed
+            // integral products before converting to FP32 for accumulation.
+            ivec4 weighted = lo*bitfieldExtract(scales, shift, 8)
+                           + hi*bitfieldExtract(scales, shift+8, 8);
+            vec4 dx = uintBitsToFloat(uvec4(activationWords[at.x+8u], activationWords[at.y+8u],
+                                           activationWords[at.z+8u], activationWords[at.w+8u]));
+            blockSum = fma(vec4(weighted), dx, blockSum);
+        }
+        total = fma(blockSum, vec4(weightFactors[row]), total);
+        barrier();
+    }
+    [[unroll]] for (uint i=0u; i<4u; i++) {
+        uint t = firstToken+tokens[i];
+        if (t<p.N) y[p.outputOffset+t*p.M+firstRow+row] = total[i];
+    }
+}
