@@ -2,6 +2,15 @@
 
 This update expands Qwen4 decoding and adds a standalone vision encoder, CPU model inspection tools and recovery tests. It includes source and synthetic fixtures. Bring your own compatible checkpoints, tokenizer, packs and profiles.
 
+## Windows Desktop Preview 3.4
+
+[Download the Windows ZIP and checksum](https://github.com/jonman122-a11y/Istos-engine/releases/tag/v0.1.0-preview.3.4). Extract the entire ZIP into a new folder and open **Istos.exe**. The [quick start](../README.md#get-started) covers in-app chat and optional tools.
+
+- **Model finder** saves shortcuts to trusted local GGUF files and searches the public Hugging Face catalog on request. It estimates memory needs and prompt and generation speeds. Support is checked at load time.
+- **Text chat** runs inside Istos. The [GGUF worker](../src/gguf/README.md) handles supported templates on CPU. Qwen3-8B Q6_K can also use [Direct Vulkan](../src/vulkan_direct/README.md). Both finder paths are text-only. Use a built-in Qwen4 preset for tools and the optional local API.
+- **CPU and memory** updates include aligned prompt reuse, a pressure-sensitive free-RAM target and cooling feedback on supporting workers. [The IQ3_XXS backend guide](../src/cpu/README.md) covers the optional Vulkan worker and its limits. The standard CUDA 13 executables are unchanged from 3.3. The Pascal executable was rebuilt.
+- **Privacy** controls keep file tools scoped to the current selection. Test sharing starts off. The ZIP contains no models. Read the [release notes](https://github.com/jonman122-a11y/Istos-engine/releases/tag/v0.1.0-preview.3.4) for verification details and hardware limits.
+
 ## Windows Desktop Preview 3.3
 
 [Download the Windows ZIP and checksum](https://github.com/jonman122-a11y/Istos-engine/releases/tag/v0.1.0-preview.3.3). Extract everything into a new folder and launch **Istos.exe**. On the IQ3_XXS card, Automatic selects a modern CUDA, 6 GiB Pascal or AVX2 CPU engine. The card and `.\Istos.exe doctor --json | Out-String` in PowerShell use the same estimates. A hardware check cannot guarantee that a model fits.

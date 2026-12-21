@@ -6,7 +6,7 @@
 </h1>
 
 <p align="center">
-  Run Qwen mixture-of-experts models locally on an NVIDIA GPU or an AVX2 CPU.
+  Chat with local models on Windows using CUDA, Vulkan or an AVX2 CPU.
 </p>
 
 <p align="center">
@@ -33,11 +33,17 @@ Measured in separate development runs on **one 24 GB RTX 3090**, a Ryzen 7 9800X
 
 ## Get started
 
-**[Download Istos Desktop 3.3 for Windows x64](https://github.com/jonman122-a11y/Istos-engine/releases/download/v0.1.0-preview.3.3/Istos-Desktop-0.1.0-preview.3.3-windows-x64.zip)** · [Release notes and checksum](https://github.com/jonman122-a11y/Istos-engine/releases/tag/v0.1.0-preview.3.3)
+**[Download Istos Desktop 3.4 for Windows x64](https://github.com/jonman122-a11y/Istos-engine/releases/download/v0.1.0-preview.3.4/Istos-Desktop-0.1.0-preview.3.4-windows-x64.zip)** · [Release notes and checksum](https://github.com/jonman122-a11y/Istos-engine/releases/tag/v0.1.0-preview.3.4)
 
-Extract the entire ZIP into a new folder, open **Istos.exe** and run **System tests → Run quick checks**. This unsigned Windows x64 preview needs an AVX2 CPU and [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/). The app opens in its own window. Test sharing starts off.
+Extract the entire ZIP into a new folder, open **Istos.exe** and run **System tests → Run quick checks**. This unsigned Windows x64 preview needs an AVX2 CPU and [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/). Istos opens in its own window. Test sharing starts off.
 
-Choose **IQ3_XXS** and leave **Automatic** selected. The model card shows the proposed engine and memory settings before the 25.2 GiB download. Allow about 27.2 GiB of disk space for CPU setup or 56.4 GiB for GPU preparation. The first reply checks whether the model runs. Memory estimates are advisory.
+**Already have a GGUF?** Open **Model finder → Browse**, choose a trusted single-file model and click **Add**. This saves a local shortcut. You can also search Hugging Face from Model finder. Review the publisher and license before downloading. Fit and speed ranges are estimates.
+
+**Starting with Qwen4?** Choose **IQ3_XXS** and leave **Automatic** selected. The model card shows the proposed engine and memory settings before the 25.2 GiB download. Allow about 27.2 GiB of disk space for CPU setup or 56.4 GiB for GPU preparation. The first reply checks whether the model runs. Memory estimates are advisory.
+
+**Chat inside Istos.** Load the model and wait for the first reply check. Type in **Message Istos** and press Enter. Shift+Enter starts a new line. Closing the window leaves Istos running. To quit, right-click the notification area icon and choose **Exit Istos**.
+
+**File access.** Tools start off. When you enable them on a built-in Qwen4 preset, file readers can use only the attachments selected for that message. A proposed file or revision is a preview you can download. Qwen has no general file browser or shell. Choosing a model file does not give the model access to the surrounding folder.
 
 | IQ3_XXS hardware | Automatic plan |
 | --- | --- |
@@ -47,7 +53,7 @@ Choose **IQ3_XXS** and leave **Automatic** selected. The model card shows the pr
 
 **UD-Q4_K_M** requires a supported modern GPU. Model weights and the MTP draft used in the speed benchmarks are separate from the ZIP. For a hardware plan without a model download, run `.\Istos.exe doctor --json | Out-String` in PowerShell.
 
-**Local API** is optional. Load a model, enable the API in Chat and copy the temporary key into a local client. The base URL is `http://127.0.0.1:8080/v1`. Use Bearer authentication for `GET /models` and text-only `POST /chat/completions` with JSON or streaming replies. Disabling the API or unloading the model revokes the key.
+**Local API** is optional. Load a built-in Qwen4 preset, enable the API in Chat and copy the temporary key into a local client. The base URL is `http://127.0.0.1:8080/v1`. Use Bearer authentication for `GET /models` and text-only `POST /chat/completions` with JSON or streaming replies. Disabling the API or unloading the model revokes the key.
 
 [Developer guide](docs/BUILD.md) · [Qwen4 setup](docs/MODEL_AREAS.md#serve-a-prepared-qwen4-pack) · [MTP setup](tools/mtp/README.md) · [Report an issue](https://github.com/jonman122-a11y/Istos-engine/issues)
 
@@ -60,6 +66,8 @@ With `--spec 3`, the MTP draft layer proposes up to two additional tokens. Qwen4
 | Model | What Istos supports |
 | --- | --- |
 | **Qwen4-35B-A3B** | Batched prompt processing, prepared IQ3_XXS and UD-Q4_K_M packs, [native MTP](tools/mtp/README.md), optional [DFlash2 verification](docs/MODEL_AREAS.md#qwen4-draft-and-decode-settings) and [GPU-resident Trellis experts](docs/BENCHMARKS.md#qwen4-decode-experiments) |
+| **Qwen3-8B Q6_K** | [Direct Vulkan](src/vulkan_direct/README.md) on compatible devices, with [a Python adapter](tools/vulkan_direct/README.md) and Desktop text chat |
+| **Single-file GGUF** | [CPU text chat](src/gguf/README.md) for compatible ChatML, Llama 3 and Gemma templates on AVX2/BMI2 CPUs. Finder chat uses a 2,048-token window. Tools and Local API require a built-in Qwen4 preset. |
 | **Qwen3.8-Flash-Next** | IQ3_S and experimental Trellis packs, speculative decoding, conversation checkpoints, [image embeddings](tools/vision/README.md) and [residual adapters](tools/training/qe_fit) |
 
 Istos also includes [DeepSeek CPU inspection and routing tools](docs/MODEL_AREAS.md#deepseek-cpu-tools) and experimental [Chatterbox Nano speech code](src/nano).
@@ -74,7 +82,7 @@ Istos also includes [DeepSeek CPU inspection and routing tools](docs/MODEL_AREAS
 
 - **Niko1221 and the Strata contributors** developed the original engine and serving stack. Istos uses selected Strata CPU and CUDA kernels, GGUF loading code, memory and file-I/O helpers, and speculative-drafting routines. Strata also provided the Flash-Next numerical reference. Istos implements layer execution, expert placement and scheduling, adaptive caching and trellis execution. [Strata](https://github.com/Niko1221/Strata) · [Vendored sources and provenance](vendor/strata/VENDORED.md)
 - **llama.cpp and ggml contributors** provide the tensor library, quantized CPU operations and CUDA matrix-multiplication code used in the build. llama.cpp also served as the independent Qwen4 reference. [Pinned upstream revision](https://github.com/ggml-org/llama.cpp/commit/3cf03257f219afbe7334045ff7c6a06ac68c627d)
-- **The Qwen team** created both model families. The tested Flash-Next checkpoint was assembled by SC117 from ISTA-DASLab’s GSQ/RCO work and orcarouter’s abliterated tensors. The Qwen4 tests used prepared SC117 IQ3_XXS weights and, for the earlier comparison, SC117’s abliterated version of Unsloth’s UD-Q4_K_M. [Flash-Next checkpoint and credits](https://huggingface.co/SC117/Qwen3.8-Flash-Next-GSQ-RCO-abliterated-GGUF) · [Qwen4 UD checkpoint and credits](https://huggingface.co/SC117/Qwen4-35B-A3B-abliterated-UD-GGUF)
+- **The Qwen team** created the Qwen model families. The tested Flash-Next checkpoint was assembled by SC117 from ISTA-DASLab’s GSQ/RCO work and orcarouter’s abliterated tensors. The Qwen4 tests used prepared SC117 IQ3_XXS weights and, for the earlier comparison, SC117’s abliterated version of Unsloth’s UD-Q4_K_M. [Flash-Next checkpoint and credits](https://huggingface.co/SC117/Qwen3.8-Flash-Next-GSQ-RCO-abliterated-GGUF) · [Qwen4 UD checkpoint and credits](https://huggingface.co/SC117/Qwen4-35B-A3B-abliterated-UD-GGUF)
 - **The QTIP and YAQA authors** contributed trellis quantization and adaptive-rounding methods used in developing the experimental packs. [QTIP](https://arxiv.org/abs/2406.11235) · [YAQA](https://arxiv.org/abs/2505.22988)
 - **Qwen, DeepSeek and the Delta contributors** provide reference model architectures and routing formulas. The [model guide](docs/MODEL_AREAS.md) and [MTP tools](tools/mtp/README.md) describe the relevant checkpoints and conversion steps.
 - **Sean Barrett and the stb contributors** provide the [image decoder and license](tools/vision/third_party/stb_image.h). The [vision guide](tools/vision/README.md) credits the preprocessing and encoder references.
