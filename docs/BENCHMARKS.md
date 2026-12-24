@@ -130,6 +130,19 @@ On December 13 a later development build retained CUDA graphs when a request sel
 
 The [source release checks](ENGINE_UPDATE.md#evidence-and-contributors) covered compilation and offline tests. The rates here come from development hardware and builds. The original prompts, prepared weights and serving configuration are separate from the source release.
 
+### December 24 serving check
+
+One run of the CUDA Qwen4 engine and one of the [general Vulkan engine](../src/any/README.md) in the same session, IQ3_XXS weights, a 73,728-token window, int8 KV and native drafting, on one RTX 3090 with 24 GB. The essay request ran twice on each. The engines were development builds of the code in this release.
+
+| Check | CUDA engine | General Vulkan engine |
+| --- | ---: | ---: |
+| Essay, about 900 tokens, thinking off | 274.0 and 274.6 tokens/s | 212.5 and 216.6 tokens/s |
+| Reading a 64,862-token prompt | 4,929 tokens/s, 13.2 s in all | 869 tokens/s, 75.1 s in all |
+| Loading | 4.5 s | 14.6 s |
+| GPU memory in use after loading, desktop included | 15.6 GiB | 17.2 GiB |
+
+Both recalled the planted fact, answered a sum and made a correct tool call. The two engines draft differently and their replies differ in wording. One session on one PC does not show how much these numbers vary.
+
 ## Development comparisons
 
 These are Windows development measurements. They describe the test conditions so you can repeat the comparisons with your own inputs. The original tasks, experimental weights and prototype kernels are separate from this source release. Compare complete token IDs, stop reasons and draft counts within a model before interpreting timing. Keep prompt processing, time to first token, generation after the first token and total wall time separate.

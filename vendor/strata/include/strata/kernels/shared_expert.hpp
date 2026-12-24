@@ -1,6 +1,6 @@
 // Vendored from Strata (MIT licence), speed-v2 tree 78c1fda0, path include/strata/kernels/shared_expert.hpp.
 // Copyright (c) 2026 Niko1221 and the Strata contributors. Full notice: vendor/strata/LICENSE.
-// Unmodified except for this note.
+// Modified by Istos Engine: shared_expert_multi takes BF16 projections (kSharedBf16).
 // include/strata/kernels/shared_expert.hpp - the shared expert, host-callable (P2.S2).
 //
 //     h = silu(x @ gate_shexp.T) * (x @ up_shexp.T)      <- SILU ON GATE
@@ -28,6 +28,10 @@ namespace strata::kernels {
 /// In this mode shared_expert requires its optional unrounded x_f32 input.
 void shared_expert_set_native_bf16(bool enabled);
 bool shared_expert_native_bf16_enabled();
+
+/// Istos: GGUF's number for BF16. A projection of this type in shared_expert_multi is plain BF16 rows and reads the
+/// float input (bf16_gemv_fp32_mmvf), not a q8_1 image.
+inline constexpr int kSharedBf16 = 30;
 
 /// Optional native GGUF projections. Each supported type with nonnull data
 /// replaces only that canonical projection; absent or unsupported entries fall

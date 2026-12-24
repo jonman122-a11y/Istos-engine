@@ -1,7 +1,9 @@
 // The MTP draft layer (see mtp_draft.hpp). Kernel sequence after Strata's core/mtp.cpp (MIT, Niko1221 and the
 // Strata contributors): record_front (mtp.cpp:875), record_rest (:995), the round (:1265) and the chain step (:1315).
 #include "model/mtp_draft.hpp"
+#include "model/attn_fast.hpp"
 #include "model/device_plan.hpp"
+#include "model/mtp_cache_layout.hpp"
 
 #include <cuda_runtime.h>
 
@@ -11,6 +13,7 @@
 #include <cstring>
 #include <chrono>
 #include <fstream>
+#include <limits>
 #include <sstream>
 #include <vector>
 
@@ -34,6 +37,8 @@
 #include "strata/kernels/sampler.hpp"
 #include "strata/kernels/shared_expert.hpp"
 #include "strata/kernels/verify_kernels.hpp"
+#include "strata/prefill/gemm.hpp"
+#include "strata/prefill/kernels.hpp"
 
 // declared in Strata headers the engine does not vendor (core/expert_source.hpp, core/layer.hpp); defined in the
 // vendored s2_expert_grouped.cu and shared_expert.cu
@@ -81,10 +86,19 @@ struct MtpDraft::Impl {
     uint8_t *dense = nullptr, *experts = nullptr, *dhead = nullptr;
     int32_t* dvocab = nullptr;
 
-    // the layer's own K/V (int8, identity pages)
+    // The layer's own int8 K/V. The table maps logical pages to a bounded physical ring when requested.
     int8_t *k_q = nullptr, *v_q = nullptr;
     uint16_t *k_scale = nullptr, *v_scale = nullptr;
     int32_t* page_table = nullptr;
+    MtpCacheLayout cache{};
+    int64_t committed_cells = 0;
+
+    bool check_ring_cursor(int64_t cell0, std::string& err) const {
+        if (!cache.ring_active() || cell0 == committed_cells) return true;
+        err = "mtp ring: noncontiguous write at " + std::to_string(cell0) +
+              " (expected " + std::to_string(committed_cells) + "); reset and replay the prompt";
+        return false;
+    }
 
     // inputs and scratch (max_t rows unless noted)
     int32_t *tok = nullptr, *step = nullptr, *pos = nullptr, *row = nullptr, *ident = nullptr, *ids = nullptr, *out_ids = nullptr;
@@ -190,6 +204,8 @@ MtpDraft::~MtpDraft() {
 }
 uint64_t MtpDraft::vram_bytes() const { return p_->vram; }
 int MtpDraft::max_t() const { return p_->max_t; }
+bool MtpDraft::ring_active() const { return p_->cache.ring_active(); }
+void MtpDraft::reset() { p_->committed_cells = 0; }
 
 std::unique_ptr<MtpDraft> MtpDraft::create(const std::string& rt_dir, const strata::core::ModelGeometry& g,
                                            const strata::core::NativeEmbed* embed, const strata::core::NativeHead* head,
@@ -202,8 +218,15 @@ std::unique_ptr<MtpDraft> MtpDraft::create(const std::string& rt_dir, const stra
     m.s = sk::qsa_real_shapes();
     m.cs = (cudaStream_t) stream;
     m.max_t = max_t;
-    m.max_cells = max_cells;
     if (max_t < 1 || max_t > sk::kFusedGrMaxT) { err = "mtp: max_t out of range"; return nullptr; }
+    if (max_cells < 1 || max_cells > std::numeric_limits<int32_t>::max() - (m.s.page_size - 1)) {
+        err = "mtp: logical cell capacity out of range";
+        return nullptr;
+    }
+    const char* ring_env = std::getenv("QE_MTP_RING");
+    const bool ring_requested = ring_env && std::strcmp(ring_env, "1") == 0;
+    m.cache = mtp_cache_layout(max_cells, max_t, m.s.page_size, ring_requested);
+    m.max_cells = m.cache.logical_cells;
     if (!head || !head->loaded() || !embed) { err = "mtp: the draft layer needs the native head and embedding"; return nullptr; }
 #if defined(QE_MODEL_QWEN4_35B)   // model area (Ares review 72): Qwen4's blk.40 nextn layer, tools/mtp/qwen4_mtp_rt.py
     if (!sk::native_router_topk_supported((int) g.n_expert, (int) g.n_expert_used)) { err = "mtp: no top-k router for this shape"; return nullptr; }
@@ -294,11 +317,9 @@ std::unique_ptr<MtpDraft> MtpDraft::create(const std::string& rt_dir, const stra
     // ---- the layer's own K/V and the buffers
     const uint64_t T = (uint64_t) max_t, N = (uint64_t) g.n_embd, HC = (uint64_t) g.hc, K = (uint64_t) g.n_expert_used;
     const uint64_t NH = (uint64_t) g.n_head, HD = (uint64_t) g.head_dim, NKV = (uint64_t) g.n_head_kv;
-    const int64_t cells = (max_cells + m.s.page_size - 1) / m.s.page_size * m.s.page_size, pages = cells / m.s.page_size;
-    m.max_cells = cells;
-    const int64_t win = 32768;   // Strata's default --mtp-window: attention over the last 32768 cells
-    m.window = win < cells ? win : 0;
-    m.cap = (((m.window > 0 ? m.window : cells) + 63) / 64) * 64;
+    const int64_t cells = m.cache.physical_cells, pages = m.cache.logical_pages();
+    m.window = kMtpAttentionWindow < m.max_cells ? kMtpAttentionWindow : 0;
+    m.cap = (((m.window > 0 ? m.window : m.max_cells) + 63) / 64) * 64;
     m.k_q = m.take<int8_t>((uint64_t) cells * NKV * HD, err);
     m.v_q = m.take<int8_t>((uint64_t) cells * NKV * HD, err);
     m.k_scale = m.take<uint16_t>((uint64_t) cells * NKV * (HD / sk::KV_Q8_GROUP), err);
@@ -348,13 +369,22 @@ std::unique_ptr<MtpDraft> MtpDraft::create(const std::string& rt_dir, const stra
         std::vector<int32_t> id((size_t) (T * (uint64_t) m.cap)), pt((size_t) pages);
         for (uint64_t t = 0; t < T; ++t)
             for (int64_t i = 0; i < m.cap; ++i) id[(size_t) (t * (uint64_t) m.cap + (uint64_t) i)] = (int32_t) i;
-        for (int64_t i = 0; i < pages; ++i) pt[(size_t) i] = (int32_t) i;
-        cudaMemcpy(m.ident, id.data(), id.size() * 4, cudaMemcpyHostToDevice);
-        cudaMemcpy(m.page_table, pt.data(), pt.size() * 4, cudaMemcpyHostToDevice);
+        for (int64_t i = 0; i < pages; ++i) pt[(size_t) i] = (int32_t) m.cache.physical_page(i);
+        if (cudaMemcpy(m.ident, id.data(), id.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(m.page_table, pt.data(), pt.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
+            err = "mtp: the draft layer's cache tables could not be uploaded";
+            return nullptr;
+        }
     }
     if (cudaDeviceSynchronize() != cudaSuccess) { err = "mtp: the draft layer's setup failed on the device"; return nullptr; }
     std::fprintf(stderr, "istos: MTP draft layer: %.2f GiB VRAM, draft head over %lld tokens, attention window %lld cells\n",
                  (double) m.vram / 1073741824.0, (long long) m.n_dvocab, (long long) (m.window > 0 ? m.window : cells));
+    if (ring_requested) {
+        const uint64_t row_bytes = 2 * NKV * (HD + sizeof(uint16_t) * (HD / sk::KV_Q8_GROUP));
+        std::fprintf(stderr, "istos: MTP ring %s, logical=%lld physical=%lld page=%lld saved_kv_bytes=%llu\n",
+                     m.cache.ring_active() ? "active" : "unneeded", (long long) m.max_cells, (long long) cells,
+                     (long long) m.cache.page_size, (unsigned long long) (m.max_cells - cells) * row_bytes);
+    }
     return d;
 }
 
@@ -434,7 +464,7 @@ bool MtpDraft::Impl::rest(int step_row, std::string& err) {
         sk::QsaAttnPools pools;
         pools.k_q = k_q; pools.v_q = v_q; pools.k_scale = k_scale; pools.v_scale = v_scale; pools.page_table = page_table;
         if (window > 0) sk::window_ids(st, T, (int) window, ident, cap, cs);
-        sk::qsa_decode_attn_batch(qcur, pools, ident, st, cap, s, attn_scratch, attn, T, cs);
+        attn_decode_batch(qcur, pools, ident, st, cap, s, attn_scratch, attn, T, cs);
         sk::native_qsa_gate_apply(attn, qfull, attn32, (int) (T * NH), (int) HD, cs);
         sk::native_quantize_q8_1(attn32, xq, (int) (NH * HD), T, cs);
         sk::native_mmvq(kQ8_0, q8("self_attn.o_proj.weight"), xq, bo, (int) (NH * HD), (int) N, T, cs);
@@ -502,7 +532,8 @@ bool MtpDraft::Impl::rest(int step_row, std::string& err) {
 bool MtpDraft::prefill(const float* R_rows, const int32_t* next_tokens, int n, int64_t cell0, std::string& err) {
     Impl& m = *p_;
     if (n < 1 || n > m.max_t) { err = "mtp: prefill rows out of range"; return false; }
-    if (cell0 < 0 || cell0 + n > m.max_cells) { err = "mtp: prefill cells outside the capacity"; return false; }
+    if (cell0 < 0 || cell0 > m.max_cells - n) { err = "mtp: prefill cells outside the capacity"; return false; }
+    if (!m.check_ring_cursor(cell0, err)) return false;
     const int64_t HCN = m.g.hc * m.g.n_embd;
     std::vector<int32_t> hstep((size_t) (2 * m.max_t) * 4, 0), hpos((size_t) (2 * m.max_t) * (size_t) m.g.n_head, 0);
     for (int t = 0; t < n; ++t) m.put(hstep, hpos, t, cell0 + t);
@@ -513,7 +544,47 @@ bool MtpDraft::prefill(const float* R_rows, const int32_t* next_tokens, int n, i
         err = "mtp: the residual rows could not be copied";
         return false;
     }
-    return m.front(n, 0, err);
+    if (!m.front(n, 0, err)) return false;
+    if (ring_active()) m.committed_cells = cell0 + n;
+    return true;
+}
+
+bool MtpDraft::prefill_chunk(strata::prefill::Gemm& gm, const PromptRows& b, const int32_t* next_tokens, int T,
+                             int64_t cell0, std::string& err) {
+    namespace pf = strata::prefill;
+    Impl& m = *p_;
+    if (T < 1 || cell0 < 0 || cell0 > m.max_cells - T) { err = "mtp: prefill cells outside the capacity"; return false; }
+    if (ring_active()) { err = "mtp ring: a prompt chunk can hold more cells than the ring"; return false; }
+    const int64_t N = m.g.n_embd, HC = m.g.hc, D = HC * N, LR = m.g.hc_lr, HD = m.g.head_dim, NKV = m.g.n_head_kv;
+    if (!m.up(b.tok, next_tokens, (size_t) T * 4, err)) return false;
+    try {
+        // front(), T rows at a time: the token and the residual projected and added
+        m.embed->gather_dev(b.tok, T, b.emb, m.cs);
+        pf::rms_rows(b.emb, m.f32("pre_fc_norm_embedding.weight"), T, N, N, EPS, m.cs);
+        pf::to_f16(b.emb, b.emb16, T * N, m.cs);
+        gm.native(b.emb16, kQ8_0, m.q8("fc_embedding.weight"), b.val, T, N, N);
+        pf::rms_rows(b.R, m.f32("pre_fc_norm_hidden.weight"), T, D, D, EPS, m.cs);
+        pf::to_f16(b.R, b.x16, T * D, m.cs);
+        gm.native(b.x16, kQ8_0, m.q8("fc_hidden.weight"), b.gated, T * HC, N, N);
+        sk::add_streams_broadcast(b.gated, b.val, b.R, N, (int) HC, T, m.cs);
+        // the attention hyper-connection's read
+        const float* norm = m.f32("attn_hyper_connection.hc_norm.weight");
+        pf::gr_norm_rs(b.R, norm, EPS, b.rs, b.x16, T, m.cs);
+        gm.bf16(b.x16, m.bf16("attn_hyper_connection.input_mix_weight_down.weight"), b.lo, T, LR, D);
+        pf::gr_silu(b.lo, b.lo16, T, m.cs);
+        gm.bf16(b.lo16, m.bf16("attn_hyper_connection.input_mix_weight_up.weight"), b.gated, T, D, LR);
+        pf::gr_mix_r(b.R, b.rs, norm, b.gated, b.mixed, nullptr, T, m.cs, b.mixed16);
+        // the cells' keys and values
+        gm.native(b.mixed16, kQ8_0, m.q8("self_attn.k_proj.weight"), b.k, T, NKV * HD, N);
+        gm.native(b.mixed16, kQ8_0, m.q8("self_attn.v_proj.weight"), b.v, T, NKV * HD, N);
+        pf::rms_rows(b.k, m.f32("self_attn.k_norm.weight"), T * NKV, HD, HD, EPS, m.cs);
+        pf::rope(b.k, T, NKV, HD, NKV * HD, cell0, sk::rope_scaling(), m.cs);
+        pf::kv_append(b.k, b.v, T, cell0, m.page_table, m.s.page_size, nullptr, nullptr, m.k_q, m.v_q, m.k_scale, m.v_scale, m.cs);
+    } catch (const std::exception& e) {
+        err = std::string("mtp: ") + e.what();
+        return false;
+    }
+    return true;
 }
 
 bool MtpDraft::draft(const float* R_rows, int T, const int32_t* tokens, int64_t p, int a, int max_steps, float min_p,
@@ -523,8 +594,10 @@ bool MtpDraft::draft(const float* R_rows, int T, const int32_t* tokens, int64_t 
     if (T < 1 || T > m.max_t || a < 0 || a >= T) { err = "mtp: draft arguments out of range"; return false; }
     // the round catches up the cells up to the accepted row only: the next round writes the others first
     T = a + 1;
+    if (p < 0 || p > m.max_cells - T) { err = "mtp: draft cells outside the capacity"; return false; }
+    if (!m.check_ring_cursor(p, err)) return false;
     max_steps = (int) std::min<int64_t>(std::min(max_steps, m.max_t - 1), m.max_cells - (p + a) - 1);
-    if (max_steps < 1) return true;
+    if (max_steps < 1) return !ring_active() || prefill(R_rows, tokens, T, p, err);
     const int64_t HCN = m.g.hc * m.g.n_embd, N = m.g.n_embd, NH = m.g.n_head;
     const int ra = 2 * m.max_t - 1;
     std::vector<int32_t> hstep((size_t) (2 * m.max_t) * 4, 0), hpos((size_t) (2 * m.max_t) * (size_t) NH, 0);
@@ -639,6 +712,7 @@ bool MtpDraft::draft(const float* R_rows, int T, const int32_t* tokens, int64_t 
             m.t_nsteps = 0;
         }
     }
+    if (ring_active()) m.committed_cells = p + T;
     return true;
 }
 
@@ -646,6 +720,7 @@ bool MtpDraft::draft_dev(const float* R_rows, int T, const int32_t* picks, const
                          std::string& err) {
     Impl& m = *p_;
     m.dev_steps = 0;
+    if (ring_active()) { err = "mtp ring: device-side acceptance is unsupported"; return false; }
     max_steps = std::min(max_steps, std::min(m.max_t - 1, 15));
     if (T < 1 || T > m.max_t || T > 16 || max_steps < 1 || p + T - 1 + max_steps > m.max_cells - 1) {
         err = "mtp: device draft arguments out of range";

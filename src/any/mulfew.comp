@@ -1,0 +1,258 @@
+// y = W x for one to a few inputs. Here the wait for memory costs more than the arithmetic, so a row is spread over as many lanes
+// as it has groups of 32 weights: every lane asks for its own weights at once and hardly loops. mulstep.comp walks a row instead.
+// ROWS: rows a lane takes at the same place, for matrices that fill the card anyway. ids may name an expert.
+// PAIR: y = curve(W x) * (V x), the two products of a gated feed-forward; V lies `second` words after W. BLEND: y = the sum over a token's experts of
+// share * (W x), each expert with an input of its own. GATE: y = the mean over ROWS streams of value * sigmoid(W x), with a block of
+// n1 rows of W for each stream. TT: so many inputs share every weight that is read (not with experts).
+// SPLIT: the experts of a layer lie in two places, and W is one of them. ids are slots there, all ones for an expert that lies in
+// the other. PAIR leaves such a row unwritten; BLEND leaves such an expert out and, with cycle, adds to what y holds.
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_16bit_storage : require
+#ifdef INT_IN
+#extension GL_EXT_integer_dot_product : require
+#endif
+#ifndef ROWS
+#define ROWS 1
+#endif
+#ifndef TT
+#define TT 1
+#endif
+#ifndef LANES
+#define LANES 256
+#endif
+// A dispatch is words by rows, not rows by words: the words then need the same weights at the same time and find them in the card's cache.
+layout(local_size_x = LANES) in;
+layout(std430, binding = 0) readonly buffer W { uint w[]; };
+layout(std430, binding = 1) readonly buffer X { vec4 x[]; };
+layout(std430, binding = 1) readonly buffer XH { uvec4 xh[]; };
+#if defined(SPLIT) && defined(BLEND)
+layout(std430, binding = 2) buffer Y { float y[]; };
+#else
+layout(std430, binding = 2) writeonly buffer Y { float y[]; };
+#endif
+layout(std430, binding = 2) writeonly buffer YH { uint16_t yh[]; };
+layout(std430, binding = 3) readonly buffer Ids { uint ids[]; };
+#ifdef BLEND
+layout(std430, binding = 5) readonly buffer S { float portion[]; };
+#elif defined(GATE)
+layout(std430, binding = 5) readonly buffer V { float value[]; };
+#endif
+// shortIn: the inputs lie in half precision, a 32nd of their value, behind the full ones in the same buffer, from this uvec4 (one more, 0: they
+// do not). Half as much to read is a sixth to a fifth less time for a large matrix. shortOut: leave the answers like that too, from this half.
+layout(push_constant) uniform Push { uint n0, n1, T, x0, y0, xStep, yStep, rowWords, expertWords, share, cycle, act, second; float scale; uint shortIn, shortOut; } p;
+#include "weights.glsl"
+#ifdef PAIR
+#define SUM vec2
+#else
+#define SUM float
+#endif
+shared SUM part[LANES / 8][ROWS * TT];   // subgroups have at least 8 lanes
+float curve_(uint op, float v) {
+    switch (op) {
+    case 1: return v / (1.0 + exp(-clamp(v, -80.0, 80.0)));
+    case 2: return 0.5 * v * (1.0 + tanh(clamp(0.7978845608 * v * (1.0 + 0.044715 * v * v), -20.0, 20.0)));
+    case 3: { float r = max(v, 0.0); return r * r; }
+    case 4: return 1.0 / (1.0 + exp(-clamp(v, -80.0, 80.0)));
+    case 5: return max(v, 0.0);
+    default: return v;
+    }
+}
+SUM add(SUM v, uint wide) {   // over the neighbours that share a row
+    switch (wide) {
+    case 4: return subgroupClusteredAdd(v, 4);
+    case 8: return subgroupClusteredAdd(v, 8);
+    case 16: return subgroupClusteredAdd(v, 16);
+    case 32: return subgroupClusteredAdd(v, 32);
+    default: return subgroupAdd(v);
+    }
+}
+#ifdef GATE
+#define EACH 1   // rows of the answer a lane works for
+#else
+#define EACH ROWS
+#endif
+void put(uint row, uint t, SUM s) {
+    if (row >= p.n1 || t >= p.T) return;
+#ifndef GATE   // whose sums are made whole before they open
+    if (p.shortIn != 0) s *= 32.0;
+#endif
+#ifdef PAIR
+    float v = curve_(p.act, s.x * p.scale) * s.y;
+#else
+    float v = curve_(p.act, s * p.scale);
+#endif
+#if defined(SPLIT) && defined(BLEND)
+    uint at = p.y0 + t * p.yStep + row;
+    y[at] = (p.cycle != 0 ? y[at] : 0.0) + v;
+#else
+    y[p.y0 + t * p.yStep + row] = v;
+#endif
+    if (p.shortOut != 0) yh[p.shortOut - 1 + t * p.yStep + row] = uint16_t(shorter(vec2(v, 0)));
+}
+// Inputs are read once, all of them before the weights are used: a lane that reads them where it needs them waits far more often.
+vec4 a[TT][8];
+#ifdef INT_IN   // the inputs as signed bytes, with one scale to 16 of them. OWN: a lane makes them itself
+uvec4 bytes_[TT][2];
+vec2 unit[TT];
+#endif
+#ifndef PLAIN
+vec2 plain[TT];
+#endif
+void take(uint t, uint at) {
+#if defined(INT_IN) && !defined(OWN)   // made beforehand, with the sums (ops.comp, BYTES)
+    uint k = (at >> 3) * 3u;
+    bytes_[t][0] = xh[k];
+    bytes_[t][1] = xh[k + 1u];
+    uvec4 h = xh[k + 2u];
+    unit[t] = vec2(uintBitsToFloat(h.x), uintBitsToFloat(h.w));
+    plain[t] = vec2(uintBitsToFloat(h.y), uintBitsToFloat(h.z));
+#else
+#ifndef SHORTIN   // SHORTIN: the inputs are in half precision for certain. Asked at run time, a lane has its inputs before it asks for weights
+    if (p.shortIn != 0)
+#endif
+    [[unroll]] for (uint j = 0; j < 4; ++j) {
+        uvec4 v = xh[p.shortIn - 1 + (at >> 1) + j];
+        a[t][2u * j] = vec4(unpackHalf2x16(v.x), unpackHalf2x16(v.y));
+        a[t][2u * j + 1u] = vec4(unpackHalf2x16(v.z), unpackHalf2x16(v.w));
+    }
+#ifndef SHORTIN
+    else [[unroll]] for (uint j = 0; j < 8; ++j) a[t][j] = x[at + j];
+#endif
+#ifdef OWN
+    [[unroll]] for (uint j = 0; j < 2; ++j) {
+        vec4 m = max(max(abs(a[t][4u * j]), abs(a[t][4u * j + 1u])), max(abs(a[t][4u * j + 2u]), abs(a[t][4u * j + 3u])));
+        float top = max(max(m.x, m.y), max(m.z, m.w)), back = top > 0 ? 1.0 / top : 0.0;
+        bytes_[t][j] = uvec4(packSnorm4x8(a[t][4u * j] * back), packSnorm4x8(a[t][4u * j + 1u] * back), packSnorm4x8(a[t][4u * j + 2u] * back), packSnorm4x8(a[t][4u * j + 3u] * back));
+        unit[t][j] = top / 127.0;
+    }
+#endif
+#if !defined(PLAIN) && !defined(AROUND_ZERO)
+    plain[t] = bulk(a[t]);
+#endif
+#endif
+}
+float product(uint t, CODES, vec2 s, vec2 m) {   // of input t and a group of 32 weights
+#ifdef INT_IN   // whole-number sums, exact in any order; the scales are applied to them
+    ivec2 whole_ = ivec2(0);
+    [[unroll]] for (uint j = 0; j < 2; ++j)
+        whole_[j] = dotPacked4x8EXT(int(c[j].x), int(bytes_[t][j].x)) + dotPacked4x8EXT(int(c[j].y), int(bytes_[t][j].y))
+                  + dotPacked4x8EXT(int(c[j].z), int(bytes_[t][j].z)) + dotPacked4x8EXT(int(c[j].w), int(bytes_[t][j].w));
+#ifdef AROUND_ZERO
+    precise vec2 half_ = vec2(whole_) * unit[t] * s;
+    precise float all = half_.x + half_.y;
+#else
+    precise float all = four_by_four(vec4(s, m), vec4(vec2(whole_) * unit[t], plain[t]));
+#endif
+    return all;
+#elif defined(PLAIN)
+    return product_of(a[t], c, s, m, vec2(0));
+#else
+    return product_of(a[t], c, s, m, plain[t]);
+#endif
+}
+void main() {
+    uint S = gl_SubgroupSize, t0 = gl_WorkGroupID.x * TT, whole = p.n0 >> 5;   // groups of a row
+#if defined(SPLIT) && !defined(BLEND)
+    if (ids[t0] == 0xffffffffu) return;
+#endif
+#ifdef STAGED
+    stage();
+    barrier();
+#endif
+#ifdef BLEND
+    uint groups = whole * p.share;   // the experts' rows one after another
+#else
+    uint groups = whole;
+#endif
+    uint wide = S;   // the lanes of a subgroup that share a row: fewer than all for short rows
+    while (wide > 4 && wide / 2 >= groups) wide /= 2;
+    // cycle without experts: a row stays within one subgroup, as in mulstep.comp, whose sums a window must repeat bit for bit.
+    uint span = p.cycle != 0 && p.expertWords == 0 ? 1 : min((groups + S - 1) / S, gl_NumSubgroups), blocks = gl_NumSubgroups / span * (S / wide);   // subgroups a row, rows a workgroup
+    uint slot = gl_SubgroupID / span * (S / wide) + gl_SubgroupInvocationID / wide, piece = gl_SubgroupID % span;
+    uint row0 = (gl_WorkGroupID.y * blocks + slot) * EACH;
+    bool mine = slot < blocks && row0 < p.n1;
+#if defined(GATE) && TT > 1   // asked for with the weights: after the sum it is one more wait for memory. One word alone was slower so
+    float open[ROWS * TT];
+    [[unroll]] for (uint i = 0; i < ROWS * TT; ++i) open[i] = mine ? value[(min(t0 + i % TT, p.T - 1) * ROWS + i / TT) * p.n1 + row0] : 0.0;
+#define VALUE(r, t) open[(r) * TT + (t)]
+#else
+#define VALUE(r, t) value[((min(t0 + (t), p.T - 1)) * ROWS + (r)) * p.n1 + row0]
+#endif
+    precise SUM acc[ROWS * TT];
+    [[unroll]] for (uint i = 0; i < ROWS * TT; ++i) acc[i] = SUM(0);
+    if (mine) for (uint g = piece * S + gl_SubgroupInvocationID % wide; g < groups; g += span * wide) {
+#ifdef BLEND
+        uint k = t0 * p.share + g / whole, at = g % whole, base = ids[k] * p.expertWords;
+#ifdef SPLIT
+        if (ids[k] == 0xffffffffu) continue;
+#endif
+        float portion_ = portion[k];
+        take(0, p.x0 + k * p.xStep + at * 8);
+#else
+        uint at = g, base = p.expertWords != 0 ? (p.cycle != 0 ? t0 % p.cycle : ids[t0]) * p.expertWords : 0;
+        [[unroll]] for (uint t = 0; t < TT; ++t) take(t, p.x0 + min(t0 + t, p.T - 1) / p.share * p.xStep + at * 8);
+#endif
+        [[unroll]] for (uint r = 0; r < ROWS; ++r) {
+            // Past the last row the last is read again, which put() leaves out: a way out of the loop would keep the card from asking for
+            // the weights of all rows at once.
+#ifdef GATE
+            uint row = row0 + r * p.n1;
+#else
+            uint row = min(row0 + r, p.n1 - 1);
+#endif
+            CODES;
+            vec2 s, m;
+            codes(base + row * p.rowWords, at, c, s, m);
+#ifdef BLEND
+            acc[r] += portion_ * product(0, c, s, m);
+#else
+#ifdef PAIR
+#ifdef INT_IN
+            uvec4 c2[2];
+#else
+            vec4 c2[8];
+#endif
+            vec2 s2, m2;
+            codes(p.second + base + row * p.rowWords, at, c2, s2, m2);
+#endif
+            [[unroll]] for (uint t = 0; t < TT; ++t) {
+#ifdef PAIR
+                acc[r * TT + t] += vec2(product(t, c, s, m), product(t, c2, s2, m2));
+#else
+                acc[r * TT + t] += product(t, c, s, m);
+#endif
+            }
+#endif
+        }
+    }
+    [[unroll]] for (uint i = 0; i < ROWS * TT; ++i) acc[i] = add(acc[i], wide);
+#ifdef GATE   // the streams of an answer meet in the first lanes
+    if (span > 1) {
+        if (subgroupElect()) [[unroll]] for (uint i = 0; i < ROWS * TT; ++i) part[gl_SubgroupID][i] = acc[i];
+        barrier();
+        if (piece == 0) [[unroll]] for (uint i = 0; i < ROWS * TT; ++i) for (uint k = 1; k < span; ++k) acc[i] += part[gl_SubgroupID + k][i];
+    }
+    if (!mine || piece != 0 || gl_SubgroupInvocationID % wide != 0) return;
+    [[unroll]] for (uint t = 0; t < TT; ++t) {
+        float sum = 0;
+        [[unroll]] for (uint r = 0; r < ROWS; ++r) sum += VALUE(r, t) * curve_(4, acc[r * TT + t] * (p.shortIn != 0 ? 32.0 : 1.0));
+        put(row0, t0 + t, sum);
+    }
+#else
+    if (span == 1) {
+        if (mine && gl_SubgroupInvocationID % wide == 0) [[unroll]] for (uint i = 0; i < ROWS * TT; ++i) put(row0 + i / TT, t0 + i % TT, acc[i]);
+        return;
+    }
+    if (subgroupElect()) [[unroll]] for (uint i = 0; i < ROWS * TT; ++i) part[gl_SubgroupID][i] = acc[i];
+    barrier();
+    uint i = gl_SubgroupInvocationID;
+    if (!mine || piece != 0 || i >= ROWS * TT) return;
+    SUM sum = SUM(0);
+    for (uint k = 0; k < span; ++k) sum += part[gl_SubgroupID + k][i];
+    put(row0 + i / TT, t0 + i % TT, sum);
+#endif
+}

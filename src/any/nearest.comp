@@ -1,0 +1,98 @@
+// The best few scores of each word, so that a vocabulary of them need not leave the card. Three programs, one after another:
+//   BLOCKS  the highest score of every 256
+//   BAR     a height that at least `most` of those reach: so many scores are at least as high, and the best `most` of all are among them
+//   TAKE    every score at or above the bar, in no order. Blocks whose highest is below it are not read again.
+// What is left out is lower than the bar, which the reader is told: it sees by itself when the few do not settle its question.
+// u: scores a row (a multiple of 4), blocks a row, most, uints a row of the answer. Answer: how many, the highest, the bar, 0, then (id, score).
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+layout(push_constant) uniform Push { uint u[8]; float f[8]; } p;
+#define NONE uintBitsToFloat(0xff800000u)
+#define BROKEN uintBitsToFloat(0x7f800000u)
+
+#if defined(BLOCKS)
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer A { vec4 s[]; };
+layout(std430, binding = 1) writeonly buffer B { float high[]; };
+shared float part[64];
+void main() {
+    uint row = gl_WorkGroupID.y, at = gl_WorkGroupID.x * 64 + gl_LocalInvocationIndex;
+    float m = NONE;
+    if (at < p.u[0] / 4) {
+        vec4 v = s[row * (p.u[0] / 4) + at];
+        // A score that is no number is found by its bits: comparing would lose it.
+        m = any(equal(floatBitsToUint(v) & 0x7f800000u, uvec4(0x7f800000u))) ? BROKEN : max(max(v.x, v.y), max(v.z, v.w));
+    }
+    m = subgroupMax(m);
+    if (subgroupElect()) part[gl_SubgroupID] = m;
+    barrier();
+    if (gl_LocalInvocationIndex == 0) {
+        for (uint k = 0; k < gl_NumSubgroups; ++k) m = max(m, part[k]);
+        high[row * p.u[1] + gl_WorkGroupID.x] = m;
+    }
+}
+
+#elif defined(BAR)   // the heights below the highest in 32 steps, then the step that holds the last one wanted in 32 again
+layout(local_size_x = 128) in;
+layout(std430, binding = 0) readonly buffer A { float high[]; };
+layout(std430, binding = 1) writeonly buffer B { uint answer[]; };
+shared float part[128];
+shared uint count[2][32];
+shared uint chosen[2], before[2];
+void main() {
+    uint row = gl_WorkGroupID.x, N = p.u[1], me = gl_LocalInvocationIndex;
+    [[unroll]] for (uint r = 0; r < 2; ++r) if (me < 32) count[r][me] = 0;
+    if (me == 0) { chosen[0] = chosen[1] = 31; before[0] = before[1] = 0; }
+    float v[16], top = NONE;
+    [[unroll]] for (uint j = 0; j < 16; ++j) { uint i = me + j * 128; v[j] = i < N ? high[row * N + i] : NONE; }
+    [[unroll]] for (uint j = 0; j < 16; ++j) top = max(top, v[j]);
+    top = subgroupMax(top);
+    if (subgroupElect()) part[gl_SubgroupID] = top;
+    barrier();
+    for (uint k = 0; k < gl_NumSubgroups; ++k) top = max(top, part[k]);
+    float from = top, width = 1.0, bar = top;
+    [[unroll]] for (uint r = 0; r < 2; ++r) {
+        [[unroll]] for (uint j = 0; j < 16; ++j) {
+            float d = (from - v[j]) / width;
+            if (d >= 0.0 && d < 32.0) atomicAdd(count[r][uint(d)], 1);
+        }
+        barrier();
+        // The first subgroup adds the steps up from above.
+        if (gl_SubgroupID == 0) {
+            uint i = gl_SubgroupInvocationID, n = i < 32 ? count[r][i] : 0, sum = subgroupInclusiveAdd(n) + (r == 1 ? before[0] : 0);
+            uint first = subgroupMin(i < 32 && sum >= p.u[2] ? i : 31u);
+            uint less = subgroupAdd(i < first ? n : 0);
+            if (subgroupElect()) { chosen[r] = first; before[r] = less; }
+        }
+        barrier();
+        bar = from - float(chosen[r] + 1) * width;
+        from -= float(chosen[r]) * width;
+        width /= 32.0;
+    }
+    if (me == 0) {
+        uint to = row * p.u[3];
+        answer[to] = 0;
+        answer[to + 1] = floatBitsToUint(top);
+        answer[to + 2] = floatBitsToUint(bar - 1e-3);
+        answer[to + 3] = 0;
+    }
+}
+
+#elif defined(TAKE)
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer A { vec4 s[]; };
+layout(std430, binding = 1) readonly buffer B { float high[]; };
+layout(std430, binding = 2) buffer C { uint answer[]; };
+void main() {
+    uint row = gl_WorkGroupID.y, at = gl_WorkGroupID.x * 64 + gl_LocalInvocationIndex, to = row * p.u[3];
+    float bar = uintBitsToFloat(answer[to + 2]);
+    if (high[row * p.u[1] + gl_WorkGroupID.x] < bar || at >= p.u[0] / 4) return;
+    vec4 v = s[row * (p.u[0] / 4) + at];
+    [[unroll]] for (uint j = 0; j < 4; ++j) if (v[j] >= bar) {
+        uint k = atomicAdd(answer[to], 1), i = to + 4 + 2 * k;
+        if (i + 1 < to + p.u[3]) { answer[i] = at * 4 + j; answer[i + 1] = floatBitsToUint(v[j]); }
+    }
+}
+#endif

@@ -65,6 +65,24 @@ TEST(replay_window_counts_once_on_warmup_capture_and_replay) {
     }
 }
 
+// QE_WIN_FRONT: layer 0 in one graph, then layers 1..39 in another. Together they count as the one-graph window does.
+TEST(replay_window_in_two_graphs_counts_each_layer_once) {
+    Window front, rest;
+    for (int n = 1; n <= 5; ++n) {
+        front.fold = false;
+        CHECK(front.run(1));
+        CHECK(front.fold);
+        rest.fast = front.fast;
+        rest.gpu = front.gpu;
+        rest.fold = false;   // the PLE's host half, between the two launches
+        CHECK(rest.run(39));
+        CHECK(rest.fold && rest.graphs && rest.fast == 5 + n * 40 && rest.gpu == 7 + n * 40 * 24);
+        front.fast = rest.fast;
+        front.gpu = rest.gpu;
+    }
+    CHECK(front.bodies == 3 && rest.bodies == 3 && front.counts.launches == 3 && rest.counts.launches == 3);
+}
+
 TEST(replay_window_fallback_retries_all_layers_once_and_clears_record_error) {
     for (int stage = 0; stage < 3; ++stage) {
         Window w;

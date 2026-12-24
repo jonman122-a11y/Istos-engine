@@ -3,6 +3,8 @@
 
 #include <cuda_runtime.h>
 
+#include <cuda/atomic>
+
 #include <algorithm>
 #include <cstdlib>
 #include <stdexcept>
@@ -108,7 +110,8 @@ __global__ void copy_words_kernel(DevCopies cp) {
         case 0: c = cp.c[0]; break;
         case 1: c = cp.c[1]; break;
         case 2: c = cp.c[2]; break;
-        default: c = cp.c[3]; break;
+        case 3: c = cp.c[3]; break;
+        default: c = cp.c[4]; break;
     }
     uint32_t* __restrict__ d = (uint32_t*) c.dst;
     const uint32_t* __restrict__ s = (const uint32_t*) c.src;
@@ -124,7 +127,95 @@ __global__ void copy_words_kernel(DevCopies cp) {
     for (int64_t i = done + t0; i < w; i += stride) d[i] = s[i];
 }
 
+__global__ void rows_from_host_kernel(const float4* __restrict__ rows, const int32_t* __restrict__ here, float4* __restrict__ parts,
+                                      int n4) {
+    const int e = (int) blockIdx.y, c = (int) (blockIdx.x * blockDim.x + threadIdx.x);
+    if (c >= n4 || here[e] == 0) return;
+    parts[(int64_t) e * n4 + c] = rows[(int64_t) e * n4 + c];
+}
+
+// The flags are read and written by the processor too: 4-byte loads and stores at system scope.
+using HostFlag = cuda::atomic_ref<int32_t, cuda::thread_scope_system>;
+
+__device__ __forceinline__ unsigned long long nanoseconds() {   // counts on in steps of 32 ns to 1 us, by driver
+    unsigned long long t;
+    asm volatile("mov.u64 %0, %globaltimer;" : "=l"(t));
+    return t;
+}
+
+// How long the card waits for the processor: a second by its timer, or this many clock cycles where they are over sooner. Windows
+// takes a card away that has not answered for two seconds. Cycles alone are about a second on a 3090 at work and several
+// at a low clock. What the timer shows on later cards NVIDIA leaves open (PTX ISA, %globaltimer), so it does not decide alone either.
+constexpr long long kPatienceCycles = 1'800'000'000;
+constexpr unsigned long long kPatienceNs = 1'000'000'000;
+
+// One grid row per token. `rows` is not declared constant: the host writes it while this kernel runs. The sum is the vendored
+// combine's: the first product rounded, then one fused multiply-add per expert in order, then the shared expert's row.
+template <bool GATED>
+__global__ void combine_when_ready_kernel(const float* __restrict__ parts, const float* rows, int32_t* ready, int32_t* late,
+                                          int32_t* waited, const int32_t* __restrict__ ids, const unsigned long long* __restrict__ tab,
+                                          const float* __restrict__ weights, const float* __restrict__ shared,
+                                          const float* __restrict__ shared_gate, float* __restrict__ out, int n_embd, int K) {
+    const int64_t tk = blockIdx.y, first = tk * K;
+    unsigned missing = 0;
+    for (int e = 0; e < K; ++e)
+        if (tab[ids[first + e]] == 0ull) missing |= 1u << e;
+    if (missing != 0) {
+        if (threadIdx.x == 0 && HostFlag(*ready).load(cuda::memory_order_acquire) == 0) {
+            const long long t0 = clock64();
+            const unsigned long long ns0 = nanoseconds();
+            if (HostFlag(*late).load(cuda::memory_order_relaxed) == 0)   // (else a layer before waited in vain: the step is lost)
+                while (HostFlag(*ready).load(cuda::memory_order_acquire) == 0) {
+                    const long long cycles = clock64() - t0;   // (the timer is asked only in a long wait; most take microseconds)
+                    if (cycles <= kPatienceCycles / 16 || (cycles <= kPatienceCycles && nanoseconds() - ns0 <= kPatienceNs)) continue;
+                    // asked again after the clock: another program may have had the card in between
+                    if (HostFlag(*ready).load(cuda::memory_order_acquire) != 0) continue;
+                    HostFlag(*late).store(1, cuda::memory_order_release);
+                    break;
+                }
+            if (blockIdx.x == 0) HostFlag(waited[tk]).store((int32_t) (nanoseconds() - ns0), cuda::memory_order_relaxed);
+        }
+        __syncthreads();
+    }
+    const int64_t col = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= n_embd) return;
+    float sum = 0.0f;
+    for (int e = 0; e < K; ++e) {
+        const float v = ((missing >> e) & 1u ? rows : parts)[(first + e) * n_embd + col], w = weights[first + e];
+        sum = e == 0 ? v * w : fmaf(v, w, sum);
+    }
+    const float sh = shared[tk * n_embd + col];
+    if (GATED) {
+        const float g = __fdividef(1.0f, 1.0f + __expf(-shared_gate[tk]));
+        sum += __fmul_rn(sh, g);
+    } else {
+        sum += sh;
+    }
+    out[tk * n_embd + col] = sum;
+}
+
 }  // namespace
+
+void rows_from_host(const float* rows, const int32_t* here, float* parts, int n_embd, int entries, void* stream) {
+    if (n_embd <= 0 || (n_embd & 3) != 0 || entries <= 0 || (((uintptr_t) rows | (uintptr_t) parts) & 15) != 0)
+        throw std::runtime_error("rows_from_host: rows of whole, aligned groups of four values");
+    rows_from_host_kernel<<<dim3((unsigned) (n_embd / 4 + 127) / 128, (unsigned) entries), 128, 0, (cudaStream_t) stream>>>(
+        (const float4*) rows, here, (float4*) parts, n_embd / 4);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) throw std::runtime_error(std::string("rows_from_host launch: ") + cudaGetErrorString(e));
+}
+
+
+void combine_when_ready(const float* parts, const float* rows, int32_t* ready, int32_t* late, int32_t* waited, const int32_t* ids,
+                        const unsigned long long* tab, const float* weights, const float* shared, const float* shared_gate,
+                        float* out, int n_embd, int K, int n_tok, void* stream) {
+    if (n_embd <= 0 || K < 1 || K > 15 || n_tok < 1) throw std::runtime_error("combine_when_ready: a width, 1..15 experts, tokens");
+    const dim3 grid((unsigned) (n_embd + 255) / 256, (unsigned) n_tok);
+    const auto kernel = shared_gate != nullptr ? combine_when_ready_kernel<true> : combine_when_ready_kernel<false>;
+    kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(parts, rows, ready, late, waited, ids, tab, weights, shared, shared_gate, out, n_embd, K);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) throw std::runtime_error(std::string("combine_when_ready launch: ") + cudaGetErrorString(e));
+}
 
 void copy_words(const DevCopy* copies, int n, void* stream) {
     if (n <= 0) return;

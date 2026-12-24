@@ -152,6 +152,7 @@ int deepseek_router_command(int argc);
 int layer_replay_command(const std::vector<std::string>& args);
 int score_command(const std::vector<std::string>& args);
 int trellis_check_command(const std::vector<std::string>& args);
+int float16_check_command(const std::vector<std::string>& args);
 int nano_t3_check_command(const std::vector<std::string>& args);
 int nano_s3gen_check_command(const std::vector<std::string>& args);
 int nano_speak_command(const std::vector<std::string>& args);
@@ -166,12 +167,13 @@ int main(int argc, char** argv) {
     if (argc >= 2 && std::strcmp(argv[1], "plan") == 0) return plan_command(argc, argv);
     if (argc >= 2 && (std::strcmp(argv[1], "layer-replay") == 0 || std::strcmp(argv[1], "score") == 0 ||
                       std::strcmp(argv[1], "trellis-check") == 0 || std::strcmp(argv[1], "nano-t3-check") == 0 ||
-                      std::strcmp(argv[1], "nano-s3gen-check") == 0 ||
+                      std::strcmp(argv[1], "nano-s3gen-check") == 0 || std::strcmp(argv[1], "float16-check") == 0 ||
                       std::strcmp(argv[1], "nano-speak") == 0)) {
 #if defined(QE_HAVE_CUDA)
         if (std::strcmp(argv[1], "nano-speak") == 0) return qe::nano_speak_command(std::vector<std::string>(argv + 2, argv + argc));
         if (std::strcmp(argv[1], "nano-s3gen-check") == 0) return qe::nano_s3gen_check_command(std::vector<std::string>(argv + 2, argv + argc));
         if (std::strcmp(argv[1], "nano-t3-check") == 0) return qe::nano_t3_check_command(std::vector<std::string>(argv + 2, argv + argc));
+        if (std::strcmp(argv[1], "float16-check") == 0) return qe::float16_check_command(std::vector<std::string>(argv + 2, argv + argc));
         if (std::strcmp(argv[1], "trellis-check") == 0) return qe::trellis_check_command(std::vector<std::string>(argv + 2, argv + argc));
         if (std::strcmp(argv[1], "score") == 0) return qe::score_command(std::vector<std::string>(argv + 2, argv + argc));
         return qe::layer_replay_command(std::vector<std::string>(argv + 2, argv + argc));
@@ -185,7 +187,7 @@ int main(int argc, char** argv) {
         if (a == "--serve") return serve_command(all);
     std::printf("Istos Engine 0.0.1 (%s area, %s)\n", qe::area::compiled().name, qe::area::compiled().exe);
     std::printf("commands: --serve <engine args> (CUDA build: the line protocol)\n"
-                "          score, layer-replay, trellis-check (CUDA build: research)\n"
+                "          score, layer-replay, trellis-check, float16-check (CUDA build: research)\n"
                 "          plan\n"
                 "          nano-speak, nano-t3-check, nano-s3gen-check (CUDA build: speech)\n"
                 "          deepseek, deepseek-router\n"

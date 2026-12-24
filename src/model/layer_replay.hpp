@@ -21,6 +21,9 @@
 #include <utility>
 #include <vector>
 
+#include "hooks/watcher.hpp"
+#include "model/step_routing.hpp"
+
 namespace qe::model {
 
 class FlashNextModel;
@@ -47,18 +50,23 @@ struct ReplayConfig {
     //          (n * pcie_num) >> 8 in routing order go to the GPU if they are in `ram_set` (the PCIe share), the
     //          rest to the CPU.
     enum class Experts { Cpu, Gpu, F64, Strata } experts = Experts::Cpu;
+    // Only a serving launcher may opt into fitting the three expert tiers.
+    // A zero host allowance still permits reads from the model file.
+    int64_t spill_host_bytes = -1;
     std::vector<uint8_t> gpu_set, ram_set;   // [n_layers * n_expert] flags (Strata mode)
     // QE_SKIP_LOGICAL: the default rule's initial VRAM set (every expert at its layer's slot size), whatever placement
     // gpu_set uses; with the switch, the keep/skip and CPU/GPU decisions follow it (see layer_replay.cpp)
     std::vector<uint8_t> logical_set, logical_ram;
     std::vector<int32_t> rank;               // each (layer, expert)'s place in the startup ranking (QE_TRELLIS_LRU)
     int tail_rank = 7;                       // 0: no tail skip
-    int pcie_num = 141;
+    int pcie_num = 141;                             // Strata's pcie_frac 0.55 as a /256 numerator, rounded
     // The expert cache follows the traffic (the engine's own policy, not Strata's; it changes which device computes
     // an expert, so outputs differ from the fixed placement in the last bits): every adapt_every windows the
     // hottest experts outside the cache replace the coldest inside, at most adapt_swaps of them. 0: fixed.
+    // An expert moves in when it was used adapt_min_use times and adapt_min_gain times more than the one it replaces
+    // (uses fade by adapt_decay a round).
     int adapt_every = 0, adapt_swaps = 0;
-    double adapt_decay = 0.97;                      // Strata's pcie_frac 0.55 as a /256 numerator, rounded
+    double adapt_decay = 0.97, adapt_min_use = 2.0, adapt_min_gain = 1.5;
 };
 
 // One pick from a head row with Strata's sampler (kernels/sampler.hpp): penalties -> top_k -> top_p -> min_p ->
@@ -80,19 +88,20 @@ struct PickSpec {
 // valid while cells [0, p) still hold the tokens it was taken after. The draft layer's own state is not in it: drafts
 // are verified, so at worst fewer are accepted after a restore.
 // A parked conversation (Strata's conversation cache) adds the positional cells [kv_from, kv_to) to it: every QSA
-// layer's int8 K/V codes and scales and the pooled indexer rows of the blocks they touch, so the snapshot is good
+// layer's K/V codes and scales and the pooled indexer rows of the blocks they touch, so the snapshot is good
 // again once cells [0, kv_from) hold its prefix, even after another conversation overwrote the cells past it.
 struct StateSnapshot {
     void* host = nullptr;   // cudaMallocHost, kept for reuse
     size_t bytes = 0;       // the running state, then (kv_to > kv_from) the cells
     size_t state = 0;       // the running state's share of `bytes`
     int64_t kv_from = 0, kv_to = 0;
+    uint8_t kv_format = 0;  // the versioned target cache encoding, including its rotation convention
     int32_t ple_prev[2] = {-1, -1};
     StateSnapshot() = default;
     StateSnapshot(const StateSnapshot&) = delete;
     StateSnapshot& operator=(const StateSnapshot&) = delete;
     StateSnapshot(StateSnapshot&& o) noexcept
-        : host(o.host), bytes(o.bytes), state(o.state), kv_from(o.kv_from), kv_to(o.kv_to) {
+        : host(o.host), bytes(o.bytes), state(o.state), kv_from(o.kv_from), kv_to(o.kv_to), kv_format(o.kv_format) {
         ple_prev[0] = o.ple_prev[0]; ple_prev[1] = o.ple_prev[1]; o.host = nullptr; o.bytes = 0;
     }
     StateSnapshot& operator=(StateSnapshot&& o) noexcept;
@@ -134,11 +143,32 @@ public:
     bool step_window(int layer, const float* in, int64_t pos0, int T, float* out, std::string& err);
     // The whole model on one window of T <= 8 consecutive tokens from position pos0 (teacher forced): embeddings,
     // 48 layers chained through the pending writes, the PLE at layer 1, the head. logits: [T][n_vocab]. With
-    // cap, the residual after each of cap_layers is appended to (*cap)[j] (T rows of hc * n_embd).
+    // cap, the residual after each of cap_layers is appended to (*cap)[j] (T rows of hc * n_embd); with mid beside cap, the
+    // residual between these layers' mixer and experts to (*mid)[j] (mid alone is refused). No layer waits for them, and the
+    // scores are the same bits.
     // embd_rows (optional): per token of the window, a host row of n_embd floats that replaces the token's embedding
     // (an image cell), or nullptr.
     bool forward_window(const int32_t* tokens, int64_t pos0, int T, float* logits, const std::vector<int>& cap_layers,
-                        std::vector<std::vector<float>>* cap, std::string& err, const float* const* embd_rows = nullptr);
+                        std::vector<std::vector<float>>* cap, std::string& err, const float* const* embd_rows = nullptr,
+                        std::vector<std::vector<float>>* mid = nullptr);
+    // A window that w watches (hooks/watcher.hpp), from w.first_layer on, committed whole. For measuring only: layer by layer, no
+    // recorded graphs, a wait wherever w looks. The residual is written out after every layer, so that a layer that starts
+    // from a kept residual gives the same bits as one that was reached from the start. first_layer > 0: the layers before it
+    // are not run and their state is not valid until the next reset().
+    bool watch_window(const int32_t* tokens, int64_t pos0, int T, float* logits, hooks::Watcher& w, std::string& err);
+    // Which experts every token of a window took, in every layer, with which weights, and who computed them
+    // (step_routing.hpp). keep_routing(true): every forward_window from now on leaves them behind; routing() is the last
+    // window's, until the next one or a step_window of its own starts (with set_defer_head_wait: once fused_tail_read has
+    // returned), and empty after a window that failed. The scores are the same bits either way, and no layer waits for it;
+    // turning it on or off drops the recorded graphs, so leave it as it is during a run. The batched prompt path
+    // (prompt_chunk) keeps no routing: read the prompt in windows where it matters.
+    bool keep_routing(bool on, std::string& err);
+    StepRouting routing() const;
+    // The tokens the next forward_window will start with, as soon as they are known: their PLE rows are read meanwhile.
+    void expect(const int32_t* tokens, int n);
+    // The last step failed only because the processor was held up for more than a second while the card waited for it
+    // (QE_SPLIT_AHEAD). The sequence is lost, the engine is not: after reset() it goes on, for a while layer by layer.
+    bool stalled() const;
     // The vision path's rotary positions (kernels/mrope.hpp): every rope kernel reads a cell's (t, h, w) from a device
     // table. thw: 3 ints per cell for max_positions + 64 cells; nullptr sets the identity (t = h = w = cell), which
     // gives the same bits as no table.
@@ -155,15 +185,22 @@ public:
     // windows use, so decode continues from it. The arithmetic differs from a verify window's (activations
     // rounded to 16 bits), so it is for reading prompts, not for SCORE. next_tokens[t] = the token at
     // pos0 + t + 1 (the draft layer's cells; ignored without one). prompt_chunk_max(): the largest T, 0 when the
-    // path is not available (a format without a batch kernel, an active adapter).
+    // path is not available (a format without a batch kernel, an active adapter). follow = how many tokens after
+    // tokens[T - 1] the next chunk will hold (0: none, or not known): their rows of the per-token table are read from
+    // the SSD while this chunk is on the GPU (QE_PLE_AHEAD=0: every chunk reads its own before it starts).
     int prompt_chunk_max() const;
     // prompt_begin(n): sizes the prompt path's workspace for a read of n tokens and returns the chunk to use (0: no
     // chunk fits beside QE_PROMPT_KEEP_FREE_MIB of free VRAM, read in windows; -1: an error in err).
-    int prompt_begin(int64_t n, std::string& err);
-    // prompt_end frees the buffers and gives back what the read borrowed of the expert cache (QE_PROMPT_LOAN_MIB)
+    int prompt_begin(int64_t n, std::string& err, int64_t start = 0);
+    // prompt_end frees the buffers, except small ones (QE_PROMPT_KEEP_TOKENS: the next short read takes them), and gives
+    // back what the read borrowed of the expert cache (QE_PROMPT_LOAN_MIB)
     bool prompt_end(std::string& err);
-    bool prompt_chunk(const int32_t* tokens, const int32_t* next_tokens, int64_t pos0, int T, std::string& err);
+    bool prompt_chunk(const int32_t* tokens, const int32_t* next_tokens, int64_t pos0, int T, std::string& err, int follow = 0);
     bool draft_ready() const;
+    bool mtp_ring_active() const;
+    const char* kv_encoding() const;
+    int64_t initial_expert_count() const;
+    int64_t initial_host_count() const;
     bool dflash2_ready() const;
     // Catch up the MTP cells with final residuals and next tokens. DFlash2 consumes its five target taps in commit().
     bool mtp_prefill(int T, const int32_t* next_tokens, int64_t cell0, std::string& err);
@@ -217,21 +254,26 @@ private:
     GpuLayerReplay() = default;
     bool front(int layer, const float* in, int64_t pos, float* hx, int32_t* hid, std::string& err, int phase = 0,
                int pend_t = 0);
-    bool attn_window(int layer, int n, int64_t pos0, std::string& err, bool input_q8_ready = false);
+    bool attn_window(int layer, int n, int64_t pos0, std::string& err, int input_q8 = 0);
     // part: 1 the host side (uploads from host memory, host bookkeeping, the head's wait), 2 the device launches
     // (capturable), 3 both in the original order. forward_window's full-window graph runs part 1 before its launch
     // and captures part 2.
     bool embed_window(const int32_t* tokens, int T, std::string& err, const float* const* embd_rows, int part = 3);
-    bool ple_window(const int32_t* tokens, uint32_t* rows, int T, std::string& err, int part = 3);
+    // block: the host half (part 1) writes into this page-locked image of the window's inputs, which the caller copies
+    bool ple_window(const int32_t* tokens, uint32_t* rows, int T, std::string& err, int part = 3, uint8_t* block = nullptr);
     bool head_window(int T, float* logits, std::string& err, int part = 3);
     void decide(int layer, const int32_t* hid, int T, int* kind);
+    bool step_tables(int64_t pos0, int T, std::string& err);
+    bool send_inputs(int T, std::string& err);
+    bool serve_layer(int layer, int T, std::string& err);
+    int split_ahead(const int32_t* tokens, int64_t pos0, int T, float* logits, std::string& err);
     bool cpu_rows(int layer, const int32_t* hid, const int* kind, const float* xs, int T, float* rows, std::string& err);
     // a trellis layer's CPU rows (experts/trellis_cpu.hpp), the GPU trellis kernel's arithmetic on the engine's pool
     bool trellis_cpu_rows(int layer, const int32_t* hid, const int* kind, const float* xs, int T, float* rows, std::string& err);
     bool back(int layer, int t, float* out, std::string& err);
-    bool shared_expert(int layer, std::string& err);
-    bool gdn_window(int layer, int n, std::string& err, bool input_q8_ready = false);
-    bool window_tables(int64_t pos0, int n, std::string& err);
+    bool shared_expert(int layer, std::string& err, bool x_q8 = false, bool gate_done = false);
+    bool gdn_window(int layer, int n, std::string& err, int input_q8 = 0);
+    bool window_tables(int64_t pos0, int n, std::string& err, uint8_t* block = nullptr);
     struct Impl;
     std::vector<std::pair<void*, size_t>> running_pieces() const;   // the StateSnapshot pieces, in order
     std::vector<std::pair<void*, size_t>> cell_pieces(int64_t from, int64_t to) const;   // the parked cells' pieces

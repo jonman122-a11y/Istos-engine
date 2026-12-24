@@ -15,10 +15,10 @@ constexpr size_t kAlign = 64;
 std::vector<CaptureSite> capture_sites(const CaptureLayout& c, size_t& record_bytes) {
     std::vector<CaptureSite> out;
     size_t off = 0;
-    if (c.res)
-        for (int l : c.layers) {
+    for (const char* name : {c.res ? "res" : nullptr, c.mid ? "mid" : nullptr})
+        for (size_t i = 0; name != nullptr && i < c.layers.size(); ++i) {
             const size_t b = (size_t) c.hc * (size_t) c.n_embd * 4;
-            out.push_back({"res", l, "f32", {c.hc, c.n_embd}, off, b});
+            out.push_back({name, c.layers[i], "f32", {c.hc, c.n_embd}, off, b});
             off += b;
         }
     if (c.router)
@@ -86,11 +86,9 @@ bool CaptureWriter::write_record(const std::vector<const float*>& res, const std
                                  const std::vector<const float*>& weights) {
     if (f_ == nullptr) return false;
     const size_t n = (size_t) layout_.hc * (size_t) layout_.n_embd;
-    if (layout_.res) {
-        if (res.size() != layout_.layers.size()) return false;
-        for (const float* r : res)
-            if (std::fwrite(r, sizeof(float), n, f_) != n) return false;
-    }
+    if (res.size() != layout_.layers.size() * (size_t) (layout_.res + layout_.mid)) return false;
+    for (const float* r : res)
+        if (std::fwrite(r, sizeof(float), n, f_) != n) return false;
     if (layout_.router) {
         if (ids.size() != layout_.layers.size() || weights.size() != layout_.layers.size()) return false;
         for (size_t i = 0; i < ids.size(); ++i) {
@@ -121,6 +119,33 @@ bool CaptureWriter::finish(std::string& err) {
 void CaptureWriter::abandon() {
     if (f_ != nullptr) { std::fclose(f_); f_ = nullptr; }
     if (!part_.empty()) { std::remove(part_.c_str()); part_.clear(); }
+}
+
+void RouterRows::start(const std::vector<int>& which, int64_t experts_a_token) {
+    layers = which;
+    k = (size_t) experts_a_token;
+    ids.assign(layers.size(), {});
+    weights.assign(layers.size(), {});
+}
+
+void RouterRows::add(const int32_t* window_ids, const float* window_weights, int tokens, int kept) {
+    for (size_t j = 0; j < layers.size(); ++j) {
+        const size_t from = (size_t) layers[j] * (size_t) tokens * k, n = (size_t) kept * k;
+        ids[j].insert(ids[j].end(), window_ids + from, window_ids + from + n);
+        weights[j].insert(weights[j].end(), window_weights + from, window_weights + from + n);
+    }
+}
+
+std::vector<const int32_t*> RouterRows::ids_at(size_t position) const {
+    std::vector<const int32_t*> out;
+    for (const auto& v : ids) out.push_back(v.data() + position * k);
+    return out;
+}
+
+std::vector<const float*> RouterRows::weights_at(size_t position) const {
+    std::vector<const float*> out;
+    for (const auto& v : weights) out.push_back(v.data() + position * k);
+    return out;
 }
 
 bool CaptureReader::open(const std::string& path, std::string& err) {
@@ -158,7 +183,7 @@ bool CaptureReader::open(const std::string& path, std::string& err) {
     if (sites == nullptr || sites->kind != json::Value::Kind::Array) { err = "capture: no sites"; return false; }
     sites_.clear();
     L.layers.clear();
-    L.res = L.router = false;
+    L.res = L.mid = L.router = false;
     for (const auto& s : sites->items) {
         CaptureSite cs;
         const std::string* name = s.get("site") ? s.get("site")->as_string() : nullptr;
@@ -176,7 +201,14 @@ bool CaptureReader::open(const std::string& path, std::string& err) {
         for (auto d : cs.shape) elems *= d;
         cs.bytes = (size_t) elems * 4;
         if (cs.site == "res") { L.res = true; L.layers.push_back(cs.layer); }
-        if (cs.site == "router_ids") L.router = true;
+        if (cs.site == "mid") {   // (every site has the same layers: they are counted at the first one)
+            L.mid = true;
+            if (!L.res) L.layers.push_back(cs.layer);
+        }
+        if (cs.site == "router_ids") {
+            L.router = true;
+            if (!L.res && !L.mid) L.layers.push_back(cs.layer);
+        }
         if (cs.offset + cs.bytes > (size_t) rb) { err = "capture: a site lies outside the record"; return false; }
         sites_.push_back(std::move(cs));
     }
@@ -197,33 +229,48 @@ bool CaptureReader::open(const std::string& path, std::string& err) {
     record_bytes_ = (size_t) rb;
     data_offset_ = 12 + (uint64_t) n;
     const uint64_t size = (uint64_t) std::filesystem::file_size(path);
+    if (size < data_offset_) { err = "capture: the file ends inside its header"; return false; }
     records_ = rb > 0 ? (int64_t) ((size - data_offset_) / (uint64_t) rb) : 0;
+    trailing_ = rb > 0 ? (size - data_offset_) % (uint64_t) rb : size - data_offset_;   // a cut record, or data that does not belong here
     return true;
 }
 
-bool CaptureReader::has_res(int layer) const {
+const CaptureSite* CaptureReader::find(const char* site, int layer) const {
     for (const auto& s : sites_)
-        if (s.site == "res" && s.layer == layer) return true;
-    return false;
+        if (s.site == site && s.layer == layer) return &s;
+    return nullptr;
 }
 
-bool CaptureReader::read_res(int layer, std::vector<float>& out, std::string& err) const {
-    const CaptureSite* site = nullptr;
-    for (const auto& s : sites_)
-        if (s.site == "res" && s.layer == layer) site = &s;
-    if (site == nullptr) { err = "capture: no residual for layer " + std::to_string(layer); return false; }
+bool CaptureReader::has_res(int layer) const { return find("res", layer) != nullptr; }
+
+bool CaptureReader::read_site(const char* site, int layer, void* out, size_t bytes, std::string& err) const {
+    const CaptureSite* s = find(site, layer);
     std::ifstream f(path_, std::ios::binary);
     if (!f) { err = "capture: cannot reopen " + path_; return false; }
-    const size_t row = site->bytes / 4;
-    out.assign((size_t) records_ * row, 0.0f);
     for (int64_t r = 0; r < records_; ++r) {
-        f.seekg((std::streamoff) (data_offset_ + (uint64_t) r * record_bytes_ + site->offset));
-        if (!f.read(reinterpret_cast<char*>(out.data() + (size_t) r * row), (std::streamsize) site->bytes)) {
+        f.seekg((std::streamoff) (data_offset_ + (uint64_t) r * record_bytes_ + s->offset));
+        if (!f.read(static_cast<char*>(out) + (size_t) r * bytes, (std::streamsize) bytes)) {
             err = "capture: short record";
             return false;
         }
     }
     return true;
+}
+
+bool CaptureReader::read_res(int layer, std::vector<float>& out, std::string& err, bool mid) const {
+    const char* name = mid ? "mid" : "res";
+    const CaptureSite* site = find(name, layer);
+    if (site == nullptr) { err = "capture: no residual for layer " + std::to_string(layer); return false; }
+    out.assign((size_t) records_ * (site->bytes / 4), 0.0f);
+    return read_site(name, layer, out.data(), site->bytes, err);
+}
+
+bool CaptureReader::read_router(int layer, std::vector<int32_t>& ids, std::vector<float>& weights, std::string& err) const {
+    const CaptureSite *i = find("router_ids", layer), *w = find("router_weights", layer);
+    if (i == nullptr || w == nullptr) { err = "capture: no router for layer " + std::to_string(layer); return false; }
+    ids.assign((size_t) records_ * (i->bytes / 4), 0);
+    weights.assign((size_t) records_ * (w->bytes / 4), 0.0f);
+    return read_site("router_ids", layer, ids.data(), i->bytes, err) && read_site("router_weights", layer, weights.data(), w->bytes, err);
 }
 
 }  // namespace qe::hooks

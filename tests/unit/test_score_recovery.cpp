@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <fstream>
 #include <iterator>
 
@@ -26,9 +27,10 @@ struct Replay {
         if (begin_result < 0) err = "allocation failed";
         return begin_result;
     }
-    bool prompt_chunk(const int32_t* src, const int32_t* target, int64_t p, int n, std::string& err) {
+    bool prompt_chunk(const int32_t* src, const int32_t* target, int64_t p, int n, std::string& err, int follow) {
         ++chunks;
         CHECK(target == src + 1 && *src == p && target[n - 1] == p + n);
+        CHECK(follow == (int) std::min<int64_t>(begin_result, prefix - p - n));   // the next chunk's tokens, 0 after the last
         if (chunks != fail_chunk) return true;
         err = "read failed";
         return false;

@@ -1,8 +1,9 @@
 // Vendored from Strata (MIT licence), speed-v2 tree 78c1fda0, path src/kernels/cuda/kv_q8.cu.
 // Copyright (c) 2026 Niko1221 and the Strata contributors. Full notice: vendor/strata/LICENSE.
-// Unmodified except for this note.
+// Extended for Istos' resident compressed cache.
 // src/kernels/cuda/kv_q8.cu - see include/strata/kernels/kv_q8.hpp.
 #include "strata/kernels/kv_q8.hpp"
+#include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/f16_bits.hpp"
 
 #include <cuda_runtime.h>
@@ -32,7 +33,7 @@ void validate(const QsaShapes& s, const char* what) {
 // One block = one 64-value group of one KV head of K (blockIdx.z = 0) or V (1); 64 threads, one value each.
 // MULTI (S26 STRATA_LFUSE): blockIdx.z = 2 * token + (K / V); token j reads step + j * step_stride and its rows at
 // kcur / vcur + j * cur_stride - every token's code is the single launch's
-template <bool MULTI = false>
+template <bool MULTI = false, bool KEY_ONLY = false>
 __global__ void kv_append_q8_kernel(int8_t* __restrict__ k_q, int8_t* __restrict__ v_q,
                                     uint16_t* __restrict__ k_scale, uint16_t* __restrict__ v_scale,
                                     const int32_t* __restrict__ table, const int32_t* __restrict__ step,
@@ -40,12 +41,14 @@ __global__ void kv_append_q8_kernel(int8_t* __restrict__ k_q, int8_t* __restrict
                                     int head_dim, int page_size, KvHostPools host, int step_stride = 0,
                                     int cur_stride = 0) {
     if constexpr (MULTI) {
-        const int j = blockIdx.z >> 1;
-        step += (size_t) j * step_stride; kcur += (size_t) j * cur_stride; vcur += (size_t) j * cur_stride;
+        const int j = KEY_ONLY ? blockIdx.z : blockIdx.z >> 1;
+        step += (size_t) j * step_stride;
+        kcur += (size_t) j * cur_stride;
+        if constexpr (!KEY_ONLY) vcur += (size_t) j * cur_stride;
     }
     const long long pos = (long long) __ldg(step + kStepPos);
     const int h = blockIdx.x, g = blockIdx.y, t = threadIdx.x;
-    const bool is_v = MULTI ? (blockIdx.z & 1) == 1 : blockIdx.z == 1;
+    const bool is_v = !KEY_ONLY && (MULTI ? (blockIdx.z & 1) == 1 : blockIdx.z == 1);
     const int groups = head_dim / KV_Q8_GROUP;
     const float x = (is_v ? vcur : kcur)[h * head_dim + g * KV_Q8_GROUP + t];
     // max |x| over the 64 values: two warps, then combine through shared memory in a fixed order
@@ -74,6 +77,67 @@ __global__ void kv_append_q8_kernel(int8_t* __restrict__ k_q, int8_t* __restrict
         (is_v ? host.v_q : host.k_q)[row * head_dim + g * KV_Q8_GROUP + t] = (int8_t) q;
         if (t == 0) (is_v ? host.v_scale : host.k_scale)[row * groups + g] = sbits;
     }
+}
+
+constexpr int kRotDim = 256;
+
+// One block per head row. The first five butterflies are warp-local, the last three cross warps.
+__device__ __forceinline__ float fwht256(float x, float* exchange) {
+    const int d = threadIdx.x;
+    for (int bit = 1; bit < 32; bit <<= 1) {
+        const float peer = __shfl_xor_sync(0xffffffffu, x, bit, 32);
+        x = (d & bit) != 0 ? peer - x : x + peer;
+    }
+    for (int bit = 32; bit < kRotDim; bit <<= 1) {
+        exchange[d] = x;
+        __syncthreads();
+        const float peer = exchange[d ^ bit];
+        __syncthreads();
+        x = (d & bit) != 0 ? peer - x : x + peer;
+    }
+    return x * (1.0f / 16.0f);
+}
+
+__global__ void fwht256_kernel(const float* src, float* dst) {
+    __shared__ float exchange[kRotDim];
+    const size_t i = (size_t) blockIdx.x * kRotDim + threadIdx.x;
+    const float rotated = fwht256(src[i], exchange);
+    dst[i] = rotated;
+}
+
+template <bool VALUE_ONLY>
+__global__ void kv_pack_q4_kernel(uint8_t* k, uint8_t* v, const int32_t* table, const int32_t* steps,
+                                  const float* keys, const float* values, int heads, int page_size) {
+    const int token = blockIdx.x, h = blockIdx.y % heads;
+    const bool is_v = VALUE_ONLY || blockIdx.y >= heads;
+    const int64_t pos = steps[(size_t) token * kStepCount + kStepPos];
+    const int64_t page = table[pos / page_size];
+    if (page < 0) return;
+    const int64_t row = (page * heads + h) * page_size + pos % page_size;
+    const int d = threadIdx.x, lane = d % QK4_0;
+    const size_t src = ((size_t) token * heads + h) * kRotDim + d;
+    __shared__ float exchange[kRotDim];
+    const float x = fwht256((is_v ? values : keys)[src], exchange);
+
+    // The signed scale maps the largest-magnitude element to -8. A tie uses the lowest lane.
+    float extreme = x;
+    int best = lane;
+    for (int bit = 16; bit > 0; bit >>= 1) {
+        const float peer = __shfl_xor_sync(0xffffffffu, extreme, bit, 32);
+        const int peer_lane = __shfl_xor_sync(0xffffffffu, best, bit, 32);
+        if (fabsf(peer) > fabsf(extreme) || (fabsf(peer) == fabsf(extreme) && peer_lane < best)) {
+            extreme = peer;
+            best = peer_lane;
+        }
+    }
+    const uint16_t bits = f16_from_f32(extreme * (-1.0f / 8.0f));
+    const float scale = f32_from_f16(bits);
+    const int q = scale != 0.0f ? max(-8, min(7, __float2int_rn(x / scale))) + 8 : 8;
+    const int paired = __shfl_xor_sync(0xffffffffu, q, 16, 32);
+    constexpr int blocks_per_head = kRotDim / QK4_0;
+    auto* out = reinterpret_cast<block_q4_0*>(is_v ? v : k) + row * blocks_per_head + d / QK4_0;
+    if (lane < 16) out->qs[lane] = (uint8_t) (q | (paired << 4));
+    if (lane == 0) out->d = bits;
 }
 
 // One thread = 4 consecutive values of one cell and head (as the FP16 gather does with uint2).
@@ -110,6 +174,40 @@ __global__ void kv_gather_q8_kernel(const int8_t* __restrict__ k_q, const int8_t
 }
 
 }  // namespace
+
+void fwht256_cuda(const float* src, float* dst, int64_t n_rows, void* stream) {
+    if (n_rows <= 0) return;
+    fwht256_kernel<<<(unsigned) n_rows, kRotDim, 0, (cudaStream_t) stream>>>(src, dst);
+    check("fwht256 launch");
+}
+
+void kv_append_packed_steps(uint8_t* k, uint8_t* v, uint16_t* k_scale, const int32_t* page_table,
+                            const int32_t* steps, const float* keys, const float* values, int n_tokens,
+                            const QsaShapes& s, void* stream) {
+    if (n_tokens <= 0) return;
+    const int heads = (int) s.n_head_kv, page_size = (int) s.page_size;
+    const auto cs = (cudaStream_t) stream;
+    if (k_scale) {
+        // Use the same group quantization as the INT8 cache, without visiting the V pool.
+        // The first grid dimension is the token for the packed writer; the INT8 grid's z is bounded in each launch.
+        for (int t = 0; t < n_tokens; t += 65535) {
+            const int count = n_tokens - t < 65535 ? n_tokens - t : 65535;
+            const int stride = heads * kRotDim;
+            const dim3 grid(heads, kRotDim / KV_Q8_GROUP, count);
+            kv_append_q8_kernel<true, true><<<grid, KV_Q8_GROUP, 0, cs>>>(
+                reinterpret_cast<int8_t*>(k), nullptr, k_scale, nullptr, page_table,
+                steps + (size_t) t * kStepCount, keys + (size_t) t * stride, nullptr, heads, kRotDim,
+                page_size, KvHostPools{}, kStepCount, stride);
+            check("kv_append_packed_steps INT8 K launch");
+        }
+        kv_pack_q4_kernel<true><<<dim3(n_tokens, heads), kRotDim, 0, cs>>>(k, v, page_table, steps, keys, values,
+                                                                         heads, page_size);
+    } else {
+        kv_pack_q4_kernel<false><<<dim3(n_tokens, 2 * heads), kRotDim, 0, cs>>>(k, v, page_table, steps, keys, values,
+                                                                              heads, page_size);
+    }
+    check("kv_append_packed_steps Q4 launch");
+}
 
 void kv_append_q8_step(int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale, const int32_t* page_table,
                        const int32_t* step, const float* kcur, const float* vcur, const QsaShapes& s, void* stream,

@@ -1,0 +1,158 @@
+// y = W x for many inputs, on GPUs whose matrix units multiply 16x16 half-precision blocks in 32-lane subgroups.
+// Eight subgroups share one block of 64 decoded rows and 64 inputs, 64 columns at a time (the shape of the direct engine's prompt kernel,
+// ../vulkan_direct/prefill.comp). Each subgroup multiplies 32 rows with 16 inputs.
+// GROUP: a dispatch row is an expert, which gathers the inputs that chose it.
+// Shared memory is kept small: a card runs that many more workgroups at once.
+// HALVED: the inputs were shortened to half precision once, by HALVE of ops.comp, so every workgroup reads half as much.
+// WIDE: sixteen subgroups share the inputs for 128 rows.
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#pragma use_vulkan_memory_model
+#ifdef WIDE
+#define ROWS 128
+#define LANES 512
+#else
+#define ROWS 64
+#define LANES 256
+#endif
+#define COLS 64
+#define TT 64
+#define STRIDE 72   // Rows start in different banks of shared memory.
+#define SHRINK 32.0   // Squared activations can pass 65504, the most that half precision holds.
+layout(local_size_x = LANES) in;
+layout(std430, binding = 0) readonly buffer W { uint w[]; };
+#ifdef HALVED
+layout(std430, binding = 1) readonly buffer X { uvec2 x[]; };
+#else
+layout(std430, binding = 1) readonly buffer X { vec4 x[]; };
+#endif
+layout(std430, binding = 2) writeonly buffer Y { float y[]; };
+layout(std430, binding = 3) readonly buffer Ids { uint ids[]; };
+layout(push_constant) uniform Push { uint n0, n1, T, x0, y0, xStep, yStep, rowWords, expertWords, share, cycle; } p;
+#if defined(GROUP) && defined(Q_IQ3_S)
+#define STAGED   // a little faster
+#endif
+#include "weights.glsl"
+shared float16_t sw[ROWS * STRIDE];
+shared float16_t sx[TT * STRIDE];
+shared float sy[16 * 64];   // the sums of 16 inputs, on their way out
+#ifdef GROUP
+shared uint chosen[MOST_CHOSEN / 2];   // the words that chose the expert, two to a number
+#define CHOSEN(i) ((chosen[(i) >> 1] >> (((i) & 1u) << 4)) & 0xffffu)
+shared uint count;
+#endif
+// Cards may cut a number off when they shorten it to half precision (AMD does), so it is rounded to one of its values first.
+vec4 near(vec4 v) { return uintBitsToFloat((floatBitsToUint(v) + 0x1000u) & 0xffffe000u); }
+#define INPUTS coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define WEIGHTS coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define SUMS coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+
+void main() {
+    uint me = gl_LocalInvocationIndex, row0 = gl_WorkGroupID.x * ROWS, groups = p.n0 >> 5, wide = p.n0 >> 2;
+    uint row = (gl_SubgroupID % (ROWS / 32)) * 32, tok = gl_SubgroupID / (ROWS / 32) * 16;
+#ifdef GROUP
+    uint expert = gl_WorkGroupID.y, base = expert * p.expertWords;
+    if (me == 0) count = 0;
+#ifdef STAGED
+    stage();
+#endif
+    for (uint i = me; i < MOST_CHOSEN / 2; i += LANES) chosen[i] = 0;
+    barrier();
+    for (uint t = me; t < p.T; t += LANES) if (ids[t] == expert) {
+        uint at = atomicAdd(count, 1);
+        atomicOr(chosen[at >> 1], t << ((at & 1u) << 4));
+    }
+    barrier();
+    uint all_ = count;
+    for (uint t0 = 0; t0 < all_; t0 += TT) {
+#define INPUT(t) (CHOSEN(t) / p.share)
+#define OUTPUT(t) CHOSEN(t)
+#else
+    uint t0 = gl_WorkGroupID.y * TT, base = 0, all_ = p.T;
+#define INPUT(t) (t)
+#define OUTPUT(t) (t)
+#endif
+    SUMS acc0 = SUMS(0.0), acc1 = SUMS(0.0);
+    bool busy = t0 + tok < all_;
+#ifdef HALVED   // the inputs of the next columns are read while these are multiplied
+    uint lane = me - ROWS * 2, token = t0 + lane % 128 / 2, place = 0;
+    bool fetches = me >= ROWS * 2 && token < all_ && (lane & 1) < groups;
+    uvec2 got[8];   // a lane reads all its inputs before it writes any, so that the card asks for them at once
+    if (fetches) {
+        place = p.x0 + INPUT(token) * p.xStep + (lane & 1) * 8;
+        for (uint j = 0; j < 8; ++j) got[j] = x[place + j];
+    }
+#endif
+    for (uint g = 0; g < groups; g += 2) {
+        if (me < ROWS * 2) {   // half of the lanes decode 32 weights each, the other half fetch inputs
+            uint r = me >> 1, side = me & 1;
+            vec4 v[8];
+            if (row0 + r < p.n1 && g + side < groups) unpack(base + (row0 + r) * p.rowWords, g + side, v);
+            else for (uint j = 0; j < 8; ++j) v[j] = vec4(0);
+            uint at = r * STRIDE + side * 32;
+            for (uint j = 0; j < 8; ++j) {
+                vec4 n = near(v[j]);
+                for (uint k = 0; k < 4; ++k) sw[at + j * 4 + k] = float16_t(n[k]);
+            }
+        } else {
+            uint i = me - ROWS * 2, t = (i % 128) / 2, side = i & 1, at = t * STRIDE + side * 32, from = 0;
+            bool real = t0 + t < all_ && g + side < groups;
+            if (real) from = p.x0 + INPUT(t0 + t) * p.xStep + (g + side) * 8;
+            uint first = i / 128 * 4, end = ROWS == 64 ? 8 : first + 4;
+            for (uint j = first; j < end; ++j) {
+#ifdef HALVED
+                uvec2 h = real ? got[j] : uvec2(0);
+                f16vec2 lo = unpackFloat2x16(h.x), hi = unpackFloat2x16(h.y);
+                sx[at + j * 4] = lo.x; sx[at + j * 4 + 1] = lo.y; sx[at + j * 4 + 2] = hi.x; sx[at + j * 4 + 3] = hi.y;
+#else
+                vec4 v = near(real ? x[from + j] / SHRINK : vec4(0));
+                for (uint k = 0; k < 4; ++k) sx[at + j * 4 + k] = float16_t(v[k]);
+#endif
+            }
+#ifdef HALVED
+            if (fetches && g + 2 + (lane & 1) < groups) for (uint j = 0; j < 8; ++j) got[j] = x[place + (g + 2) * 8 + j];
+#endif
+        }
+        barrier();
+        if (busy) for (uint k = 0; k < COLS; k += 16) {
+            INPUTS a;
+            WEIGHTS b0, b1;
+            coopMatLoad(a, sx, tok * STRIDE + k, STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(b0, sw, row * STRIDE + k, STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+            coopMatLoad(b1, sw, (row + 16) * STRIDE + k, STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+            acc0 = coopMatMulAdd(a, b0, acc0);
+            acc1 = coopMatMulAdd(a, b1, acc1);
+        }
+        barrier();
+    }
+    acc0 = acc0 * SHRINK;
+    acc1 = acc1 * SHRINK;
+#ifndef GROUP
+    if (t0 + TT <= all_ && row0 + ROWS <= p.n1) {   // one answer for the whole workgroup, because a barrier follows
+        uint at = p.y0 + (t0 + tok) * p.yStep + row0 + row;
+        coopMatStore(acc0, y, at, p.yStep, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatStore(acc1, y, at + 16, p.yStep, gl_CooperativeMatrixLayoutRowMajor);
+        return;
+    }
+#endif
+    // At an edge, and for gathered inputs, each result goes to its own place.
+    for (uint part = 0; part < ROWS; part += 64) for (uint some = 0; some < TT; some += 16) {
+        if (busy && row / 64 == part / 64 && tok == some) {
+            coopMatStore(acc0, sy, row - part, 64, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatStore(acc1, sy, row - part + 16, 64, gl_CooperativeMatrixLayoutRowMajor);
+        }
+        barrier();
+        for (uint i = me; i < 16 * 64; i += LANES) {
+            uint t = t0 + some + i / 64, r = row0 + part + i % 64;
+            if (t < all_ && r < p.n1) y[p.y0 + OUTPUT(t) * p.yStep + r] = sy[i];
+        }
+        barrier();
+    }
+#ifdef GROUP
+    barrier();
+    }
+#endif
+}

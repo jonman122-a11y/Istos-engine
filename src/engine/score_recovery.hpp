@@ -117,7 +117,7 @@ bool start_sequence(Replay& replay, const std::vector<int32_t>& ids, bool defer_
     bool ok = true;
     for (int64_t q = 0; max_chunk > 0 && q < prefix;) {
         const int n = (int) std::min<int64_t>(max_chunk, prefix - q);
-        if (!replay.prompt_chunk(ids.data() + q, ids.data() + q + 1, q, n, err)) {
+        if (!replay.prompt_chunk(ids.data() + q, ids.data() + q + 1, q, n, err, (int) std::min<int64_t>(max_chunk, prefix - q - n))) {
             err = "prompt_chunk: " + err;
             ok = false;
             break;

@@ -49,6 +49,13 @@ struct ReplaySettings {
     bool resident_fast = true;    // QE_RESIDENT_FAST
     bool win_full = true;         // QE_WIN_FULL
     bool win_whole = true;        // QE_WIN_WHOLE
+    bool win_front = true;        // QE_WIN_FRONT: a full window's embedding and layer 0 in a graph of their own
+    bool ple_early = true;        // QE_PLE_EARLY: a decode step's PLE rows are asked for as soon as its tokens are known
+    bool win_one = true;          // QE_WIN_ONE: a step of one token as one graph (with QE_WIN_FRONT, two), as the longer ones are
+    // QE_SPLIT_AHEAD: a decode step of a model split between card and processor is queued whole, where the processor computes
+    // every expert the card lacks (--pcie-frac 0) and holds them all in RAM (step_gates.hpp)
+    bool split_ahead = true;
+    bool host_core_first = false;   // QE_HOST_CORE=first: the host thread on the first core even if the workers leave another one free
     bool gdn_qfuse = true;        // QE_GDN_QFUSE
     bool t1_skipw = true;         // QE_T1_SKIPW
     bool graph_last = true;       // QE_GRAPH_LAST
@@ -74,11 +81,18 @@ struct ReplaySettings {
     // update (1) or its synchronization (2) had failed, so the unwind (Impl::loan_unwind) can be run on purpose
     int loan_fail_test = 0;
     // the batched prompt read (model/prompt_memory.hpp)
+    bool depth_auto = false, prompt_fixed = false;
     size_t prompt_keep_free = (size_t) 1024 << 20;   // QE_PROMPT_KEEP_FREE_MIB
     size_t prompt_loan_cap = (size_t) 4096 << 20;    // QE_PROMPT_LOAN_MIB
     bool prompt_alias = true;          // QE_PROMPT_ALIAS (a number; default on)
     int prompt_spec = 64;              // QE_PROMPT_SPEC (default 64, 0 to 256): speculative staging slots
     bool prompt_gather_group = true;   // QE_PROMPT_GATHER_GROUP (a number; default on)
+    bool ple_ahead = true;             // QE_PLE_AHEAD (0 = off): a prompt chunk's per-token table rows are asked for one chunk ahead
+    int qsa_tiles = 1;                 // QE_QSA_TILES: 1 scores a prompt's context blocks in tiles (qsa_tiles.hpp), 0 with strata's kernel,
+                                       // shadow (2) with both: strata's scores are used and the tiles' are compared with them
+    // QE_PROMPT_KEEP_TOKENS (a number; 0 never): the buffers of a read in chunks of up to this many tokens stay for the next read
+    // (1,024: about 370 MiB on Qwen4-35B-A3B). Making and freeing them takes 10 to 20 ms on Windows, a short message's read 150 to 350.
+    int prompt_keep_tokens = 1024;
 
     const char* replay_flip_or_null() const { return has_replay_flip ? replay_flip.c_str() : nullptr; }
     const char* replay_debug_or_null() const { return has_replay_debug ? replay_debug.c_str() : nullptr; }
@@ -106,6 +120,11 @@ struct ReplaySettings {
         s.resident_fast = first_not_0("QE_RESIDENT_FAST", true);
         s.win_full = first_not_0("QE_WIN_FULL", true);
         s.win_whole = first_not_0("QE_WIN_WHOLE", true);
+        s.win_front = first_not_0("QE_WIN_FRONT", true);
+        s.ple_early = first_not_0("QE_PLE_EARLY", true);
+        s.win_one = first_not_0("QE_WIN_ONE", true);
+        s.split_ahead = first_not_0("QE_SPLIT_AHEAD", true);
+        if (const char* v = get("QE_HOST_CORE")) s.host_core_first = std::string(v) == "first";
         s.gdn_qfuse = first_not_0("QE_GDN_QFUSE", true);
         s.t1_skipw = first_not_0("QE_T1_SKIPW", true);
         s.graph_last = first_not_0("QE_GRAPH_LAST", true);
@@ -127,9 +146,14 @@ struct ReplaySettings {
         if (const char* v = get("QE_VERIFY_CACHE")) s.verify_cache = std::atoi(v);
         if (const char* v = get("QE_LOAN_FAIL_TEST")) s.loan_fail_test = std::atoi(v);
         s.prompt_keep_free = prompt_keep_free_from(get("QE_PROMPT_KEEP_FREE_MIB"));
+        s.depth_auto = first_is_1("QE_DEPTH_AUTO");
+        s.prompt_fixed = get("QE_PROMPT_CHUNK") != nullptr;
         s.prompt_loan_cap = prompt_loan_cap_from(get("QE_PROMPT_LOAN_MIB"));
         s.prompt_alias = number_on("QE_PROMPT_ALIAS", true);
         s.prompt_spec = clamped("QE_PROMPT_SPEC", 0, 256, 64);
+        s.ple_ahead = first_not_0("QE_PLE_AHEAD", true);
+        if (const char* v = get("QE_QSA_TILES"); v != nullptr && *v != 0) s.qsa_tiles = std::string(v) == "shadow" ? 2 : v[0] != '0';
+        if (const char* v = get("QE_PROMPT_KEEP_TOKENS")) s.prompt_keep_tokens = std::atoi(v);
         s.prompt_gather_group = number_on("QE_PROMPT_GATHER_GROUP", true);
         return s;
     }

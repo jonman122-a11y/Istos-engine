@@ -1,0 +1,92 @@
+// Qwen4's recurrent layers: a head's state is a square of 128 columns, and every column walks through the words by itself.
+// A subgroup takes a column, each lane four of its numbers, so what the lanes of a column read of a word lies side by side.
+// The state is stored as before: [head][column][128]. NARROW: subgroups below 32, whose lanes hold several runs of four.
+// u: tokens, heads, groups, width, 128, how far apart the words of the input are, where a word's values start, the words after
+// which the state is also kept by itself, so that the words behind them can be taken back. f: scale.
+// Dispatched over columns and heads. A workgroup takes max(4, 128 / subgroup size) columns: two to a subgroup of 64.
+// OCT, for reading on subgroups of 32: eight lanes a column, sixteen of its numbers each, so that less is added across lanes.
+// A workgroup takes sixteen columns. (The sums are in another order, so the last digits differ.)
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#ifdef OCT
+#extension GL_KHR_shader_subgroup_clustered : require
+#endif
+#extension GL_EXT_control_flow_attributes : require
+#ifdef OCT
+#define PARTS 4
+#define AHEAD 2   // more words in registers: fewer workgroups at once
+#elif defined(NARROW)
+#define PARTS 8   // subgroups of 4 or more
+#define AHEAD 1
+#else
+#define PARTS 1
+#define AHEAD 4   // words whose queries and keys are fetched together, so that the waits for them overlap
+#endif
+layout(local_size_x = 128) in;
+layout(std430, binding = 0) readonly buffer A { vec4 a[]; };          // per word: the unit queries of the groups, their keys, the values
+layout(std430, binding = 1) readonly buffer B { float b[]; };         // per word: alpha, then beta, of each head
+layout(std430, binding = 2) writeonly buffer C { float y[]; };
+layout(std430, binding = 3) readonly buffer D { float fixed_[]; };    // offset, then rate, of each head
+layout(std430, binding = 4) buffer E { vec4 state[]; };
+layout(std430, binding = 5) writeonly buffer F { vec4 kept[]; };      // per kept word: a state
+layout(push_constant) uniform Push { uint u[8]; float f[8]; } p;
+// Every loop over the fetched words is unrolled: indexed at run time, they were kept in memory and the program was
+// 3.6 times slower (MEASURED, RTX 3090).
+float soft(float v) { return v > 20.0 ? v : log(1.0 + exp(v)); }
+void main() {
+#ifdef OCT
+    uint size = 8, lane = gl_SubgroupInvocationID, per = gl_SubgroupSize / 8u, mine = lane / 8u, first = lane % 8u;
+    uint wide_ = 16;   // columns a workgroup
+#else
+    uint size = gl_SubgroupSize, lane = gl_SubgroupInvocationID, per = max(1u, size / 32u), mine = lane / 32u, first = lane % 32u;
+    uint wide_ = max(4u, 128u / size);
+#endif
+    uint head = gl_WorkGroupID.y, T = p.u[0], heads = p.u[1], groups = p.u[2], width = p.u[3], deep = p.u[4] >> 2;
+    uint col = gl_WorkGroupID.x * wide_ + gl_SubgroupID * per + mine;
+    if (col - mine >= width) return;
+    bool there = col < width;
+    col = min(col, width - 1);
+    uint at = (head * width + col) * deep + first, g = head % groups;   // heads take the queries and keys in turn
+    uint apart = p.u[5] >> 2, whole = heads * width * deep;
+    float offset = fixed_[head], rate = fixed_[heads + head];
+    vec4 s[PARTS];
+    for (uint m = 0; m < PARTS; ++m) s[m] = first + m * size < deep ? state[at + m * size] : vec4(0);
+    for (uint t0 = 0; t0 < T; t0 += AHEAD) {
+        vec4 keys[AHEAD][PARTS], queries[AHEAD][PARTS];
+        float alpha[AHEAD], beta[AHEAD], value[AHEAD];
+        [[unroll]] for (uint j = 0; j < AHEAD; ++j) {
+            uint t = min(t0 + j, T - 1), q = t * apart + g * deep + first;
+            [[unroll]] for (uint m = 0; m < PARTS; ++m) {
+                bool real = first + m * size < deep;
+                queries[j][m] = real ? a[q + m * size] : vec4(0);
+                keys[j][m] = real ? a[q + groups * deep + m * size] : vec4(0);
+            }
+            alpha[j] = b[t * 2 * heads + head];
+            beta[j] = b[t * 2 * heads + heads + head];
+            uint v = t * p.u[5] + p.u[6] + head * width + col;
+            value[j] = a[v >> 2][v & 3u];
+        }
+        [[unroll]] for (uint j = 0; j < AHEAD; ++j) {
+            if (t0 + j >= T) break;
+            float keep = exp(soft(alpha[j] + offset) * rate), take = 1.0 / (1.0 + exp(-beta[j]));
+            vec3 own = vec3(0);   // what the state knows of the key and says to the query, and the key against the query
+            [[unroll]] for (uint m = 0; m < PARTS; ++m) {
+                s[m] *= keep;
+                own += vec3(dot(s[m], keys[j][m]), dot(s[m], queries[j][m]), dot(keys[j][m], queries[j][m]));
+            }
+            vec3 sum = own;
+#ifdef OCT
+            sum = subgroupClusteredAdd(own, 8);
+#else
+            if (per == 1) sum = subgroupAdd(own);
+            else for (uint c = 0; c < per; ++c) { vec3 one = subgroupAdd(c == mine ? own : vec3(0)); if (c == mine) sum = one; }
+#endif
+            float step_ = take * (value[j] - sum.x);
+            [[unroll]] for (uint m = 0; m < PARTS; ++m) s[m] += step_ * keys[j][m];
+            if (first == 0 && there) y[((t0 + j) * heads + head) * width + col] = (sum.y + step_ * sum.z) * p.f[0];
+            if (t0 + j < p.u[7] && there) for (uint m = 0; m < PARTS; ++m) if (first + m * size < deep) kept[(t0 + j) * whole + at + m * size] = s[m];
+        }
+    }
+    if (there) for (uint m = 0; m < PARTS; ++m) if (first + m * size < deep) state[at + m * size] = s[m];
+}

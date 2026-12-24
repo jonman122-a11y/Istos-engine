@@ -36,6 +36,8 @@ struct EngineArgs {
     int64_t short_read = 64;             // --short-read N: a prompt part shorter than N tokens is read in windows
     int adapt_every = 0, adapt_swaps = 0;   // --adapt-every N: the expert cache follows the traffic (0: fixed)
     double adapt_decay = 0.97;
+    // when an expert moves in: --adapt-min-use (the engine's own) uses, and --adapt-min-gain more than the one it replaces
+    double adapt_min_use = 2.0, adapt_min_gain = 1.5;
     double resident_budget_gib = 0.0;
     bool vision = false;
     bool mmap_experts = false;
@@ -98,7 +100,7 @@ struct ScoreRequest {
     std::optional<std::string> adapter;  // an id or "none"
     bool det = false;
     bool capture = false;                // cap= given
-    bool cap_all = false, cap_res = true, cap_router = false;
+    bool cap_all = false, cap_res = true, cap_mid = false, cap_router = false;
     std::vector<int> cap_layers;         // ascending
     int64_t cap_from = -1, cap_to = -1;  // defaults: from-1 and n-1
     std::string cap_file;                // decoded path

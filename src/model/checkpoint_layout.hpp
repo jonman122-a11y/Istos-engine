@@ -19,6 +19,10 @@ struct CheckpointLayout {
     CheckpointSpan pooled_rows;
 };
 
+struct CheckpointKvRows {
+    std::size_t k, v, k_scale, v_scale;
+};
+
 // Identity page table. The KV writers store [page][head][cell within page][column].
 // Whole pages are contiguous. At each unaligned end, include only the selected cells of each head.
 inline CheckpointLayout checkpoint_layout(std::size_t from, std::size_t to, std::size_t page_size,
@@ -54,21 +58,28 @@ inline CheckpointLayout checkpoint_layout(std::size_t from, std::size_t to, std:
 
 // LayerState supplies each tensor's device pointer and byte capacity. Keep this order for the state dump.
 template<class Layer, class Emit>
-void visit_checkpoint_layer(const CheckpointLayout& layout, const Layer& layer, std::size_t head_dim,
+void visit_checkpoint_layer(const CheckpointLayout& layout, const Layer& layer, CheckpointKvRows kv,
                             std::size_t index_dim, Emit emit) {
     if (!layer.k_q.p || layout.kv_rows.empty()) return;
     auto add_kv = [&](void* base, std::size_t row_bytes) {
+        if (row_bytes == 0) return;  // Packed Q4 includes its scales in the code row.
         for (const auto& rows : layout.kv_rows) emit(base, rows.bytes(row_bytes));
     };
-    const std::size_t scale_row = head_dim / 64 * sizeof(std::uint16_t);
-    add_kv(layer.k_q.p, head_dim);
-    add_kv(layer.v_q.p, head_dim);
-    add_kv(layer.k_scale.p, scale_row);
-    add_kv(layer.v_scale.p, scale_row);
+    add_kv(layer.k_q.p, kv.k);
+    add_kv(layer.v_q.p, kv.v);
+    add_kv(layer.k_scale.p, kv.k_scale);
+    add_kv(layer.v_scale.p, kv.v_scale);
     const auto pooled = layout.pooled_rows.bytes(index_dim * sizeof(float));
     if (layer.idx_pooled.p && pooled.first <= layer.idx_pooled.bytes &&
         pooled.count <= layer.idx_pooled.bytes - pooled.first)
         emit(layer.idx_pooled.p, pooled);
+}
+
+template<class Layer, class Emit>
+void visit_checkpoint_layer(const CheckpointLayout& layout, const Layer& layer, std::size_t head_dim,
+                            std::size_t index_dim, Emit emit) {
+    const std::size_t scale_row = head_dim / 64 * sizeof(std::uint16_t);
+    visit_checkpoint_layer(layout, layer, CheckpointKvRows{head_dim, head_dim, scale_row, scale_row}, index_dim, emit);
 }
 
 }  // namespace qe::model

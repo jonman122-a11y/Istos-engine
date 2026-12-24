@@ -1,0 +1,187 @@
+#version 450
+// The picture encoder's programs (picture.hpp): GEMM (a float32 matrix by weights in BF16 or F32), TRANSPOSE, LayerNorm,
+// softmax and the rotation of queries and keys. Every sum is float32, as in the reference (tools/vision/reference.py).
+// Rows of numbers are read four at a time: every row length and offset here is a multiple of 4.
+#if defined(GEMM)
+layout(local_size_x = 8, local_size_y = 8) in;
+#else
+layout(local_size_x = 64) in;
+#endif
+
+#if defined(GEMM)
+layout(set = 0, binding = 0, std430) readonly buffer A { vec4 a[]; };
+#ifdef BF16
+layout(set = 0, binding = 1, std430) readonly buffer B { uvec2 packed_b[]; };
+vec4 b_at(uint i) {
+    uvec2 w = packed_b[i];
+    return uintBitsToFloat(uvec4(w.x << 16, w.x & 0xffff0000u, w.y << 16, w.y & 0xffff0000u));
+}
+#else
+layout(set = 0, binding = 1, std430) readonly buffer B { vec4 plain_b[]; };
+vec4 b_at(uint i) { return plain_b[i]; }
+#endif
+layout(set = 0, binding = 2, std430) buffer C { float c[]; };
+layout(set = 0, binding = 3, std430) readonly buffer D { float bias[]; };
+
+// c(r, o) = sum over k of a(r, k) b(o, k). a(r, k) is at a_at + r * a_row + k, b(o, k) at b_from + o * b_row + k, c(r, o)
+// at c_at + r * c_row + o. flags: 1 add to what c holds, 2 add bias[o], then flags >> 2: 1 GELU by tanh, 2 GELU by erf.
+layout(push_constant) uniform P { uint rows, cols, inner, a_at, a_row, b_from, b_row, c_at, c_row, flags; };
+
+// A tile of 64 x 64 outputs, 8 x 8 to each invocation, 32 of k at a time: 16 KiB of shared memory, which every Vulkan
+// device has.
+shared vec4 left[64][8], right[64][8];  // [row or column of the tile][k / 4]
+
+float gelu(float v, uint kind) {
+    // tanh(20) is already 1 in float32; a driver may make NaN of a large argument.
+    if (kind == 1u) return 0.5 * v * (1.0 + tanh(clamp(0.7978845608028654 * v * (1.0 + 0.044715 * v * v), -20.0, 20.0)));
+    // erf to 1.5e-7 (Abramowitz and Stegun 7.1.26)
+    float z = abs(v) * 0.7071067811865476, t = 1.0 / (1.0 + 0.3275911 * z);
+    float poly = t * (0.254829592 + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
+    float erf = 1.0 - poly * exp(-z * z);
+    return 0.5 * v * (1.0 + (v < 0.0 ? -erf : erf));
+}
+
+// sum[j][i] is the output at column o0 + j and row r0 + i.
+void store(mat4 sum, uint o0, uint r0) {
+    for (uint j = 0u; j < 4u; ++j) {
+        uint o = o0 + j;
+        if (o >= cols) continue;
+        float shift = (flags & 2u) != 0u ? bias[o] : 0.0;
+        for (uint i = 0u; i < 4u; ++i) {
+            uint r = r0 + i;
+            if (r >= rows) continue;
+            float v = sum[j][i] + shift;
+            if ((flags >> 2) != 0u) v = gelu(v, flags >> 2);
+            uint to = c_at + r * c_row + o;
+            c[to] = (flags & 1u) != 0u ? c[to] + v : v;
+        }
+    }
+}
+
+void main() {
+    uvec2 tile = gl_WorkGroupID.xy * 64u;  // x: columns, y: rows
+    uvec2 lane = gl_LocalInvocationID.xy;
+    uint top = lane.y * 8u, first = lane.x * 8u;
+    mat4 nw = mat4(0.0), ne = mat4(0.0), sw = mat4(0.0), se = mat4(0.0);
+    for (uint k0 = 0u; k0 < inner; k0 += 32u) {
+        uint quads = min(32u, inner - k0) / 4u;
+        for (uint v = gl_LocalInvocationIndex; v < 512u; v += 64u) {
+            uint i = v >> 3, q = v & 7u;
+            vec4 va = vec4(0.0), vb = vec4(0.0);
+            if (q < quads) {
+                if (tile.y + i < rows) va = a[(a_at + (tile.y + i) * a_row + k0) / 4u + q];
+                if (tile.x + i < cols) vb = b_at((b_from + (tile.x + i) * b_row + k0) / 4u + q);
+            }
+            left[i][q] = va;
+            right[i][q] = vb;
+        }
+        barrier();
+        for (uint q = 0u; q < quads; ++q) {
+            // transposed: a column of these holds the same k of four rows
+            mat4 upper = transpose(mat4(left[top][q], left[top + 1u][q], left[top + 2u][q], left[top + 3u][q]));
+            mat4 lower = transpose(mat4(left[top + 4u][q], left[top + 5u][q], left[top + 6u][q], left[top + 7u][q]));
+            mat4 near = mat4(right[first][q], right[first + 1u][q], right[first + 2u][q], right[first + 3u][q]);
+            mat4 far = mat4(right[first + 4u][q], right[first + 5u][q], right[first + 6u][q], right[first + 7u][q]);
+            nw += upper * near;
+            ne += upper * far;
+            sw += lower * near;
+            se += lower * far;
+        }
+        barrier();
+    }
+    uvec2 at = tile + lane * 8u;
+    store(nw, at.x, at.y);
+    store(ne, at.x + 4u, at.y);
+    store(sw, at.x, at.y + 4u);
+    store(se, at.x + 4u, at.y + 4u);
+}
+#elif defined(TRANSPOSE)
+layout(set = 0, binding = 0, std430) readonly buffer X { vec4 x[]; };
+layout(set = 0, binding = 1, std430) buffer Y { float y[]; };
+layout(push_constant) uniform P { uint rows, width, x_at, x_row; };
+
+// y[d * rows + r] = x[x_at + r * x_row + d]: one invocation to four of a row.
+void main() {
+    uint item = gl_GlobalInvocationID.x, quads = width / 4u;
+    if (item >= rows * quads) return;
+    uint r = item / quads, q = item % quads;
+    vec4 v = x[(x_at + r * x_row) / 4u + q];
+    for (uint i = 0u; i < 4u; ++i) y[(q * 4u + i) * rows + r] = v[i];
+}
+#elif defined(NORM)
+layout(set = 0, binding = 0, std430) readonly buffer X { vec4 x[]; };
+layout(set = 0, binding = 1, std430) readonly buffer W { vec4 weight[]; };
+layout(set = 0, binding = 2, std430) buffer Y { vec4 y[]; };
+layout(set = 0, binding = 3, std430) readonly buffer S { vec4 shift[]; };
+layout(push_constant) uniform P { uint rows, width, eps_bits; };
+shared float means[64], squares[64];
+
+// One workgroup per row.
+void main() {
+    uint quads = width / 4u, from = gl_WorkGroupID.x * quads, lane = gl_LocalInvocationID.x;
+    vec4 part = vec4(0.0);
+    for (uint i = lane; i < quads; i += 64u) part += x[from + i];
+    means[lane] = part.x + part.y + part.z + part.w;
+    barrier();
+    float mean = 0.0;
+    for (uint j = 0u; j < 64u; ++j) mean += means[j];
+    mean /= float(width);
+    part = vec4(0.0);
+    for (uint i = lane; i < quads; i += 64u) {
+        vec4 d = x[from + i] - mean;
+        part += d * d;
+    }
+    squares[lane] = part.x + part.y + part.z + part.w;
+    barrier();
+    float var = 0.0;
+    for (uint j = 0u; j < 64u; ++j) var += squares[j];
+    float scale = inversesqrt(var / float(width) + uintBitsToFloat(eps_bits));
+    for (uint i = lane; i < quads; i += 64u) y[from + i] = (x[from + i] - mean) * scale * weight[i] + shift[i];
+}
+#elif defined(SOFTMAX)
+layout(set = 0, binding = 0, std430) buffer X { vec4 x[]; };
+layout(push_constant) uniform P { uint rows, width, scale_bits; };
+shared float parts[64];
+
+// One workgroup per row, in place: softmax of the row times the scale.
+void main() {
+    uint quads = width / 4u, from = gl_WorkGroupID.x * quads, lane = gl_LocalInvocationID.x;
+    float scale = uintBitsToFloat(scale_bits);
+    vec4 most = vec4(-3.4e38);
+    for (uint i = lane; i < quads; i += 64u) most = max(most, x[from + i] * scale);
+    parts[lane] = max(max(most.x, most.y), max(most.z, most.w));
+    barrier();
+    float top = -3.4e38;
+    for (uint j = 0u; j < 64u; ++j) top = max(top, parts[j]);
+    barrier();
+    vec4 part = vec4(0.0);
+    for (uint i = lane; i < quads; i += 64u) {
+        vec4 e = exp(x[from + i] * scale - top);
+        x[from + i] = e;
+        part += e;
+    }
+    parts[lane] = part.x + part.y + part.z + part.w;
+    barrier();
+    float total = 0.0;
+    for (uint j = 0u; j < 64u; ++j) total += parts[j];
+    for (uint i = lane; i < quads; i += 64u) x[from + i] /= total;
+}
+#elif defined(ROPE)
+layout(set = 0, binding = 0, std430) buffer X { vec4 x[]; };
+layout(set = 0, binding = 1, std430) readonly buffer C { vec4 cosine[]; };
+layout(set = 0, binding = 2, std430) readonly buffer S { vec4 sine[]; };
+layout(push_constant) uniform P { uint rows, heads, pairs, x_row, q_at, k_at; };
+
+// One invocation per row, head and query or key: pair (j, j + pairs) of the head turns by the row's angle j.
+void main() {
+    uint item = gl_GlobalInvocationID.x, count = rows * heads;
+    if (item >= 2u * count) return;
+    uint rest = item % count, row = rest / heads, quads = pairs / 4u;
+    uint at = (row * x_row + (item < count ? q_at : k_at) + (rest % heads) * 2u * pairs) / 4u;
+    for (uint j = 0u; j < quads; ++j) {
+        vec4 u = x[at + j], v = x[at + quads + j], c = cosine[row * quads + j], s = sine[row * quads + j];
+        x[at + j] = u * c - v * s;
+        x[at + quads + j] = v * c + u * s;
+    }
+}
+#endif

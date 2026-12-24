@@ -1,6 +1,6 @@
 // Vendored from Strata (MIT licence), speed-v2 tree 78c1fda0, path src/kernels/ngram.cpp.
 // Copyright (c) 2026 Niko1221 and the Strata contributors. Full notice: vendor/strata/LICENSE.
-// Modified by Istos Engine (formerly qwen-engine): model areas (the Qwen4-35B-A3B area's PLE hash table, from its GGUF metadata).
+// Modified by Istos Engine (formerly qwen-engine): model areas (the Qwen4-35B-A3B area's PLE hash table, from its GGUF metadata); issue_batch (a prompt chunk's rows read ahead).
 // src/kernels/ngram.cpp - P2.S4: the PLE n-gram hash and the IQ4_NL table read.
 //
 // See include/strata/kernels/ngram.hpp for the semantics, the rival readings, and the note on MADV_RANDOM.
@@ -15,6 +15,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <future>
 #include <limits>
 #if !defined(_WIN32)
 #include <sys/mman.h>
@@ -232,9 +233,30 @@ struct PleTable::Impl {
     strata::ngram::PleReader::Ticket prefetch_tickets[kMaxPrefetch] = {};
     uint32_t prefetch_keys[kMaxPrefetch][PLE_N_HEADS] = {};
     uint8_t prefetch_raw[kMaxPrefetch][PLE_N_HEADS * PLE_ROW_BYTES_MAX] = {};
+    std::future<bool> ahead;               // issue_batch: a helper thread reads ahead_rows into ahead_out
+    std::vector<uint32_t> ahead_rows;
+    std::vector<float> ahead_out;
+    std::string ahead_err;
     float scale = 1.0f;               // the FP8 table's one scale
     uint32_t rb = PLE_ROW_BYTES;      // bytes per row
     void decode(const uint8_t* row, float* out160) const { fmt->dequant(row, scale, out160); }
+    // n rows as one reader request, decoded
+    bool read_batch(const uint32_t* want, size_t n, float* out, std::string& err) {
+        std::vector<uint8_t> bytes(n * rb);
+        const auto t = reader.issue(want, n, bytes.data());
+        if (!reader.collect(t, err)) return false;
+        for (size_t i = 0; i < n; ++i) decode(bytes.data() + i * rb, out + i * PLE_HEAD_DIM);
+        return true;
+    }
+    // Ends a batch that is on its way: 1 = ahead_out holds the wanted rows, -1 = reading them failed, 0 = no batch, or other rows
+    int take_ahead(const uint32_t* want, size_t n, std::string& err) {
+        if (!ahead.valid()) return 0;
+        const bool read = ahead.get();
+        if (ahead_rows.size() != n || std::memcmp(ahead_rows.data(), want, n * sizeof(uint32_t)) != 0) return 0;
+        if (!read) { err = ahead_err; return -1; }
+        bytes_read += (uint64_t) n * rb;
+        return 1;
+    }
 };
 
 PleTable::PleTable() : impl_(new Impl) {}
@@ -409,6 +431,7 @@ void PleTable::wait_prefetches() {
 }
 
 void PleTable::prefetch_rows(const uint32_t* rows16) {
+    if (impl_->ahead.valid()) return;   // the helper thread has the reader (issue_batch)
     if (impl_->mode == PleIo::Direct && impl_->reader.is_open()) {
         for (size_t i = 0; i < impl_->n_prefetch; ++i)
             if (std::memcmp(impl_->prefetch_keys[i], rows16, sizeof(uint32_t) * PLE_N_HEADS) == 0) return;
@@ -433,8 +456,19 @@ void PleTable::prefetch_rows(const uint32_t* rows16) {
 #endif
 }
 
+void PleTable::issue_batch(const uint32_t* rows, size_t n_tokens) {
+    if (impl_->mode != PleIo::Direct || !impl_->reader.is_open() || impl_->ahead.valid() || n_tokens == 0) return;
+    impl_->ahead_rows.assign(rows, rows + n_tokens * (size_t) PLE_N_HEADS);
+    impl_->ahead = std::async(std::launch::async, [m = impl_] {
+        m->ahead_out.resize(m->ahead_rows.size() * (size_t) PLE_HEAD_DIM);
+        return m->read_batch(m->ahead_rows.data(), m->ahead_rows.size(), m->ahead_out.data(), m->ahead_err);
+    });
+}
+
 void PleTable::close() {
     wait_prefetches();
+    if (impl_->ahead.valid()) impl_->ahead.wait();   // the helper thread uses the reader until then
+    impl_->ahead = {};
     impl_->reader.close();
     impl_->pending = false;
     impl_->locked = false;   // the unmap below releases the lock
@@ -520,6 +554,10 @@ bool PleTable::collect(float* out2560, std::string& err) {
 bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, std::string& err) {
     if (impl_->pending) { err = "PleTable::gather_batch while a token is in flight"; return false; }
     const size_t n = n_tokens * (size_t) PLE_N_HEADS;
+    if (const int taken = impl_->take_ahead(rows, n, err); taken != 0) {
+        if (taken > 0) std::memcpy(out, impl_->ahead_out.data(), n * PLE_HEAD_DIM * sizeof(float));
+        return taken > 0;
+    }
     if (impl_->mode == PleIo::Direct) {
         // Fast path: if all requested tokens match our in-flight/completed prefetch slots, collect them directly
         // without issuing a second PleReader ticket or copying through RowCache.
@@ -550,10 +588,7 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
             }
         }
         wait_prefetches();
-        std::vector<uint8_t> raw(n * impl_->rb);
-        const auto ticket = impl_->reader.issue(rows, n, raw.data());
-        if (!impl_->reader.collect(ticket, err)) return false;
-        for (size_t i = 0; i < n; ++i) impl_->decode(raw.data() + i * impl_->rb, out + i * PLE_HEAD_DIM);
+        if (!impl_->read_batch(rows, n, out, err)) return false;
         impl_->bytes_read += (uint64_t) n * impl_->rb;
         return true;
     }
@@ -592,6 +627,16 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
         for (size_t i = w; i < e; ++i) read_row(rows[i], out + i * PLE_HEAD_DIM);
     }
     return true;
+}
+
+bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, std::vector<float>& out, std::string& err) {
+    const size_t n = n_tokens * (size_t) PLE_N_HEADS;
+    if (const int taken = impl_->take_ahead(rows, n, err); taken != 0) {
+        if (taken > 0) out.swap(impl_->ahead_out);
+        return taken > 0;
+    }
+    out.resize(n * PLE_HEAD_DIM);
+    return gather_batch(rows, n_tokens, out.data(), err);
 }
 
 void PleTable::set_injected_delay_us(double us) { impl_->reader.set_injected_delay_us(us); }

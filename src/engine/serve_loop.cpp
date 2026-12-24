@@ -47,7 +47,19 @@ void LineQueue::push_eof() {
 bool LineQueue::pop(std::string& line) {
     std::unique_lock<std::mutex> lk(mu_);
     hang::set_idle(true);   // waiting for a request is not a hang
-    cv_.wait(lk, [&] { return !lines_.empty() || eof_; });
+    const auto has_input = [&] { return !lines_.empty() || eof_; };
+    if (idle_step && !cv_.wait_for(lk, std::chrono::milliseconds(1500), has_input)) {
+        while (!has_input()) {
+            lk.unlock();
+            hang::set_idle(false);
+            hang::set_phase("preparing CPU prefix");
+            const bool more = idle_step();
+            hang::set_idle(true);
+            lk.lock();
+            if (!more) break;
+        }
+    }
+    cv_.wait(lk, has_input);
     hang::set_idle(false);
     hang::set_phase("serving a request");
     if (lines_.empty()) return false;

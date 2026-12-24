@@ -1,0 +1,1046 @@
+// Everything between the matrix products. One small program per define, for any GPU with subgroup arithmetic.
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_EXT_control_flow_attributes : require
+layout(push_constant) uniform Push { uint u[8]; float f[8]; } p;
+#define WIDTH 128
+#include "short.glsl"
+vec2 near(vec2 v) { return uintBitsToFloat((floatBitsToUint(v) + 0x1000u) & 0xffffe000u); }
+#include "context.glsl"
+
+float curve(uint op, float v) {
+    switch (op) {
+    case 1: return v / (1.0 + exp(-clamp(v, -80.0, 80.0)));                                          // SiLU
+    case 2: return 0.5 * v * (1.0 + tanh(clamp(0.7978845608 * v * (1.0 + 0.044715 * v * v), -20.0, 20.0)));   // GELU, tanh form
+    case 3: { float r = max(v, 0.0); return r * r; }                                                 // squared ReLU
+    case 4: return 1.0 / (1.0 + exp(-clamp(v, -80.0, 80.0)));
+    case 5: return max(v, 0.0);
+    default: return v;
+    }
+}
+
+#if defined(NORM)   // y = (x - mean?) / rms * weight, one row per workgroup
+layout(local_size_x = WIDTH) in;
+layout(std430, binding = 0) readonly buffer A { float x[]; };
+layout(std430, binding = 1) readonly buffer B { float weight[]; };
+layout(std430, binding = 2) writeonly buffer C { float y[]; };
+layout(std430, binding = 2) writeonly buffer CH { uvec2 yh[]; };   // the same in half precision, for the products that read it (mulfew.comp)
+#ifdef GATE   // what comes out is also multiplied by curve(gate), in the same pass. f[2]: the curve
+layout(std430, binding = 3) readonly buffer D { float gate[]; };
+#endif
+shared vec2 part[WIDTH];
+shared vec2 total;
+void main() {   // u: n, x0, y0, weight?, centred?, weight0, rows, rows after which the weights repeat. f: eps, scale, curve, where the halves go (bits, in uvec2, one more)
+    uint n = p.u[0], row = gl_WorkGroupID.x + gl_WorkGroupID.y * 1024, me = gl_LocalInvocationIndex;
+    if (row >= p.u[6]) return;
+    uint from = p.u[1] + row * n;
+    vec2 s = vec2(0);
+    // A lane takes four numbers in a row, which the card can fetch together: one after another they were slow.
+    uint whole = n & ~3u;
+    for (uint i = me * 4; i < whole; i += WIDTH * 4) {
+        vec4 v = vec4(x[from + i], x[from + i + 1], x[from + i + 2], x[from + i + 3]);
+        s += vec2(dot(v, vec4(1)), dot(v, v));
+    }
+    if (me < n - whole) { float v = x[from + whole + me]; s += vec2(v, v * v); }
+    s = subgroupAdd(s);
+    if (subgroupElect()) part[gl_SubgroupID] = s;
+    barrier();
+    if (me == 0) { vec2 t = vec2(0); for (uint i = 0; i < gl_NumSubgroups; ++i) t += part[i]; total = t / float(n); }
+    barrier();
+    float mean = p.u[4] != 0 ? total.x : 0, scale = inversesqrt(total.y - mean * mean + p.f[0]);
+    uint weights = p.u[5] + (p.u[7] != 0 ? row % p.u[7] : 0) * n, to = p.u[2] + row * n;
+    uint short_ = floatBitsToUint(p.f[3]);
+    bool weighed = p.u[3] != 0;
+    for (uint i = me * 4; i < whole; i += WIDTH * 4) {
+        vec4 v = vec4(x[from + i], x[from + i + 1], x[from + i + 2], x[from + i + 3]), by = vec4(1);
+        if (weighed) by = vec4(weight[weights + i], weight[weights + i + 1], weight[weights + i + 2], weight[weights + i + 3]);
+        v = (v - mean) * scale * p.f[1] * by;
+#ifdef GATE
+        [[unroll]] for (uint k = 0; k < 4; ++k) v[k] *= curve(uint(p.f[2]), gate[row * n + i + k]);
+#endif
+        [[unroll]] for (uint k = 0; k < 4; ++k) y[to + i + k] = v[k];
+        if (short_ != 0) yh[short_ - 1 + (row * n + i) / 4] = uvec2(shorter(v.xy), shorter(v.zw));
+    }
+    if (me < n - whole) {
+        float v = (x[from + whole + me] - mean) * scale * p.f[1] * (weighed ? weight[weights + whole + me] : 1.0);
+#ifdef GATE
+        v *= curve(uint(p.f[2]), gate[row * n + whole + me]);
+#endif
+        y[to + whole + me] = v;
+    }
+}
+
+#elif defined(WRITENORM)   // ADDGATED for every stream of every token, and then NORM of the streams on the way. Widths that four divides.
+// u: width, tokens, streams, where the halves go as in NORM. f: eps, a, b, and 1 if the part left its shared expert apart: behind its own answer lie that expert's
+// and then how open its gate is.
+layout(local_size_x = 128) in;
+layout(std430, binding = 0) buffer A { vec4 x[]; };
+layout(std430, binding = 1) readonly buffer B { vec4 weight[]; };
+layout(std430, binding = 2) writeonly buffer C { vec4 y[]; };
+layout(std430, binding = 2) writeonly buffer CH { uvec2 yh[]; };
+layout(std430, binding = 3) readonly buffer D { float gate[]; };
+layout(std430, binding = 5) readonly buffer E { vec4 made[]; };
+shared float part[32];
+void main() {
+    uint n = p.u[0] >> 2, T = p.u[1], row = gl_WorkGroupID.x, t = row / p.u[2], me = gl_LocalInvocationIndex, from = row * n;
+    float open = p.f[1] / (1.0 + exp(-clamp(gate[row] * p.f[2], -80.0, 80.0))), apart = 0, s = 0;
+    uint weights = row % p.u[2] * n;
+    vec4 kept[8], own[8], more[8], by[8];   // up to 4096 wide. All that is read is asked for before the first sum: each wait for memory costs as much as the rest
+    [[unroll]] for (uint k = 0; k < 8; ++k) { uint i = me + k * 128; if (i < n) { kept[k] = x[from + i]; own[k] = made[t * n + i]; by[k] = weight[weights + i]; } }
+    if (p.f[3] != 0) {
+        [[unroll]] for (uint k = 0; k < 8; ++k) { uint i = me + k * 128; if (i < n) more[k] = made[(T + t) * n + i]; }
+        apart = open / (1.0 + exp(-clamp(made[2 * T * n + (t >> 2)][t & 3], -80.0, 80.0)));
+    }
+    [[unroll]] for (uint k = 0; k < 8; ++k) {
+        uint i = me + k * 128;
+        if (i >= n) continue;
+        vec4 v = kept[k] + open * own[k];
+        if (p.f[3] != 0) v += apart * more[k];
+        x[from + i] = v;
+        kept[k] = v;
+        s += dot(v, v);
+    }
+    s = subgroupAdd(s);
+    if (subgroupElect()) part[gl_SubgroupID] = s;
+    barrier();
+    float all = 0;
+    for (uint k = 0; k < gl_NumSubgroups; ++k) all += part[k];
+    float scale = inversesqrt(all / float(4 * n) + p.f[0]);
+    [[unroll]] for (uint k = 0; k < 8; ++k) {
+        uint i = me + k * 128;
+        if (i >= n) continue;
+        vec4 v = kept[k] * scale * by[k];
+        y[from + i] = v;
+        if (p.u[3] != 0) yh[p.u[3] - 1 + from + i] = uvec2(shorter(v.xy), shorter(v.zw));
+    }
+}
+
+#elif defined(MIX2)   // element by element. u: count, a0, b0, y0, operation, b repeats after. f: scale
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer A { float a[]; };
+layout(std430, binding = 1) readonly buffer B { float b[]; };
+layout(std430, binding = 2) writeonly buffer C { float y[]; };
+void main() {
+    uint i = gl_GlobalInvocationID.x + gl_WorkGroupID.y * 256 * 16384;
+    if (i >= p.u[0]) return;
+    uint op = p.u[4], kind = op >> 8, act = op & 255;
+    float v = curve(act, a[p.u[1] + i]) * p.f[0];
+    if (kind != 0) {
+        float o = b[p.u[2] + (p.u[5] != 0 ? i % p.u[5] : i)];
+        v = kind == 1 ? v + o * p.f[1] : v * o;
+    }
+    y[p.u[3] + i] = v;
+}
+
+#elif defined(HALVE)   // inputs of the matrix units, scaled and shortened once. u: rows, n, a0, a step. f: scale
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer A { vec2 a[]; };
+layout(std430, binding = 1) writeonly buffer B { uint y[]; };
+void main() {
+    uint i = gl_GlobalInvocationID.x, row = gl_WorkGroupID.y, n = p.u[1] / 2;
+    if (i < n) y[row * n + i] = packHalf2x16(near(a[(p.u[2] + row * p.u[3]) / 2 + i] * p.f[0]));
+}
+
+#elif defined(BYTES)   // inputs of products as signed bytes, 16 to a scale (mulfew.comp). u: rows, n, a0, a step, and from which
+// uvec4 they lie in half precision, a 32nd of their value (one more, 0: they do not)
+// For each 32: eight words of bytes, then one half's scale, the sums of the two halves, which formats that add a constant to their
+// weights need, and the other half's scale.
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer A { vec4 a[]; };
+layout(std430, binding = 0) readonly buffer AH { uvec4 ah[]; };
+layout(std430, binding = 1) writeonly buffer B { uvec4 y[]; };
+void main() {
+    uint i = gl_GlobalInvocationID.x, row = gl_WorkGroupID.y, n = p.u[1] / 32;
+    if (i >= n) return;
+    uint at = (p.u[2] + row * p.u[3]) / 4 + i * 8, to = (row * n + i) * 3;
+    vec4 v[8];
+    if (p.u[4] != 0) [[unroll]] for (uint j = 0; j < 4; ++j) {
+        uvec4 h = ah[p.u[4] - 1 + (at >> 1) + j];
+        v[2u * j] = 32.0 * vec4(unpackHalf2x16(h.x), unpackHalf2x16(h.y));
+        v[2u * j + 1u] = 32.0 * vec4(unpackHalf2x16(h.z), unpackHalf2x16(h.w));
+    }
+    else [[unroll]] for (uint j = 0; j < 8; ++j) v[j] = a[at + j];
+    vec2 top;
+    [[unroll]] for (uint j = 0; j < 2; ++j) {
+        vec4 m = max(max(abs(v[4u * j]), abs(v[4u * j + 1u])), max(abs(v[4u * j + 2u]), abs(v[4u * j + 3u])));
+        top[j] = max(max(m.x, m.y), max(m.z, m.w));
+        float back = top[j] > 0 ? 1.0 / top[j] : 0.0;
+        y[to + j] = uvec4(packSnorm4x8(v[4u * j] * back), packSnorm4x8(v[4u * j + 1u] * back), packSnorm4x8(v[4u * j + 2u] * back), packSnorm4x8(v[4u * j + 3u] * back));
+    }
+    precise vec4 low = v[0] + v[1] + v[2] + v[3], high = v[4] + v[5] + v[6] + v[7];
+    precise vec2 all = vec2(low.x + low.y + low.z + low.w, high.x + high.y + high.z + high.w);
+    y[to + 2u] = uvec4(floatBitsToUint(top.x / 127.0), floatBitsToUint(all.x), floatBitsToUint(all.y), floatBitsToUint(top.y / 127.0));
+}
+
+#elif defined(COPY)   // strided rows. u: rows, n, a0, a step, y0, y step
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer A { float a[]; };
+layout(std430, binding = 1) writeonly buffer B { float y[]; };
+void main() {
+    uint i = gl_GlobalInvocationID.x, row = gl_WorkGroupID.y;
+    if (i < p.u[1]) y[p.u[4] + row * p.u[5] + i] = a[p.u[2] + row * p.u[3] + i];
+}
+
+#elif defined(TURN)   // split heads, rotate by position, and store per head: [head][position][width]
+// u: tokens, heads, width, first position, first row in the store, rows per head in the store, rotated width, layout. f: magnitude, rows of a ring as bits (0: none)
+layout(local_size_x = 64) in;
+// A GPU's own sine and cosine lose their precision at the large angles of later positions, so they come from the processor.
+layout(std430, binding = 0) readonly buffer A { float x[]; };
+layout(std430, binding = 1) readonly buffer B { vec2 wave[]; };   // cosine and sine of each position and rate
+#if defined(PACKED) || defined(KV8)
+layout(std430, binding = 2) writeonly buffer C { uint y[]; };
+#else
+layout(std430, binding = 2) writeonly buffer C { float y[]; };
+#endif
+float value(uint from, uint i, uint pos) {
+    uint turned = p.u[6];
+    if (i >= turned) return x[from + i];
+    uint half_ = turned / 2;
+    bool pairs = p.u[7] == 0;   // 0: neighbours turn together. 1: the two halves do
+    uint k = pairs ? i >> 1 : i % half_;
+    bool second = pairs ? (i & 1) != 0 : i >= half_;
+    vec2 a = wave[pos * half_ + k];
+    float c = a.x, s = a.y;
+    float first_ = x[from + (pairs ? k * 2 : k)], other = x[from + (pairs ? k * 2 + 1 : k + half_)];
+    return p.f[0] * (second ? other * c + first_ * s : first_ * c - other * s);
+}
+void main() {
+    uint t = gl_WorkGroupID.y, h = gl_WorkGroupID.z, d = p.u[2], ring = floatBitsToUint(p.f[1]);
+    uint from = (t * p.u[1] + h) * d, to = (h * p.u[5] + (ring != 0 ? (p.u[4] + t) % ring : p.u[4] + t)) * d;
+    uint pos = p.u[3] + t;
+#if defined(KV8)   // the whole row in one workgroup, 32 values to an invocation
+    uint row = to / d * KV_WORDS(d);
+    for (uint g = gl_LocalInvocationIndex; g < d >> 5; g += 64) {
+        vec4 v[8];
+        float top = 1e-20;
+        for (uint i = 0; i < 32; ++i) { float a = value(from, g * 32 + i, pos); v[i >> 2][i & 3] = a; top = max(top, abs(a)); }
+        y[row + g] = floatBitsToUint(top);
+        for (uint i = 0; i < 8; ++i) y[row + (d >> 5) + g * 8 + i] = packSnorm4x8(v[i] / top);
+    }
+#elif defined(PACKED)
+    uint i = gl_GlobalInvocationID.x * 2;
+    if (i < d) y[(to + i) >> 1] = packHalf2x16(near(vec2(value(from, i, pos), value(from, i + 1, pos))));
+#else
+    uint i = gl_GlobalInvocationID.x;
+    if (i < d) y[to + i] = value(from, i, pos);
+#endif
+}
+
+#elif defined(SCORE)   // s[head][token][position] = q . k
+// u: tokens, positions, width, rows per stored head, first head, query heads per stored head, first position of the chunk, window. f: scale, rows of a ring as bits (0: none)
+#define TT 4
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer A { vec4 q[]; };
+layout(std430, binding = 1) readonly buffer B { uint k[]; };
+layout(std430, binding = 2) writeonly buffer C { float s[]; };
+void main() {
+    uint at = gl_GlobalInvocationID.x, T = p.u[0], n = p.u[1], d = p.u[2];
+    if (at >= n) return;
+    uint head = p.u[4] + gl_WorkGroupID.z, t0 = gl_WorkGroupID.y * TT, wide = d >> 2;
+    uint key = (head / p.u[5] * p.u[3] + at) * KV_WORDS(d);
+    float sum[TT] = float[TT](0, 0, 0, 0);
+    for (uint i = 0; i < wide; ++i) {
+        vec4 v = KV_READ(k, key, i);
+        for (uint t = 0; t < TT; ++t) if (t0 + t < T) sum[t] += dot(v, q[(head * T + t0 + t) * wide + i]);
+    }
+    uint line = (n + 3) & ~3u, ring = floatBitsToUint(p.f[1]), last = p.u[6] + T - 1;
+    // In a ring, a row holds the newest position that maps to it.
+    uint pos = ring != 0 && last >= ring ? last - (last - at) % ring : at;
+    for (uint t = 0; t < TT; ++t) {
+        if (t0 + t >= T) break;
+        uint now = p.u[6] + t0 + t;
+        bool seen = pos <= now && (p.u[7] == 0 || pos + p.u[7] > now);
+        s[(gl_WorkGroupID.z * T + t0 + t) * line + at] = seen ? sum[t] * p.f[0] : -1e30;
+    }
+}
+
+#elif defined(SCORE1)   // one token: s[head][cell] = q . k. An invocation reads one stored key, once, for all the query heads that share it
+// u: cells, width, rows per stored head, query heads per stored head, position of the token, window, heads a workgroup (at most 32).
+// f: scale, rows of a ring as bits (0: none), then of a small window of tokens how many there are and which one this is, as bits.
+// Dispatched over cells, the heads of a stored head, stored heads. SPLIT: eight lanes share a key, for cards with lanes to spare.
+// LIST: the i-th cell taken is cell[i] of the store.
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer A { vec4 q[]; };   // [head][width]
+layout(std430, binding = 1) readonly buffer B { uint k[]; };
+layout(std430, binding = 2) writeonly buffer C { float s[]; };
+#ifdef LIST
+layout(std430, binding = 3) readonly buffer D { uint cell[]; };
+#endif
+vec4 sum[8];
+// The numbers of one key from number `skip` on and then those before it, against heads first .. first + count - 1.
+void walk(uint key, uint skip, uint first, uint count, uint wide, uint d) {
+    float unit = 0;
+    uint T = max(1u, floatBitsToUint(p.f[2])), t = floatBitsToUint(p.f[3]);
+#ifdef SPLIT
+    uint lane = gl_SubgroupInvocationID & 7, start = lane * (wide >> 3), end = start + (wide >> 3);
+#else
+    uint start = 0, end = wide;
+#endif
+    for (uint step_ = start; step_ < end; ++step_) {
+        uint i = step_ + skip < wide ? step_ + skip : step_ + skip - wide;
+#ifdef KV8
+        if (step_ == start || (i & 7) == 0) unit = uintBitsToFloat(k[key + (i >> 3)]);
+        vec4 v = unit * unpackSnorm4x8(k[key + (d >> 5) + i]);
+#else
+        vec4 v = KV_READ(k, key, i);
+#endif
+        [[unroll]] for (uint b = 0; b < 8; ++b) {
+            if (b * 4 >= count) break;
+            uint h = first + b * 4, most = first + count - 1;
+            uvec4 at = (min(uvec4(h, h + 1, h + 2, h + 3), uvec4(most)) * T + t) * wide + i;
+            sum[b] += vec4(dot(v, q[at.x]), dot(v, q[at.y]), dot(v, q[at.z]), dot(v, q[at.w]));
+        }
+    }
+}
+void main() {
+    uint n = p.u[0], d = p.u[1], group = p.u[3];
+#ifdef SPLIT
+    uint at = gl_WorkGroupID.x * 8 + (gl_SubgroupID * gl_SubgroupSize + gl_SubgroupInvocationID) / 8;
+#else
+    uint at = gl_GlobalInvocationID.x;
+#endif
+    if (at >= n) return;
+    uint first = gl_WorkGroupID.z * group + gl_WorkGroupID.y * p.u[6], count = min(p.u[6], group - gl_WorkGroupID.y * p.u[6]), wide = d >> 2;
+#ifdef LIST
+    uint from = cell[at];
+#else
+    uint from = at;
+#endif
+    uint key = (gl_WorkGroupID.z * p.u[2] + from) * KV_WORDS(d);
+    [[unroll]] for (uint b = 0; b < 8; ++b) sum[b] = vec4(0);
+    // Keys a multiple of 512 bytes apart fight for the same places in the cache, so neighbours start at different numbers. Other
+    // keys are read in step, which lets the invocations share what they read of the queries.
+    if ((KV_WORDS(d) & 127) == 0) walk(key, ((at / max(1u, 1024 / KV_WORDS(d))) * 8) % wide, first, count, wide, d);
+    else walk(key, 0, first, count, wide, d);
+#ifdef SPLIT
+    [[unroll]] for (uint b = 0; b < 8; ++b) if (b * 4 < count) sum[b] = subgroupClusteredAdd(sum[b], 8);
+    if ((gl_SubgroupInvocationID & 7) != 0) return;
+#endif
+    uint line = (n + 3) & ~3u, ring = floatBitsToUint(p.f[1]), now = p.u[4];
+    uint pos = ring != 0 && now >= ring ? now - (now - from) % ring : from;
+    bool seen = pos <= now && (p.u[5] == 0 || pos + p.u[5] > now);
+    for (uint t = 0; t < count; ++t) s[(first + t) * line + at] = seen ? sum[t >> 2][t & 3] * p.f[0] : -1e30;
+}
+
+#elif defined(SOFT)   // softmax of each row in place. u: rows, n
+layout(local_size_x = WIDTH) in;
+layout(std430, binding = 0) buffer A { float s[]; };
+shared float part[WIDTH];
+shared float total;
+void gather(bool largest) {
+    if (gl_LocalInvocationIndex != 0) return;
+    float t = part[0];
+    for (uint i = 1; i < gl_NumSubgroups; ++i) t = largest ? max(t, part[i]) : t + part[i];
+    total = t;
+}
+void main() {
+    uint row = gl_WorkGroupID.x + gl_WorkGroupID.y * 1024, n = p.u[1], from = row * ((n + 3) & ~3u), me = gl_LocalInvocationIndex;
+    if (row >= p.u[0]) return;
+    float top = -1e30;
+    for (uint i = me; i < n; i += WIDTH) top = max(top, s[from + i]);
+    top = subgroupMax(top);
+    if (subgroupElect()) part[gl_SubgroupID] = top;
+    barrier(); gather(true); barrier();
+    top = total;
+    float sum = 0;
+    for (uint i = me; i < n; i += WIDTH) { float e = exp(s[from + i] - top); s[from + i] = e; sum += e; }
+    sum = subgroupAdd(sum);
+    if (subgroupElect()) part[gl_SubgroupID] = sum;
+    barrier(); gather(false); barrier();
+    float scale = 1.0 / total;
+    for (uint i = me; i < n; i += WIDTH) s[from + i] *= scale;
+}
+
+#elif defined(BLEND)   // o[token][head * width] = sum of s[head][token][position] * v
+// u: tokens, positions, width, rows per stored head, first head, query heads per stored head, all query heads
+#define TT 4
+#define PART 4
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer A { float s[]; };
+layout(std430, binding = 1) readonly buffer B { uint v[]; };
+layout(std430, binding = 2) writeonly buffer C { vec4 o[]; };
+shared vec4 part[64][TT * PART];
+void main() {
+    uint T = p.u[0], n = p.u[1], d = p.u[2], me = gl_LocalInvocationIndex;
+    uint head = p.u[4] + gl_WorkGroupID.z, t0 = gl_WorkGroupID.y * TT, c0 = gl_WorkGroupID.x * PART, line = (n + 3) & ~3u;
+    uint store = head / p.u[5] * p.u[3];
+    vec4 acc[TT * PART];
+    for (uint i = 0; i < TT * PART; ++i) acc[i] = vec4(0);
+    for (uint at = me; at < n; at += 64) {
+        float a[TT];
+        for (uint t = 0; t < TT; ++t) a[t] = t0 + t < T ? s[(gl_WorkGroupID.z * T + t0 + t) * line + at] : 0;
+        if (a[0] == 0 && a[1] == 0 && a[2] == 0 && a[3] == 0) continue;
+        uint from = (store + at) * KV_WORDS(d);
+        for (uint c = 0; c < PART; ++c) {
+            if (c0 + c >= d >> 2) break;
+            vec4 w = KV_READ(v, from, c0 + c);
+            for (uint t = 0; t < TT; ++t) acc[t * PART + c] += a[t] * w;
+        }
+    }
+    for (uint i = 0; i < TT * PART; ++i) { vec4 t = subgroupAdd(acc[i]); if (subgroupElect()) part[gl_SubgroupID][i] = t; }
+    barrier();
+    if (me >= TT * PART) return;
+    uint t = t0 + me / PART, c = c0 + me % PART;
+    if (t >= T || c >= d >> 2) return;
+    vec4 total = vec4(0);
+    for (uint i = 0; i < gl_NumSubgroups; ++i) total += part[i][me];
+    o[(t * p.u[6] + head) * (d >> 2) + c] = total;
+}
+
+#elif defined(BLEND1)   // one token: o[head][width] = sum of s[head][cell] * v[cell]
+// A workgroup takes a run of cells and `cols` groups of four columns, so what it reads lies close together and stays in the cache
+// while it goes through the query heads four at a time. It writes the sums of its run, which ADDRUNS adds; with one run, the answer.
+// u: cells, width, rows per stored head, query heads per stored head, cells a run, runs, cols (8 or 16), heads a workgroup
+// Dispatched over columns and within them the heads of a stored head, runs, stored heads. LIST: the i-th cell taken is cell[i] of the store.
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer A { float s[]; };
+layout(std430, binding = 1) readonly buffer B { uint v[]; };
+layout(std430, binding = 2) writeonly buffer C { vec4 o[]; };
+#ifdef LIST
+layout(std430, binding = 3) readonly buffer D { uint cell[]; };
+#endif
+shared vec4 part[64][4];
+void main() {
+    uint n = p.u[0], d = p.u[1], group = p.u[3], runs = p.u[5], cols = p.u[6], parts = 64 / cols;
+    uint me = gl_LocalInvocationIndex, run = gl_WorkGroupID.y, head = gl_WorkGroupID.z * group;
+    uint wide = d >> 2, across = (wide + cols - 1) / cols, c = gl_WorkGroupID.x % across * cols + me % cols;
+    uint low = gl_WorkGroupID.x / across * p.u[7], high = min(group, low + p.u[7]);
+    uint line = (n + 3) & ~3u;
+    uint from = run * p.u[4], to = c < wide ? min(n, from + p.u[4]) : 0, store = gl_WorkGroupID.z * p.u[2];
+    for (uint h = low; h < high; h += 4) {
+        uvec4 row = (head + min(uvec4(h, h + 1, h + 2, h + 3), uvec4(group - 1))) * line;
+        bvec4 there = lessThan(uvec4(h, h + 1, h + 2, h + 3), uvec4(group));
+        vec4 acc0 = vec4(0), acc1 = vec4(0), acc2 = vec4(0), acc3 = vec4(0);
+        for (uint at = from + me / cols; at < to; at += parts) {
+            vec4 a = mix(vec4(0), vec4(s[row.x + at], s[row.y + at], s[row.z + at], s[row.w + at]), there);
+            if (a == vec4(0)) continue;
+#ifdef LIST
+            uint key = (store + cell[at]) * KV_WORDS(d);
+#else
+            uint key = (store + at) * KV_WORDS(d);
+#endif
+            vec4 w = KV_READ(v, key, c);
+            acc0 += a.x * w; acc1 += a.y * w; acc2 += a.z * w; acc3 += a.w * w;
+        }
+        part[me][0] = acc0; part[me][1] = acc1; part[me][2] = acc2; part[me][3] = acc3;
+        barrier();
+        if (me < cols && c < wide) for (uint t = 0; t < 4 && h + t < group; ++t) {
+            vec4 total = vec4(0);
+            for (uint i = 0; i < parts; ++i) total += part[me + i * cols][t];
+            o[((head + h + t) * wide + c) * runs + run] = total;
+        }
+        barrier();
+    }
+}
+
+#elif defined(ADDRUNS)   // o[i] = the sum of a[i * runs + r] over the runs. u: outputs, runs
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer A { vec4 a[]; };
+#ifdef GATE   // and times the sigmoid of the gate, as MIX2 does it
+layout(std430, binding = 1) readonly buffer B { vec4 gate[]; };
+#endif
+layout(std430, binding = 2) writeonly buffer C { vec4 o[]; };
+void main() {
+    uint i = gl_GlobalInvocationID.x, runs = p.u[1];
+    if (i >= p.u[0]) return;
+    vec4 total = vec4(0);
+    for (uint r = 0; r < runs; ++r) total += a[i * runs + r];
+#ifdef GATE
+    for (uint k = 0; k < 4; ++k) total[k] = curve(4u, gate[i][k]) * total[k];
+#endif
+    o[i] = total;
+}
+
+#elif defined(CHUNK)   // one token's attention, blend and all, a run of 64 cells a workgroup: the cells' scores against the query heads of
+// a stored head, each head's shares within the run, and the stored values blended by them. JOINCHUNKS puts the runs together.
+// u: cells, width of a key and of a value, rows per stored head, query heads per stored head (at most 8), position of the token,
+// window, tokens of a small window and which one this is. f: scale, rows of a ring as bits (0: none). Dispatched over runs, stored heads.
+// o: [run][stored head][query head][width / 4 + 1]: the blend, then the run's largest score and the sum of its shares.
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer A { vec4 q[]; };
+layout(std430, binding = 1) readonly buffer B { uint k[]; };
+layout(std430, binding = 2) writeonly buffer C { vec4 o[]; };
+layout(std430, binding = 3) readonly buffer D { uint v[]; };
+#ifdef LIST
+layout(std430, binding = 4) readonly buffer E { uint cell[]; };
+#endif
+shared vec4 query[8][64];
+shared float score[8][64], share[8][64];
+// A lane asks for all 16 of its reads of the keys (a cell and a group of four numbers each) before it uses the first, and later for its
+// 16 values the same way: one read waited for at a time took half as long again. A read past the last cell or column is of the first
+// and is left out of the sums.
+void main() {
+    uint n = p.u[0], d = p.u[1], group = p.u[3], wide = d >> 2, T = p.u[6], t = p.u[7];
+    uint S = gl_SubgroupSize, me = gl_SubgroupID * S + gl_SubgroupInvocationID, mine = gl_SubgroupInvocationID;
+    uint kvh = gl_WorkGroupID.y, c0 = gl_WorkGroupID.x * 64, one = wide + 1;
+    uint base = (gl_WorkGroupID.x * gl_NumWorkGroups.y + kvh) * group * one, keys = kvh * p.u[2];
+    vec4 key[16];
+    [[unroll]] for (uint j = 0; j < 16; ++j) {
+        uint at = c0 + gl_SubgroupID + j * S / 64 * gl_NumSubgroups, i = (mine + j * S) % 64;
+        bool there = at < n && i < wide;
+#ifdef LIST
+        uint from = there ? cell[at] : 0;
+#else
+        uint from = there ? at : 0;
+#endif
+        key[j] = KV_READ(k, (keys + from) * KV_WORDS(d), there ? i : 0);
+    }
+    uint col = me >> 2;   // four lanes a column of the values, each a quarter of the run's cells
+    vec4 value[16];
+    for (uint i = me; i < 8 * wide; i += 256) query[i / wide][i % wide] = q[((kvh * group + min(i / wide, group - 1)) * T + t) * wide + i % wide];
+    barrier();
+    uint ring = floatBitsToUint(p.f[1]), now = p.u[4];
+    vec4 low = vec4(0), high = vec4(0);
+    [[unroll]] for (uint j = 0; j < 16; ++j) {
+        uint c = gl_SubgroupID + j * S / 64 * gl_NumSubgroups, i = (mine + j * S) % 64, at = c0 + c;
+        if (i < wide) {
+            vec4 w = key[j];
+            low += vec4(dot(w, query[0][i]), dot(w, query[1][i]), dot(w, query[2][i]), dot(w, query[3][i]));
+            high += vec4(dot(w, query[4][i]), dot(w, query[5][i]), dot(w, query[6][i]), dot(w, query[7][i]));
+        }
+        if ((j + 1) * S % 64 != 0) continue;   // the cell's last read
+        low = subgroupAdd(low);
+        high = subgroupAdd(high);
+        if (mine < 8) {
+            float s = -1e30;
+            if (at < n) {
+#ifdef LIST
+                uint from = cell[at];
+#else
+                uint from = at;
+#endif
+                uint pos = ring != 0 && now >= ring ? now - (now - from) % ring : from;
+                if (pos <= now && (p.u[5] == 0 || pos + p.u[5] > now)) s = (mine < 4 ? low[mine] : high[mine - 4]) * p.f[0];
+            }
+            score[mine][c] = s;
+        }
+        low = vec4(0);
+        high = vec4(0);
+    }
+    barrier();
+    for (uint h = gl_SubgroupID; h < 8; h += gl_NumSubgroups) {
+        float top = -1e30, sum = 0;
+        for (uint c = mine; c < 64; c += S) top = max(top, score[h][c]);
+        top = subgroupMax(top);
+        for (uint c = mine; c < 64; c += S) {
+            float e = score[h][c] > -1e29 ? exp(score[h][c] - top) : 0;
+            share[h][c] = e;
+            sum += e;
+        }
+        sum = subgroupAdd(sum);
+        if (subgroupElect() && h < group) o[base + h * one + wide] = vec4(top, sum, 0, 0);
+    }
+    barrier();
+    [[unroll]] for (uint j = 0; j < 16; ++j) {
+        uint at = c0 + (me & 3) + j * 4;
+        bool there = at < n && col < wide;
+#ifdef LIST
+        uint from = there ? cell[at] : 0;
+#else
+        uint from = there ? at : 0;
+#endif
+        value[j] = KV_READ(v, (keys + from) * KV_WORDS(d), there ? col : 0);
+    }
+    if (col >= wide) return;
+    vec4 acc[8];
+    [[unroll]] for (uint h = 0; h < 8; ++h) acc[h] = vec4(0);
+    [[unroll]] for (uint j = 0; j < 16; ++j) {
+        uint c = (me & 3) + j * 4;
+        [[unroll]] for (uint h = 0; h < 8; ++h) acc[h] += share[h][c] * value[j];
+    }
+    [[unroll]] for (uint h = 0; h < 8; ++h) acc[h] = subgroupClusteredAdd(acc[h], 4);
+    if ((me & 3) == 0) [[unroll]] for (uint h = 0; h < 8; ++h) if (h < group) o[base + h * one + col] = acc[h];
+}
+
+#elif defined(JOINCHUNKS)   // o[head][width / 4] = the runs' blends, each by its shares' part of the whole, times the sigmoid of the
+// gate where there is one. u: heads, width / 4, runs, stored heads, where the token's gate starts, whether there is one
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer A { vec4 a[]; };
+layout(std430, binding = 1) readonly buffer B { vec4 gate[]; };
+layout(std430, binding = 2) writeonly buffer C { vec4 o[]; };
+void main() {
+    uint i = gl_GlobalInvocationID.x, heads = p.u[0], wide = p.u[1], runs = p.u[2];
+    if (i >= heads * wide) return;
+    uint head = i / wide, one = wide + 1, group = heads / p.u[3];
+    uint at = (head / group * group + head % group) * one, step = heads * one;
+    float top = -1e30, sum = 0;
+    for (uint r = 0; r < runs; ++r) top = max(top, a[r * step + at + wide].x);
+    vec4 total = vec4(0);
+    for (uint r = 0; r < runs; ++r) {
+        vec2 m = a[r * step + at + wide].xy;
+        float share = m.y > 0 ? exp(m.x - top) : 0;
+        total += share * a[r * step + at + i % wide];
+        sum += share * m.y;
+    }
+    total /= sum;
+    if (p.u[5] != 0) for (uint k = 0; k < 4; ++k) total[k] = curve(4u, gate[p.u[4] + i][k]) * total[k];
+    o[i] = total;
+}
+
+#elif defined(CELLS)   // the cells a token takes, in rising order: of each finished block all, some or none (CHOOSE), then the
+// unfinished block. u: finished blocks, words a block, cells of the unfinished block, first score, the token within its window
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer A { float score[]; };
+layout(std430, binding = 1) readonly buffer B { uvec4 pick[]; };
+layout(std430, binding = 2) writeonly buffer C { uint cell[]; };
+shared uint held[64];
+uint taken(uint j, uvec4 k) {   // how many cells of block j
+    uint mine = floatBitsToUint(score[p.u[3] + j]) & 0x7fffffffu;
+    return mine > k.x || (mine == k.x && j < k.y) ? p.u[1] : j == k.y ? k.z : 0;
+}
+void main() {
+    uint me = gl_LocalInvocationIndex, full = p.u[0], b = p.u[1], each = (full + 63) / 64;
+    uint from = min(full, me * each), to = min(full, from + each), count = 0;
+    uvec4 k = pick[p.u[4]];
+    for (uint j = from; j < to; ++j) count += taken(j, k);
+    held[me] = count;
+    barrier();
+    uint at = 0, all_ = 0;
+    for (uint i = 0; i < 64; ++i) { if (i < me) at += held[i]; all_ += held[i]; }
+    for (uint j = from; j < to; ++j)
+        for (uint c = 0, some = taken(j, k); c < some; ++c) cell[at++] = j * b + c;
+    if (me < p.u[2]) cell[all_ + me] = full * b + me;
+}
+
+#elif defined(CONV)   // each channel mixed over its last few tokens, then SiLU. u: tokens, channels, taps, bias?
+// x starts with the taps - 1 rows before the first token.
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer A { float x[]; };
+layout(std430, binding = 1) readonly buffer B { float tap[]; };
+layout(std430, binding = 2) writeonly buffer C { float y[]; };
+layout(std430, binding = 3) readonly buffer D { float bias[]; };
+void main() {
+    uint c = gl_GlobalInvocationID.x, t = gl_WorkGroupID.y, n = p.u[1], taps = p.u[2];
+    if (c >= n) return;
+    float s = p.u[3] != 0 ? bias[c] : 0;
+    for (uint i = 0; i < taps; ++i) s += x[(t + i) * n + c] * tap[c * taps + i];
+    y[t * n + c] = s / (1.0 + exp(-clamp(s, -80.0, 80.0)));
+}
+
+#elif defined(CONVKEYS)   // CONV for Qwen4's kind of recurrence, in one pass with what follows it: the channels that are keys and
+// queries come out as unit vectors, and the last word leaves the inputs the next step begins with. A workgroup takes 128 channels of a
+// word. u: tokens, channels, taps, bias?, channels of keys and queries, leave the whole window's inputs too?. f: eps, scale
+layout(local_size_x = WIDTH) in;
+layout(std430, binding = 0) readonly buffer A { float x[]; };
+layout(std430, binding = 1) readonly buffer B { float tap[]; };
+layout(std430, binding = 2) writeonly buffer C { float y[]; };
+layout(std430, binding = 3) readonly buffer D { float bias[]; };
+layout(std430, binding = 4) writeonly buffer E { float before[]; };
+layout(std430, binding = 5) writeonly buffer F { float tail[]; };   // the rows before the window and the window's
+shared float part[WIDTH];
+shared float total;
+void main() {
+    uint me = gl_LocalInvocationIndex, c = gl_WorkGroupID.x * WIDTH + me, t = gl_WorkGroupID.y, T = p.u[0], n = p.u[1], taps = p.u[2];
+    bool there = c < n, unit = gl_WorkGroupID.x * WIDTH < p.u[4];
+    float s = 0;
+    if (there) {
+        s = p.u[3] != 0 ? bias[c] : 0;
+        float seen[4], by[4];   // the first four asked for together: each wait for memory costs as much as the rest
+        [[unroll]] for (uint i = 0; i < 4; ++i) if (i < taps) { seen[i] = x[(t + i) * n + c]; by[i] = tap[c * taps + i]; }
+        [[unroll]] for (uint i = 0; i < 4; ++i) if (i < taps) s += seen[i] * by[i];
+        for (uint i = 4; i < taps; ++i) s += x[(t + i) * n + c] * tap[c * taps + i];
+        [[unroll]] for (uint i = 0; i < 4; ++i) if (i < taps) {
+            float v = seen[i];
+            if (i != 0 && t == T - 1) before[(i - 1) * n + c] = v;
+            if (p.u[5] != 0 && (i == 0 || t == T - 1)) tail[(t + i) * n + c] = v;
+        }
+        for (uint i = 4; i < taps; ++i) {
+            float v = x[(t + i) * n + c];
+            if (t == T - 1) before[(i - 1) * n + c] = v;
+            if (p.u[5] != 0 && t == T - 1) tail[(t + i) * n + c] = v;
+        }
+        s /= 1.0 + exp(-clamp(s, -80.0, 80.0));
+    }
+    if (unit) {
+        float squares = subgroupAdd(s * s);
+        if (subgroupElect()) part[gl_SubgroupID] = squares;
+        barrier();
+        if (me == 0) { float all = 0; for (uint i = 0; i < gl_NumSubgroups; ++i) all += part[i]; total = all / float(WIDTH); }
+        barrier();
+        s *= inversesqrt(total + p.f[0]) * p.f[1];
+    }
+    if (there) y[t * n + c] = s;
+}
+
+#elif defined(MAMBA)
+// Recurrent layers. A head's state is a square of which every column evolves by itself, so an invocation takes one column
+// through all the tokens of the chunk. Its state stays in registers. Qwen4's kind is in recur.comp.
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer A { vec4 a[]; };
+layout(std430, binding = 1) readonly buffer B { float b[]; };
+layout(std430, binding = 2) writeonly buffer C { float y[]; };
+layout(std430, binding = 3) readonly buffer D { float fixed_[]; };
+layout(std430, binding = 4) buffer E { vec4 state[]; };
+layout(std430, binding = 5) readonly buffer F { float in_[]; };
+float soft(float v) { return v > 20.0 ? v : log(1.0 + exp(v)); }
+void main() {
+    uint col = gl_GlobalInvocationID.x, head = gl_WorkGroupID.y, T = p.u[0], heads = p.u[1], groups = p.u[2], width = p.u[3], deep = p.u[4] >> 2;
+    if (col >= width) return;
+    uint at = (head * width + col) * deep;
+    uint g = head / (heads / groups);    // neighbouring heads share them
+    vec4 s[32];
+    for (uint i = 0; i < deep; ++i) s[i] = state[at + i];
+    for (uint t = 0; t < T; ++t) {
+        // a: values, then what to take, then what to say, u[5] apart. in_: step size at u[6], u[7] apart. fixed_: offset, rate, pass
+        uint from = t * (p.u[5] >> 2), B_ = from + (heads * width >> 2) + g * deep, C_ = B_ + groups * deep;
+        float dt = soft(in_[t * p.u[7] + p.u[6] + head] + fixed_[head]), keep = exp(dt * fixed_[heads + head]);
+        uint cell = head * width + col;
+        float v = a[from + (cell >> 2)][cell & 3], said = 0;
+        for (uint i = 0; i < deep; ++i) { s[i] = s[i] * keep + a[B_ + i] * (v * dt); said += dot(s[i], a[C_ + i]); }
+        y[(t * heads + head) * width + col] = said + v * fixed_[2 * heads + head];
+    }
+    for (uint i = 0; i < deep; ++i) state[at + i] = s[i];
+}
+
+#elif defined(PICK)   // the experts of each token. u: tokens, experts, used, sigmoid?, bias?, normalise?. f: scale
+// A workgroup a token. Each lane keeps its own few experts and a round needs one meeting of the lanes: one lane sorting them all
+// by itself was among the slowest programs of a word. Of equal experts the lower index wins.
+layout(local_size_x = 128) in;
+layout(std430, binding = 0) readonly buffer A { float g[]; };
+layout(std430, binding = 1) readonly buffer B { float bias[]; };
+layout(std430, binding = 2) writeonly buffer C { uint ids[]; };
+layout(std430, binding = 3) writeonly buffer D { float share[]; };
+shared vec2 part[32];   // by subgroup
+shared uint where[32];
+void main() {
+    uint t = gl_WorkGroupID.x, E = p.u[1], K = p.u[2], me = gl_LocalInvocationIndex;
+    float v[4], left[4], most = -1e30, sum = 0;
+    [[unroll]] for (uint j = 0; j < 4; ++j) { uint i = me + j * 128; v[j] = i < E ? g[t * E + i] : -1e30; most = max(most, v[j]); }
+    most = subgroupMax(most);
+    if (subgroupElect()) part[gl_SubgroupID].x = most;
+    barrier();
+    float top = -1e30;
+    for (uint s = 0; s < gl_NumSubgroups; ++s) top = max(top, part[s].x);
+    [[unroll]] for (uint j = 0; j < 4; ++j) { v[j] = me + j * 128 < E ? p.u[3] != 0 ? 1.0 / (1.0 + exp(-v[j])) : exp(v[j] - top) : 0.0; sum += v[j]; }
+    sum = subgroupAdd(sum);
+    barrier();
+    if (subgroupElect()) part[gl_SubgroupID].y = sum;
+    barrier();
+    float total = 0;
+    for (uint s = 0; s < gl_NumSubgroups; ++s) total += part[s].y;
+    if (p.u[3] != 0) total = 1;
+    [[unroll]] for (uint j = 0; j < 4; ++j) { uint i = me + j * 128; v[j] /= total; left[j] = i < E ? v[j] + (p.u[4] != 0 ? bias[i] : 0.0) : -1e30; }
+    float kept = 0, take[16];
+    uint pick[16];
+    for (uint k = 0; k < K; ++k) {
+        float best = -1e30, value = 0;
+        uint at = 0xffffffffu, mine = 0;
+        [[unroll]] for (uint j = 0; j < 4; ++j) if (left[j] > best) { best = left[j]; at = me + j * 128; value = v[j]; mine = j; }
+        float m = subgroupMax(best);
+        uint first = subgroupMin(best == m ? at : 0xffffffffu);
+        float of = subgroupAdd(at == first && best == m ? value : 0.0);   // the winner's weight
+        barrier();
+        if (subgroupElect()) { part[gl_SubgroupID] = vec2(m, of); where[gl_SubgroupID] = first; }
+        barrier();
+        float all_ = -1e30;
+        uint which = 0;
+        float theirs = 0;
+        for (uint s = 0; s < gl_NumSubgroups; ++s)
+            if (part[s].x > all_ || (part[s].x == all_ && where[s] < which)) { all_ = part[s].x; which = where[s]; theirs = part[s].y; }
+        pick[k] = which;
+        take[k] = theirs;
+        kept += theirs;
+        if (at == which && best == all_) left[mine] = -1e30;
+    }
+    if (me == 0) for (uint k = 0; k < K; ++k) {
+        ids[t * K + k] = pick[k];
+        share[t * K + k] = take[k] * p.f[0] / (p.u[5] != 0 ? max(kept, 1e-12) : 1.0);
+    }
+}
+
+#elif defined(PICKAT)   // PICK without rounds, for up to 256 experts of which at most 8 are used. The same u and f; no bias, and the shares are made one or are sigmoids,
+// so that the order of the scores is that of the shares. The workgroup is one subgroup of PICKAT lanes. The K-th highest of the lanes' own best is a bar that none of
+// the best K falls below; the few scores that reach it are listed, and each counts how many go before it. Of equal experts the lower index wins.
+layout(local_size_x = PICKAT) in;
+layout(std430, binding = 0) readonly buffer A { float g[]; };
+layout(std430, binding = 2) writeonly buffer C { uint ids[]; };
+layout(std430, binding = 3) writeonly buffer D { float share[]; };
+const uint N = 256 / PICKAT;   // scores a lane reads
+shared float high[PICKAT], reach[256];
+shared uint whose[256];
+void main() {
+    uint t = gl_WorkGroupID.x, E = p.u[1], K = p.u[2], me = gl_LocalInvocationIndex;
+    float v[N], best = -1e30;
+    [[unroll]] for (uint j = 0; j < N; ++j) { uint i = me + j * PICKAT; v[j] = i < E ? g[t * E + i] : -1e30; }
+    [[unroll]] for (uint j = 0; j < N; ++j) best = max(best, v[j]);
+    high[me] = best;
+    barrier();
+    uint above = 0;
+    [[unroll]] for (uint i = 0; i < PICKAT; ++i) above += uint(high[i] > best || (high[i] == best && i < me));
+    float bar = subgroupMax(above == K - 1 ? best : -1e30), top = subgroupMax(best);
+    uint mine = 0;
+    [[unroll]] for (uint j = 0; j < N; ++j) mine += uint(v[j] >= bar);
+    uint at = subgroupExclusiveAdd(mine), n = subgroupAdd(mine);
+    [[unroll]] for (uint j = 0; j < N; ++j) if (v[j] >= bar) { reach[at] = v[j]; whose[at] = me + j * PICKAT; ++at; }
+    barrier();
+    float kept = 0, part[8];
+    uint rank[8], held = 0;
+    for (uint i = me; i < n; i += PICKAT) {
+        float s = reach[i];
+        uint k = whose[i], before = 0;
+        for (uint q = 0; q < n; ++q) before += uint(reach[q] > s || (reach[q] == s && whose[q] < k));
+        if (before < K) {
+            float w = p.u[3] != 0 ? 1.0 / (1.0 + exp(-s)) : exp(s - top);
+            ids[t * K + before] = k;
+            kept += w;
+            part[held] = w; rank[held] = before; ++held;
+        }
+    }
+    kept = subgroupAdd(kept);
+    for (uint h = 0; h < held; ++h) share[t * K + rank[h]] = part[h] * p.f[0] / (p.u[5] != 0 ? max(kept, 1e-12) : 1.0);
+}
+
+#elif defined(PLACE)   // where each chosen expert lies. u: chosen. A table entry: its slot on the card, or with the top bit its slot
+// in system memory. Written for each place: the slot there, or all ones for an expert of the other.
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer A { uint ids[]; };
+layout(std430, binding = 1) readonly buffer B { uint entry[]; };
+layout(std430, binding = 2) writeonly buffer C { uint first[]; };
+layout(std430, binding = 3) writeonly buffer D { uint second[]; };
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.u[0]) return;
+    uint e = entry[ids[i]];
+    first[i] = e < 0x80000000u ? e : 0xffffffffu;
+    second[i] = e < 0x80000000u ? 0xffffffffu : e & 0x7fffffffu;
+}
+#elif defined(MERGE)   // y[token] = sum over its experts of share * x. u: tokens, used, n
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer A { float x[]; };
+layout(std430, binding = 1) readonly buffer B { float share[]; };
+layout(std430, binding = 2) writeonly buffer C { float y[]; };
+void main() {
+    uint i = gl_GlobalInvocationID.x, t = gl_WorkGroupID.y, K = p.u[1], n = p.u[2];
+    if (i >= n) return;
+    float s = 0;
+    for (uint k = 0; k < K; ++k) s += share[t * K + k] * x[(t * K + k) * n + i];
+    y[t * n + i] = s;
+}
+#elif defined(GATHER)   // what a part reads of several streams: their mean, each gated. u: tokens, width, streams
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer A { float x[]; };
+layout(std430, binding = 1) readonly buffer B { float gate[]; };
+layout(std430, binding = 2) writeonly buffer C { float y[]; };
+void main() {
+    uint i = gl_GlobalInvocationID.x, t = gl_WorkGroupID.y, n = p.u[1], C = p.u[2];
+    if (i >= n) return;
+    float s = 0;
+    for (uint c = 0; c < C; ++c) { uint at = (t * C + c) * n + i; s += x[at] / (1.0 + exp(-clamp(gate[at], -80.0, 80.0))); }
+    y[t * n + i] = s / float(C);
+}
+
+#elif defined(ADDGATED)   // y[token][stream] += a * sigmoid(s[token][stream] * b) * h[token]. u: tokens, width, streams. f: a, b
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer A { float y[]; };
+layout(std430, binding = 1) readonly buffer B { float s[]; };
+layout(std430, binding = 2) readonly buffer C { float h[]; };
+void main() {
+    uint i = gl_GlobalInvocationID.x, t = gl_WorkGroupID.y, row = t * p.u[2] + gl_WorkGroupID.z, n = p.u[1];
+    if (i >= n) return;
+    y[row * n + i] += p.f[0] / (1.0 + exp(-clamp(s[row] * p.f[1], -80.0, 80.0))) * h[t * n + i];
+}
+
+#elif defined(TABLEGATE)   // the word table's value for every stream, by how well its key fits that stream. u: rows, width, streams
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer A { float key[]; };
+layout(std430, binding = 1) readonly buffer B { float query[]; };
+layout(std430, binding = 2) readonly buffer C { float value[]; };
+layout(std430, binding = 3) writeonly buffer D { float y[]; };
+shared float part[64];
+shared float total;
+void main() {
+    uint row = gl_WorkGroupID.x + gl_WorkGroupID.y * 1024, me = gl_LocalInvocationIndex, n = p.u[1];
+    if (row >= p.u[0]) return;
+    float s = 0;
+    for (uint i = me; i < n; i += 64) s += key[row * n + i] * query[row * n + i];
+    s = subgroupAdd(s);
+    if (subgroupElect()) part[gl_SubgroupID] = s;
+    barrier();
+    if (me == 0) { float t = 0; for (uint i = 0; i < gl_NumSubgroups; ++i) t += part[i]; total = t * inversesqrt(float(n)); }
+    barrier();
+    float bent = sign(total) * sqrt(max(abs(total), 1e-6)), gate = 1.0 / (1.0 + exp(-clamp(bent, -80.0, 80.0)));
+    for (uint i = me; i < n; i += 64) y[row * n + i] = value[row / p.u[2] * n + i] * gate;
+}
+
+#elif defined(TABLEADD)   // state += gated value + SiLU of each number mixed over some earlier words. u: width, taps, words apart
+// z starts with the (taps - 1) * apart rows before the first token.
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer A { float z[]; };
+layout(std430, binding = 1) readonly buffer B { float tap[]; };
+layout(std430, binding = 2) buffer C { float x[]; };
+layout(std430, binding = 3) readonly buffer D { float g[]; };
+void main() {
+    uint c = gl_GlobalInvocationID.x, t = gl_WorkGroupID.y, n = p.u[0], taps = p.u[1];
+    if (c >= n) return;
+    float s = 0;
+    for (uint k = 0; k < taps; ++k) s += z[(t + k * p.u[2]) * n + c] * tap[c * taps + k];
+    x[t * n + c] += g[t * n + c] + s / (1.0 + exp(-clamp(s, -80.0, 80.0)));
+}
+
+#elif defined(BLOCKKEYS)   // the key of each block of words: the mean of theirs, normalised and rotated by its first word's place
+// u: blocks, width, words a block, first block, rotated width, layout. f: eps
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer A { float x[]; };   // the keys of the words, from the first block's first
+layout(std430, binding = 1) readonly buffer B { float weight[]; };
+layout(std430, binding = 2) writeonly buffer C { float y[]; };
+layout(std430, binding = 3) readonly buffer D { vec2 wave[]; };
+shared float mean[512];
+void main() {
+    uint j = gl_WorkGroupID.x, me = gl_LocalInvocationIndex, d = p.u[1], b = p.u[2], block = p.u[3] + j, turned = p.u[4], half_ = turned / 2;
+    for (uint i = me; i < d; i += 64) {
+        float s = 0;
+        for (uint r = 0; r < b; ++r) s += x[(j * b + r) * d + i];
+        mean[i] = s / float(b);
+    }
+    barrier();
+    float squares = 0;
+    for (uint i = 0; i < d; ++i) squares += mean[i] * mean[i];
+    float scale = inversesqrt(squares / float(d) + p.f[0]);
+    for (uint i = me; i < d; i += 64) {
+        float v = mean[i] * scale * weight[i];
+        if (i < turned) {
+            bool pairs = p.u[5] == 0;
+            uint k = pairs ? i >> 1 : i % half_, other = pairs ? i ^ 1 : (i + half_) % turned;
+            bool second = pairs ? (i & 1) != 0 : i >= half_;
+            float o = mean[other] * scale * weight[other];
+            vec2 a = wave[block * b * half_ + k];
+            v = second ? v * a.x + o * a.y : v * a.x - o * a.y;
+        }
+        y[block * d + i] = v;
+    }
+}
+
+#elif defined(BLOCKSCORE)   // s[token][block] = sum over the query heads of max(0, q . key), for the blocks the token has all words of
+// u: tokens, heads, width, first position, words a block, blocks a token
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer A { vec4 q[]; };   // [head][token]
+layout(std430, binding = 1) readonly buffer B { vec4 key[]; };
+layout(std430, binding = 2) writeonly buffer C { float s[]; };
+void main() {
+    uint j = gl_GlobalInvocationID.x, t = gl_WorkGroupID.y, T = p.u[0], wide = p.u[2] >> 2;
+    if (j >= (p.u[3] + t + 1) / p.u[4]) return;
+    uint heads = p.u[1];
+    vec4 d[4];
+    [[unroll]] for (uint g = 0; g < 4; ++g) d[g] = vec4(0);
+    // Keys a multiple of 512 bytes apart fight for the same places in the cache, so neighbours start at different numbers.
+    uint skip = (wide & 31) == 0 ? (((j >> 3) & 7) * 8) % wide : 0;
+    for (uint step_ = 0; step_ < wide; ++step_) {
+        uint i = step_ + skip < wide ? step_ + skip : step_ + skip - wide;
+        vec4 v = key[j * wide + i];
+        [[unroll]] for (uint g = 0; g < 4; ++g) {
+            if (g * 4 >= heads) break;
+            uvec4 h = min(g * 4 + uvec4(0, 1, 2, 3), uvec4(heads - 1)) * T + t;
+            d[g] += vec4(dot(v, q[h.x * wide + i]), dot(v, q[h.y * wide + i]), dot(v, q[h.z * wide + i]), dot(v, q[h.w * wide + i]));
+        }
+    }
+    float sum = 0;
+    for (uint h = 0; h < heads; ++h) sum += max(d[h >> 2][h & 3], 0.0);
+    s[t * p.u[5] + j] = sum;
+}
+
+#elif defined(CHOOSE)   // what each token takes of its finished blocks. u: blocks a token, first position, words a block, cells beyond
+// which there is a choice. pick[token]: the lowest score taken, the block that is cut, how many of its cells, finished blocks.
+// Scores are not negative, so their bits sort as they do. The lowest score taken is found by trying eight values a pass, which
+// leaves a ninth of the range: the waits between passes cost more than the counting does.
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer A { float s[]; };
+layout(std430, binding = 1) writeonly buffer B { uvec4 pick[]; };
+#ifdef LIST   // for one token, the cells it takes too, as CELLS lists them: no wait between choosing and listing
+layout(std430, binding = 2) writeonly buffer C { uint cell[]; };
+#endif
+shared uvec4 part[64][2];
+shared uint held[64];
+shared uint low_, high_, over_, found;
+uint from, full;
+uint key(uint j) { return floatBitsToUint(s[from + j]) & 0x7fffffffu; }
+#ifdef LIST
+uint taken(uint j, uvec4 k) {   // how many cells of block j
+    uint mine = key(j);
+    return mine > k.x || (mine == k.x && j < k.y) ? p.u[2] : j == k.y ? k.z : 0;
+}
+#endif
+void main() {
+    uint t = gl_WorkGroupID.x, me = gl_LocalInvocationIndex, n = p.u[1] + t + 1, b = p.u[2];
+    from = t * p.u[0];
+    full = n / b;
+    if (n <= p.u[3]) { if (me == 0) pick[t] = uvec4(0); return; }
+    uint take = p.u[3] - (n - full * b), whole = take / b, rest = take - whole * b;
+    // The score of the (whole + 1)th best block is in [lowest, high). above: how many blocks reach high.
+    uint lowest = 0, high = 0x80000000u, above = 0;
+    for (int again = 0; again < 10 && high - lowest > 1; ++again) {
+        uint step_ = (high - lowest + 8) / 9;
+        uvec4 a = min(uvec4(lowest) + step_ * uvec4(1, 2, 3, 4), uvec4(high)), c = min(uvec4(lowest) + step_ * uvec4(5, 6, 7, 8), uvec4(high));
+        uvec4 first = uvec4(0), second = uvec4(0);
+        // Four scores at a time, so that their reads are under way together.
+        for (uint j = me * 4; j < full; j += 256) {
+            uvec4 k = uvec4(key(j), j + 1 < full ? key(j + 1) : 0, j + 2 < full ? key(j + 2) : 0, j + 3 < full ? key(j + 3) : 0);
+            for (uint i = 0; i < 4; ++i) {
+                first += uvec4(greaterThanEqual(uvec4(k[i]), a));
+                second += uvec4(greaterThanEqual(uvec4(k[i]), c));
+            }
+        }
+        first = subgroupAdd(first);
+        second = subgroupAdd(second);
+        if (subgroupElect()) { part[gl_SubgroupID][0] = first; part[gl_SubgroupID][1] = second; }
+        barrier();
+        if (me == 0) {
+            uvec4 x = uvec4(0), y = uvec4(0);
+            for (uint g = 0; g < gl_NumSubgroups; ++g) { x += part[g][0]; y += part[g][1]; }
+            low_ = lowest;
+            high_ = high;
+            over_ = above;
+            for (uint i = 0; i < 8; ++i) {
+                uint at = i < 4 ? a[i] : c[i - 4], many = i < 4 ? x[i] : y[i - 4];
+                if (at >= high) break;
+                if (many > whole) low_ = at;
+                else { high_ = at; over_ = many; break; }
+            }
+        }
+        barrier();
+        lowest = low_;
+        high = high_;
+        above = over_;
+    }
+    // Of the blocks with that score, by place, the last of these is cut. Each invocation counts a run of blocks.
+    uint wanted = whole - above + 1, each = (full + 63) / 64, first_ = min(full, me * each), to = min(full, first_ + each), ties = 0;
+    for (uint j = first_; j < to; ++j) ties += uint(key(j) == lowest);
+    held[me] = ties;
+    barrier();
+    uint before = 0;
+    for (uint i = 0; i < me; ++i) before += held[i];
+    if (before < wanted && wanted <= before + ties) {
+        for (uint j = first_; j < to; ++j) if (key(j) == lowest && ++before == wanted) { found = j; break; }
+    }
+    barrier();
+    uvec4 chosen = uvec4(lowest, found, rest, full);
+    if (me == 0) pick[t] = chosen;
+#ifdef LIST
+    uint count = 0, at = 0, all_ = 0;
+    for (uint j = first_; j < to; ++j) count += taken(j, chosen);
+    held[me] = count;
+    barrier();
+    for (uint i = 0; i < 64; ++i) { if (i < me) at += held[i]; all_ += held[i]; }
+    for (uint j = first_; j < to; ++j)
+        for (uint c = 0, some = taken(j, chosen); c < some; ++c) cell[at++] = j * b + c;
+    if (me < n - full * b) cell[all_ + me] = full * b + me;
+#endif
+}
+
+#elif defined(CHOSEN)   // the score of a cell that was not taken becomes nothing. u: cells, line, blocks a token, tokens, words a block
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer A { float s[]; };   // [head][token][cell], a row each
+layout(std430, binding = 1) readonly buffer B { float score[]; };
+layout(std430, binding = 2) readonly buffer C { uvec4 pick[]; };
+void main() {
+    uint c = gl_GlobalInvocationID.x, row = gl_WorkGroupID.y, b = p.u[4];
+    if (c >= p.u[0]) return;
+    uint t = row % p.u[3], j = c / b;
+    uvec4 k = pick[t];
+    if (j >= k.w) return;   // the unfinished block, or every cell
+    uint mine = floatBitsToUint(score[t * p.u[2] + j]) & 0x7fffffffu;
+    if (mine > k.x || (mine == k.x && j < k.y) || (j == k.y && c - j * b < k.z)) return;
+    s[row * p.u[1] + c] = -1e30;
+}
+#endif

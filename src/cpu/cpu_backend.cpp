@@ -5,9 +5,13 @@
 #include "engine/ws_trim.hpp"
 #include "greedy.hpp"
 #include "prefix_checkpoint.hpp"
+#include "idle_prefix.hpp"
+#include "engine/resource_control.hpp"
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include <psapi.h>
+#include "prompt_head.hpp"
 #include "llama.h"
 #include "phase_trace.h"
 #include "ggml-backend.h"
@@ -80,13 +84,19 @@ class Host final : public Engine {
     bool prefix_cache, branch_cache;
     int (*select_token)(const float*, int);
     PrefixHistory prefixes;
+    size_t cache_ceiling = prefix_cache_bytes;
     std::vector<llama_token> public_ids;
+    std::optional<resources::Channel> idle_control;
+    IdlePrefix idle;
+#ifdef ISTOS_CPU_EXPERT_TRIM
+    ws_trim::ExpertTier expert_trim;
+#endif
 #ifdef ISTOS_VULKAN
     int vk_layers = 0;
     uint64_t vk_bytes = 0;
 #endif
 
-    void eval(const llama_token* t, int n, int pos) {
+    void eval(const llama_token* t, int n, int pos, bool logits) {
         auto* b = batch.get();
         llama_batch_ext_clear(b);
         for (int i = 0; i < n; ++i) {
@@ -94,7 +104,10 @@ class Host final : public Engine {
             if (llama_batch_ext_add_token(b, 0, t[i]) != i || !llama_batch_ext_set_pos(b, i, &p))
                 throw std::runtime_error("batch input rejected");
         }
-        if (!llama_batch_ext_set_output_logits(b, n - 1, true) ||
+#ifdef ISTOS_CPU_EXPERT_TRIM
+        [[maybe_unused]] auto use = expert_trim.evaluation(static_cast<size_t>(n));
+#endif
+        if (!llama_batch_ext_set_output_logits(b, n - 1, logits) ||
             llama_process(ctx.get(), LLAMA_PROCESS_TYPE_DECODE, b) != 0)
             throw std::runtime_error("CPU forward pass failed");
     }
@@ -108,13 +121,31 @@ class Host final : public Engine {
         return prefix_snapshot_has_room(ram.ullAvailPhys, reserve, state_size);
     }
 
+    bool can_extend_prefix(size_t bytes) const {
+        MEMORYSTATUSEX ram{};
+        ram.dwLength = sizeof(ram);
+        PROCESS_MEMORY_COUNTERS_EX process{};
+        if (!GlobalMemoryStatusEx(&ram) ||
+            !GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&process),
+                                  sizeof(process))) return false;
+        const double target = ws_trim::current_target_gib();
+        if (target <= 0) return false;
+        const auto reserve = static_cast<uint64_t>(std::max(3.0, target) * (1ull << 30));
+        return admit_extended_prefix(ram.ullAvailPhys, reserve, ram.ullAvailPageFile,
+                                     process.PrivateUsage, bytes);
+    }
+
     void capture_prefix(PrefixCheckpoint& checkpoint, std::span<const llama_token> ids) {
         auto* mem = llama_get_memory(ctx.get());
         llama_synchronize(ctx.get());
         if (llama_memory_seq_pos_max(mem, 0) != static_cast<llama_pos>(ids.size()) - 1) return;
-        const auto remaining = prefixes.remaining_bytes();
+        const auto remaining = prefixes.remaining_bytes(cache_ceiling);
         const size_t state_size = llama_state_seq_get_size(ctx.get(), 0);
-        if (branch_cache && (state_size > remaining || !branch_snapshot_admitted(state_size))) return;
+        if (profile) std::fprintf(stderr, "PREFIX positions=%zu bytes=%zu remaining=%zu\n",
+                                  ids.size(), state_size, remaining);
+        if (state_size > remaining || (branch_cache && !branch_snapshot_admitted(state_size))) return;
+        if (cache_ceiling > prefix_cache_bytes && state_size > prefixes.remaining_bytes() &&
+            !can_extend_prefix(state_size)) return;
         checkpoint.capture(ids, state_size, remaining, [&](auto* data, size_t size) {
             return llama_state_seq_get_data(ctx.get(), data, size, 0);
         });
@@ -224,10 +255,64 @@ public:
         batch.reset(llama_batch_ext_init(ctx.get()));
         if (!batch) throw std::runtime_error("batch allocation failed");
         if (prefix_cache) register_public_template();
+        if (o.idle_prepare) {
+            idle_control.emplace(true);
+            SIZE_T minimum = 0, maximum = 0;
+            DWORD flags = 0;
+            if (GetProcessWorkingSetSizeEx(GetCurrentProcess(), &minimum, &maximum, &flags) &&
+                (flags & QUOTA_LIMITS_HARDWS_MAX_ENABLE) && !(flags & QUOTA_LIMITS_HARDWS_MAX_DISABLE) &&
+                maximum == (8ull << 30))
+                cache_ceiling = idle_cache_bytes;
+        }
+    }
+
+    bool idle_slice() override {
+        try {
+            return prepare_next_batch();
+        } catch (const std::exception&) {
+            // Forget speculative work. Keep the previously committed snapshots.
+            idle.clear();
+            idle_control.reset();
+            llama_synchronize(ctx.get());
+            llama_memory_clear(llama_get_memory(ctx.get()), true);
+            std::fputs("CPU idle preparation disabled after a failed batch.\n", stderr);
+            return false;
+        }
+    }
+
+    bool prepare_next_batch() {
+        // Never run decoding and preparation concurrently. Re-evaluate from an
+        // aligned prompt checkpoint, not the single-row generation schedule.
+        if (!idle_control || !idle.pending() || !idle_control->idle_allowed() ||
+            !branch_snapshot_admitted(prefix_cache_bytes)) return false;
+        auto* mem = llama_get_memory(ctx.get());
+        const auto ids = idle.tokens();
+        if (!idle.started()) {
+            llama_synchronize(ctx.get());
+            llama_memory_clear(mem, true);
+            const int pos = prefixes.restore_best(ids, [&](auto& point, int n) {
+                return restore_prefix(point, n) != 0;
+            });
+            if (!idle.begin(pos)) return false;
+        }
+        const int pos = idle.ready();
+        eval(ids.data() + pos, 16, pos, false);
+        llama_synchronize(ctx.get());
+        if (llama_memory_seq_pos_max(mem, 0) != pos + 15) {
+            idle.clear();
+            llama_memory_clear(mem, true);
+            return false;
+        }
+        idle.advanced();
+        if (!prefixes.public_template.count() && idle.ready() == static_cast<int>(public_ids.size()) &&
+            std::equal(public_ids.begin(), public_ids.end(), ids.begin()))
+            capture_prefix(prefixes.public_template, public_ids);
+        return idle.pending();
     }
 
     bool reset() override {
         if (!prefix_cache) return false;
+        idle.clear();
         prefixes.clear_private();
         llama_synchronize(ctx.get());
         llama_memory_clear(llama_get_memory(ctx.get()), true);
@@ -243,7 +328,7 @@ public:
         f.pool_workers = workers;
         if (prefix_cache) {
             f.cpu_prefix = true;
-            f.conversation_cache_mib = prefix_cache_bytes / (1024 * 1024);
+            f.conversation_cache_mib = cache_ceiling / (1024 * 1024);
             f.conversation_cache_slots = branch_cache ? 2 : 1;
             f.conversation_cache_min_tokens = batch_size;
         }
@@ -299,30 +384,39 @@ public:
 #ifdef ISTOS_VULKAN
         const auto products_before = istos_vk_count();
 #endif
-        if (!prefix_cache || r.ckpt) {
-            if (prefix_cache) llama_synchronize(ctx.get());
-            llama_memory_clear(llama_get_memory(ctx.get()), true);
-        }
         std::vector<llama_token> ids;
         ids.reserve(r.ids.size());
         for (const auto id : r.ids) ids.push_back(static_cast<llama_token>(id));
         const int n = static_cast<int>(ids.size());
         Phase prompt, decode;
-        auto step = [&](Phase& phase, const llama_token* tokens, int count, int pos) {
-            if (!profile) return eval(tokens, count, pos);
+        auto step = [&](Phase& phase, const llama_token* tokens, int count, int pos, bool logits = true) {
+            if (!profile) return eval(tokens, count, pos, logits);
             Scope measured(phase);
-            eval(tokens, count, pos);
+            eval(tokens, count, pos, logits);
         };
         const auto start = Clock::now();
         std::optional<PrefixCheckpoint> pending;
         const bool use_prefix = prefix_cache && r.ckpt;
         int pos = 0, save_at = 0, template_at = 0;
+        auto* mem = llama_get_memory(ctx.get());
+        if (idle_control && use_prefix) {
+            llama_synchronize(ctx.get());
+            pos = idle.match(ids, llama_memory_seq_pos_max(mem, 0));
+            // Preserve a better edit hit when idle preparation only ran partway.
+            if (std::max(prefixes.foreground.match(ids), prefixes.public_template.match(ids)) > pos)
+                pos = 0;
+            idle.seed(ids);
+        }
+        if (!pos && (!prefix_cache || r.ckpt)) {
+            if (prefix_cache) llama_synchronize(ctx.get());
+            llama_memory_clear(mem, true);
+        }
         if (use_prefix) {
             if (branch_cache) {
                 pos = prefixes.restore_best(ids, [&](auto& checkpoint, int count) {
                     return restore_prefix(checkpoint, count) != 0;
                 });
-            } else {
+            } else if (!pos) {
                 pos = restore_prefix(prefixes.foreground, prefixes.foreground.match(ids));
                 if (!pos) pos = restore_prefix(prefixes.public_template, prefixes.public_template.match(ids));
             }
@@ -334,17 +428,26 @@ public:
             if (!prefixes.public_template.count() && exact_prefix(public_ids, ids))
                 template_at = static_cast<int>(public_ids.size());
         }
+        auto save_candidate = [&] {
+            if (pos == save_at && prefixes.public_template.match(ids) != pos) {
+                pending.emplace();
+                capture_prefix(*pending, std::span(ids).first(static_cast<size_t>(pos)));
+            }
+        };
+        // A live prepared hit can end exactly at the save boundary. The next
+        // prompt iteration would skip that boundary and lose consecutive reuse.
+        if (idle_control && use_prefix && pos && pos != prefixes.foreground.match(ids) && !stop.load())
+            save_candidate();
+        // Branch checkpoints must follow one canonical prefill schedule.
+        const bool last_only = !branch_cache && last_head_enabled() && pos == 0;
         for (; pos < n; ) {
-            if (stop.load()) return result;
+            if (stop.load()) { idle.clear(); return result; }
             const int count = std::min(n - pos, batch_size);
-            step(prompt, ids.data() + pos, count, pos);
+            step(prompt, ids.data() + pos, count, pos, needs_head(last_only, n, pos + count));
             pos += count;
             if (use_prefix && !stop.load()) {
                 if (pos == template_at) capture_prefix(prefixes.public_template, public_ids);
-                if (pos == save_at && prefixes.public_template.match(ids) != pos) {
-                    pending.emplace();
-                    capture_prefix(*pending, std::span(ids).first(static_cast<size_t>(pos)));
-                }
+                save_candidate();
             }
             d.prompt_ms = duration<double, std::milli>(Clock::now() - start).count();
             out(protocol::pp_line(pos, n, d.prompt_ms, 1000.0 * pos / std::max(d.prompt_ms, 0.001)));
@@ -362,6 +465,7 @@ public:
             out(protocol::token_line(token));
             ++d.generated;
             if (terminal(token)) { d.finish = protocol::Finish::Stop; break; }
+            if (idle_control && use_prefix) idle.append(token);
             if (d.generated == r.max_new) { d.finish = protocol::Finish::Length; break; }
             if (stop.load()) break;
             step(decode, &token, 1, n + i);
@@ -389,6 +493,17 @@ public:
             else if (pending && pending->count() && !stop.load() &&
                      (d.finish == protocol::Finish::Stop || d.finish == protocol::Finish::Length))
                 prefixes.publish(*pending, branch_cache);
+        }
+        if (idle_control) {
+            const bool completed = !stop.load() && (d.finish == protocol::Finish::Stop ||
+                                                    d.finish == protocol::Finish::Length);
+            if (!completed) idle.clear();
+            else if (use_prefix) idle.arm(batch_size, context_size);
+            else if (!prefixes.public_template.count()) {
+                // A warmup may schedule the immutable public header only.
+                idle.seed(public_ids);
+                idle.arm(batch_size, context_size);
+            }
         }
         return result;
     }

@@ -32,7 +32,7 @@ struct SplitHead {
     int* k = nullptr;                     // the cut's rank (1..20), read by the kernels: a captured graph follows it
     int* ids = nullptr;                   // [rows] kept row ids
     size_t bytes = 0;                     // device bytes held
-    static constexpr int kMaxT = 3, kBuckets = 256;
+    static constexpr int kMaxT = 4, kBuckets = 256;
 };
 
 // Reorder the device Q6_K head `q6k` (rows x n_in / 256 blocks of 210 bytes) into `h`, then decode both layouts and
@@ -48,6 +48,9 @@ void split_head_set_k(const SplitHead& h, int k, cudaStream_t stream);
 // (the dense head's bits), every other row the lowest finite float. A non-finite midpoint score is written as is, so
 // logits_nonfinite_rows still sees it. Launches only (graph-capturable); `logits` holds T x rows floats.
 void split_head_logits(const SplitHead& h, const void* x_q8_1, int T, float* logits, cudaStream_t stream);
+
+// Every row's exact score (the dense head's bits), any T. With it the file's own Q6_K blocks need not stay on the card.
+void split_head_dense(const SplitHead& h, const void* x_q8_1, int T, float* logits, cudaStream_t stream);
 
 // Shadow check of a split result against the dense head's: counts (accumulated into `stats`, kShadowStats ints, device
 // memory) windows, kept rows, kept rows whose bits differ from dense, dropped rows whose dense score reaches the cut

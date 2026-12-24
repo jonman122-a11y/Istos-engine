@@ -66,13 +66,19 @@ TEST(replay_settings_defaults_with_nothing_set) {
         const ReplaySettings s = make(Env{}, zeus10);
         CHECK(!s.stream_high && !s.commit_full_skip && s.adapt_stage == 96);
         CHECK(s.sh_gcomb == zeus10 && s.gdn_convab == zeus10 && s.idx_pair == zeus10 && s.qsa_qfuse == zeus10);
-        CHECK(s.t1_pend && s.t1_launch_cap && s.win_launch_cap && s.resident_fast && s.win_full && s.win_whole);
+        CHECK(s.t1_pend && s.t1_launch_cap && s.win_launch_cap && s.resident_fast && s.win_full && s.win_whole && s.win_front);
         CHECK(s.gdn_qfuse && s.t1_skipw && s.graph_last && s.win_fast && s.win_sh_pair && s.fast_tail);
+        CHECK(s.win_one && s.ple_early && s.split_ahead && !s.host_core_first);
         CHECK(!s.sh_pair1 && s.trellis_fast && !s.row_override && !s.expert_f64 && s.verify_cache == 0 && s.loan_fail_test == 0);
         CHECK(s.replay_flip_or_null() == nullptr && s.replay_debug_or_null() == nullptr);
         CHECK(s.prompt_keep_free == ((size_t) 1024 << 20) && s.prompt_loan_cap == ((size_t) 4096 << 20));
-        CHECK(s.prompt_alias && s.prompt_spec == 64 && s.prompt_gather_group);
+        CHECK(s.prompt_alias && s.prompt_spec == 64 && s.prompt_gather_group && s.ple_ahead);
+        CHECK(s.qsa_tiles == 1 && s.prompt_keep_tokens == 1024);
     }
+    CHECK(make(Env{{{"QE_QSA_TILES", "0"}, {"QE_PROMPT_KEEP_TOKENS", "0"}}}, false).qsa_tiles == 0);
+    CHECK(make(Env{{{"QE_QSA_TILES", "shadow"}}}, false).qsa_tiles == 2 && make(Env{{{"QE_QSA_TILES", ""}}}, false).qsa_tiles == 1);
+    CHECK(make(Env{{{"QE_PROMPT_KEEP_TOKENS", "0"}}}, false).prompt_keep_tokens == 0);
+    CHECK(make(Env{{{"QE_HOST_CORE", "first"}}}, false).host_core_first && !make(Env{{{"QE_HOST_CORE", "last"}}}, false).host_core_first);
 }
 
 TEST(replay_settings_each_switch_parses_as_the_expression_it_replaces) {
@@ -88,7 +94,11 @@ TEST(replay_settings_each_switch_parses_as_the_expression_it_replaces) {
         {"QE_WIN_LAUNCH_CAP", &ReplaySettings::win_launch_cap, FirstNot0},
         {"QE_RESIDENT_FAST", &ReplaySettings::resident_fast, FirstNot0},
         {"QE_WIN_FULL", &ReplaySettings::win_full, FirstNot0},
+        {"QE_WIN_FRONT", &ReplaySettings::win_front, FirstNot0},
         {"QE_WIN_WHOLE", &ReplaySettings::win_whole, FirstNot0},
+        {"QE_WIN_ONE", &ReplaySettings::win_one, FirstNot0},
+        {"QE_PLE_EARLY", &ReplaySettings::ple_early, FirstNot0},
+        {"QE_SPLIT_AHEAD", &ReplaySettings::split_ahead, FirstNot0},
         {"QE_GDN_QFUSE", &ReplaySettings::gdn_qfuse, FirstNot0},
         {"QE_T1_SKIPW", &ReplaySettings::t1_skipw, FirstNot0},
         {"QE_GRAPH_LAST", &ReplaySettings::graph_last, FirstNot0},
@@ -99,6 +109,7 @@ TEST(replay_settings_each_switch_parses_as_the_expression_it_replaces) {
         {"QE_TRELLIS_FAST", &ReplaySettings::trellis_fast, FirstNot0},
         {"QE_PROMPT_ALIAS", &ReplaySettings::prompt_alias, NumberDefaultOn},
         {"QE_PROMPT_GATHER_GROUP", &ReplaySettings::prompt_gather_group, NumberDefaultOn},
+        {"QE_PLE_AHEAD", &ReplaySettings::ple_ahead, FirstNot0},
     };
     int bad = 0;
     for (bool zeus10 : {false, true})

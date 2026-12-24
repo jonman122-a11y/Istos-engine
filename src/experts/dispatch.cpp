@@ -1,5 +1,7 @@
 #include "experts/dispatch.hpp"
 
+#include "experts/float16_rows.hpp"
+
 #include <cmath>
 #include <cstring>
 #include <memory>
@@ -31,13 +33,18 @@ CpuExpertKernel::~CpuExpertKernel() { delete static_cast<cpu::NativeFmt*>(impl);
 bool bind_cpu_expert(int gate_up_type, int down_type, int64_t n_embd, int64_t n_ff, CpuExpertKernel& k, std::string& err) {
     auto f = std::make_unique<cpu::NativeFmt>();
     if (!cpu::native_fmt(gate_up_type, down_type, n_embd, n_ff, *f, err)) return false;
+    // 16-bit float rows take the input unrounded (float16_rows.hpp); a CPU without AVX2 keeps ggml-cpu's
+    const auto own = [](int type, int64_t n) { return (type == GGML_TYPE_BF16 || type == GGML_TYPE_F16) && n % 32 == 0 && cpu::cpu_avx2_ok(); };
+    if (own(gate_up_type, n_embd)) { f->own_gate_up = float16_gate_up; f->gu_act = GGML_TYPE_F32; f->act_bytes = (size_t) n_embd * 4; }
+    if (own(down_type, n_ff)) { f->own_down = float16_down; f->d_act = GGML_TYPE_F32; f->h_bytes = (size_t) n_ff * 4; }
+    if (f->act_bytes > cpu::kNativeActBytes || f->h_bytes > cpu::kNativeHBytes) { err = "native experts: activation larger than the pool's buffers"; return false; }
     delete static_cast<cpu::NativeFmt*>(k.impl);
     k.gate_up_type = gate_up_type;
     k.down_type = down_type;
     k.n_embd = n_embd;
     k.n_ff = n_ff;
     k.blob_bytes = f->bytes;
-    k.multi_token_min = cpu::native_gu_mt_min(gate_up_type);
+    k.multi_token_min = f->own_gate_up ? 1 : cpu::native_gu_mt_min(gate_up_type);
     k.impl = f.release();
     return true;
 }

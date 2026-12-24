@@ -1,0 +1,96 @@
+// y = W x for several inputs at a time on any card: each decoded weight is used for all of them. Inputs are read where they are
+// needed, because holding them would not fit a lane's registers. The host counts workgroups by the card's subgroup size.
+// GROUP: a dispatch row is an expert, which gathers the inputs that chose it.
+// TILE: full-precision weights only, for many inputs. A workgroup takes 32 rows and 32 inputs through shared memory, 32
+// columns at a time, so each is read from the card's memory once for the 32 of the other, not once for 8 (the router).
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+#ifndef ROWS
+#define ROWS 2
+#endif
+#ifndef TT
+#define TT 8
+#endif
+layout(local_size_x = 128) in;
+layout(std430, binding = 0) readonly buffer W { uint w[]; };
+layout(std430, binding = 1) readonly buffer X { vec4 x[]; };
+layout(std430, binding = 2) writeonly buffer Y { float y[]; };
+layout(std430, binding = 3) readonly buffer Ids { uint ids[]; };
+layout(push_constant) uniform Push { uint n0, n1, T, x0, y0, xStep, yStep, rowWords, expertWords, share, cycle; } p;
+#include "weights.glsl"
+#ifdef TILE
+shared vec4 sw[32 * 8], sx[32 * 8];
+void main() {
+    uint me = gl_LocalInvocationIndex, row0 = gl_WorkGroupID.x * 32, t0 = gl_WorkGroupID.y * 32;
+    uint r = (me & 15u) * 2, t = (me >> 4) * 4;   // this lane's two rows and four inputs
+    vec4 a = vec4(0), b = vec4(0);
+    for (uint k = 0; k < p.n0 >> 2; k += 8) {
+        for (uint i = me; i < 32 * 8; i += 128) {
+            uint row = row0 + (i >> 3), input_ = t0 + (i >> 3), at = row * p.rowWords + (k + (i & 7u)) * 4;
+            sw[i] = row < p.n1 ? uintBitsToFloat(uvec4(w[at], w[at + 1], w[at + 2], w[at + 3])) : vec4(0);
+            sx[i] = input_ < p.T ? x[p.x0 + input_ * p.xStep + k + (i & 7u)] : vec4(0);
+        }
+        barrier();
+        for (uint j = 0; j < 8; ++j) {
+            vec4 u = sw[r * 8 + j], v = sw[r * 8 + 8 + j];
+            vec4 x0 = sx[t * 8 + j], x1 = sx[t * 8 + 8 + j], x2 = sx[t * 8 + 16 + j], x3 = sx[t * 8 + 24 + j];
+            a += vec4(dot(u, x0), dot(u, x1), dot(u, x2), dot(u, x3));
+            b += vec4(dot(v, x0), dot(v, x1), dot(v, x2), dot(v, x3));
+        }
+        barrier();
+    }
+    for (uint c = 0; c < 4; ++c) {
+        if (t0 + t + c >= p.T) break;
+        uint at = p.y0 + (t0 + t + c) * p.yStep + row0;
+        if (row0 + r < p.n1) y[at + r] = a[c];
+        if (row0 + r + 1 < p.n1) y[at + r + 1] = b[c];
+    }
+}
+#else
+#ifdef GROUP
+shared uint chosen[MOST_CHOSEN];
+shared uint count;
+#endif
+void main() {
+    uint row0 = (gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID) * ROWS, groups = p.n0 >> 5;
+#ifdef GROUP
+    uint expert = gl_WorkGroupID.y;
+    if (gl_LocalInvocationIndex == 0) count = 0;
+    barrier();
+    for (uint t = gl_LocalInvocationIndex; t < p.T; t += 128) if (ids[t] == expert) chosen[atomicAdd(count, 1)] = t;
+    barrier();
+    uint base = expert * p.expertWords + row0 * p.rowWords, all_ = count;
+    for (uint t0 = 0; t0 < all_; t0 += TT) {
+#define PLACE(t) chosen[min(t, all_ - 1)]
+#else
+    uint t0 = gl_WorkGroupID.y * TT, base = row0 * p.rowWords, all_ = p.T;
+#define PLACE(t) min(t, all_ - 1)
+#endif
+    vec4 acc[ROWS][TT / 4];
+    [[unroll]] for (uint r = 0; r < ROWS; ++r) [[unroll]] for (uint t = 0; t < TT / 4; ++t) acc[r][t] = vec4(0);
+    uint from[TT];
+    [[unroll]] for (uint t = 0; t < TT; ++t) from[t] = p.x0 + PLACE(t0 + t) / p.share * p.xStep;
+    for (uint g = gl_SubgroupInvocationID; g < groups; g += gl_SubgroupSize) {
+        [[unroll]] for (uint r = 0; r < ROWS; ++r) {
+            if (row0 + r >= p.n1) break;
+            vec4 v[8];
+            unpack(base + r * p.rowWords, g, v);
+            [[unroll]] for (uint t = 0; t < TT; ++t) {
+                float s = 0;
+                [[unroll]] for (uint j = 0; j < 8; ++j) s += dot(x[from[t] + g * 8 + j], v[j]);
+                acc[r][t >> 2][t & 3] += s;
+            }
+        }
+    }
+    [[unroll]] for (uint r = 0; r < ROWS; ++r) [[unroll]] for (uint q = 0; q < TT / 4; ++q) {
+        vec4 s = subgroupAdd(acc[r][q]);
+        if (subgroupElect() && row0 + r < p.n1) for (uint k = 0; k < 4; ++k)
+            if (t0 + q * 4 + k < all_) y[p.y0 + PLACE(t0 + q * 4 + k) * p.yStep + row0 + r] = s[k];
+    }
+#ifdef GROUP
+    }
+#endif
+}
+#endif

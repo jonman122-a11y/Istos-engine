@@ -1,0 +1,638 @@
+// Qwen4's drafter (its MTP layer) on the card, its cells, and the walk that checks its guesses. DRAFT.md says what it computes
+// and which rules drafting keeps; tools/any/exact_draft.py is what it must agree with.
+//
+// It works on the model's card, on the states that a window's read left there. One pass is one submission: the cells of the words
+// that held, then a chain of guesses, each picked on the card and fed to the next step from a table of the words' vectors. The
+// model's commands for the next window can be written down while it runs. The card's kernels are used as model.hpp uses them;
+// draft.comp has the few that are the drafter's own.
+#pragma once
+#include "model.hpp"
+
+#include <numeric>
+
+namespace any {
+
+struct Guess { U word; float p; };
+
+// ------------------------------------------------------------------------------------------------ the drafter
+class Drafter {
+public:
+    static constexpr U most_rows = 8;     // positions in one step of the drafter
+    static constexpr U most_guesses = 8;  // in one chain
+    std::vector<U> words;                 // the short list
+    bool with_scores = false;             // bring the first guess's scores back, for checks
+    std::vector<float> scores;            // over the list, then
+    bool wide_words = false, wide_heads = false;   // as the model chose its programs for a few inputs: its wide_words() and wide_heads()
+
+    // draft: the --draft file. model: the model's file, for the sizes, the embedding and the output rows. device: the model's.
+    // list: the words to guess among, instead of the draft file's.
+    Drafter(Device& device, const File& draft, const File& model, U context, const std::vector<U>& list = {})
+        : words(list), dev_(device), draft_(draft), model_(model), context_(context) {
+        need(draft_.word("general.architecture") == "qwen4exp-mtp", "the draft file is not a Qwen4 drafter");
+        const std::string arch = model_.word("general.architecture");
+        const auto number = [&](const char* key) { return model_.number(arch + "." + key, 0); };
+        embed_ = &model_.get("token_embd.weight");
+        width_ = U(number("embedding_length")); streams_ = U(number("hyper_connection.count"));
+        heads_ = U(model_.layer(arch + ".attention.head_count", 0, 0)); stored_ = U(model_.layer(arch + ".attention.head_count_kv", 0, 0));
+        size_ = U(number("attention.key_length"));
+        experts_ = U(number("expert_count")); used_ = U(number("expert_used_count"));
+        eps_ = float(number("attention.layer_norm_rms_epsilon"));
+        turned_ = (std::min)(U(number("rope.dimension_count")), size_);
+        need(width_ && width_ % 2 == 0 && streams_ && heads_ && stored_ && size_ % 32 == 0 && used_ && used_ <= 16 && experts_ <= 512,
+             "the model is not one this drafter fits");
+        lanes_ = dev_.subgroup_size == 32 || dev_.subgroup_size == 64;
+        dev_.reuse_descriptors(true, 16384);     // as the model sets it: what is recorded ahead keeps its sets
+
+        hyper(into_attn_, "blk.0.hc_attn_", true);
+        hyper(into_ffn_, "blk.0.hc_ffn_", true);
+        hyper(out_, "nextn.hc_head_", false);
+        enorm_ = vec("nextn.enorm"); hnorm_ = vec("nextn.hnorm"); e_proj_ = mat("nextn.e_proj"); h_proj_ = mat("nextn.h_proj");
+        q_ = mat("blk.0.attn_q"); k_ = mat("blk.0.attn_k"); v_ = mat("blk.0.attn_v"); o_ = mat("blk.0.attn_output");
+        qnorm_ = vec("blk.0.attn_q_norm"); knorm_ = vec("blk.0.attn_k_norm");
+        router_ = mat("blk.0.ffn_gate_inp"); sweigh_ = mat("blk.0.ffn_gate_inp_shexp");
+        xgate_ = mat("blk.0.ffn_gate_exps"); xup_ = mat("blk.0.ffn_up_exps"); xdown_ = mat("blk.0.ffn_down_exps");
+        sgate_ = mat("blk.0.ffn_gate_shexp"); sup_ = mat("blk.0.ffn_up_shexp"); sdown_ = mat("blk.0.ffn_down_shexp");
+        need(e_proj_.n0 == width_ && h_proj_.n0 == width_ && q_.n1 == 2 * heads_ * size_ && k_.n1 == stored_ * size_, "the drafter does not fit the model");
+
+        const auto own = draft_.meta.find("qwen4exp-mtp.shortlist");
+        if (words.empty() && own == draft_.meta.end()) { words.resize(size_t(embed_->rows())); std::iota(words.begin(), words.end(), 0u); }
+        else if (words.empty()) for (const double w : own->second.numbers) words.push_back(U(w));
+        const auto* output = model_.find("output.weight");
+        out_rows_ = rows_of(output ? *output : *embed_, words);
+
+        std::vector<float> wave(size_t(context_) * turned_);
+        const double base = number("rope.freq_base");
+        for (U pos = 0; pos < context_; ++pos) for (U i = 0; i < turned_ / 2; ++i) {
+            const double angle = pos * std::pow(base, -2.0 * i / turned_);
+            wave[(size_t(pos) * (turned_ / 2) + i) * 2] = float(std::cos(angle));
+            wave[(size_t(pos) * (turned_ / 2) + i) * 2 + 1] = float(std::sin(angle));
+        }
+        wave_ = filled(wave);
+        plain_ = std::move(wave);
+        for (U d = 0; d < 3; ++d) sections_[d] = U(model_.layer(arch + ".rope.dimension_sections", d, 0));
+        none_ = filled(std::vector<float>(16, 0.0f));
+        const size_t T = most_rows, state = size_t(streams_) * width_;
+        const size_t widest = (std::max)({state, size_t(used_) * (std::max)(U(xgate_.n1), width_), size_t(heads_) * 2 * size_, size_t(sup_.n1)});
+        for (int* b : {&x_, &n_, &g_, &h_, &u_, &k2_, &v2_, &qh_, &qq_, &gate_, &a_, &y_, &keys_}) *b = room(T * widest);
+        runs_ = room(size_t(heads_) * size_ * most_runs);     // a position's blend by run, before the runs are added
+        st_ = room(T * state); e_ = room(T * width_); em_ = room(T * width_); in_ = room(T * width_); inj_ = room(T * streams_); sg_ = room(T);
+        zeros_ = filled(std::vector<float>(T * streams_, 0.0f));
+        r_ = room(T * experts_); ids_ = room(T * used_); share_ = room(T * used_);
+        s_ = room(T * heads_ * size_t((context_ + 3) & ~3u));
+        logits_ = room(words.size()); scores_ = room(words.size());
+        part_ = room(4 * most_parts); res_ = room(2 * most_guesses);
+        full_ = room(size_t(most_gated) * 3); args_ = dev_.alloc_args(size_t(most_gated) * 12); card_ += size_t(most_gated) * 12;
+        kc_ = dev_.alloc(size_t(context_) * stored_ * size_ * 2); vc_ = dev_.alloc(size_t(context_) * stored_ * size_ * 2);
+        card_ += 2 * size_t(context_) * stored_ * size_ * 2;
+        dev_.clear_request({kc_, vc_});     // a guess before its cells are made reads zeros, not what the card held
+        make_table();
+    }
+    // As Model::give_back_pages(), for the drafter's two files.
+    void give_back_pages() const {
+        for (const auto& [name, t] : draft_.tensors) if (t.format) give_back(t);
+        if (const auto* output = model_.find("output.weight")) give_back(*output);
+    }
+    // As Model::see(), and after it: under a picture every cell turns by its place in time, height and width, and a picture's cell
+    // gives its row, not a word's vector. nullptr: text only. The plan must stay as it is until the next call.
+    void see(const qe::hooks::ImagePlan* pictures) {
+        if (pictures || plan_) {
+            const auto wave = pictures ? Model::placed(plain_, context_, sections_, *pictures) : plain_;
+            dev_.upload(wave_, wave.data(), wave.size() * 4);
+        }
+        plan_ = pictures;
+    }
+    size_t on_card() const { return card_; }
+    U context() const { return context_; }
+
+    // The cells of positions pos..pos+count-1: at each the model's state and the word after it. States from the processor.
+    void follow(const float* states, const U* next, U count, U pos) {
+        need(pos + count <= context_, "the drafter's cells do not reach so far");
+        const size_t state = size_t(streams_) * width_;
+        for (U at = 0; at < count; at += most_rows) {
+            const U T = (std::min)(most_rows, count - at);
+            dev_.upload(st_, states + at * state, T * state * 4);
+            const auto rows = rows_of_words(next + at, T, pos + at + 1);
+            dev_.upload(e_, rows.data(), rows.size() * 4);
+            dev_.begin();
+            layer(st_, 0, T, pos + at, e_, 0, true);
+            flush();
+            dev_.finish();
+        }
+    }
+    // The same for states that are on the card, rows row.. of the buffer `states`. All in one submission.
+    void follow(int states, U row, const U* next, U count, U pos) {
+        need(pos + count <= context_, "the drafter's cells do not reach so far");
+        if (!count) return;
+        const auto rows = rows_of_words(next, count, pos + 1);
+        if (count > held_) { held_ = (std::max)(count, 512u); wb_ = room(size_t(held_) * width_); }
+        dev_.upload(wb_, rows.data(), rows.size() * 4);
+        dev_.begin();
+        for (U at = 0; at < count; at += most_rows) layer(states, row + at, (std::min)(most_rows, count - at), pos + at, wb_, at, true);
+        flush();
+        dev_.finish();
+    }
+
+    // One submission, not waited for: the cells of positions pos..pos+count-1 as above, the last of them the newest, then up to
+    // `most` guesses of the words after next[count-1], each on the drafter's own state. collect() waits for it. The card makes no
+    // further guess once the product of the probabilities is under `sure`, where collect() would drop them.
+    void launch(int states, U row, const U* next, U count, U pos, U most, float sure) {
+        need(count && count <= most_rows && pos + count <= context_, "the drafter's cells do not reach so far");
+        asked_ = (std::min)({most, most_guesses, context_ - (pos + count) + 1});
+        const auto rows = rows_of_words(next, count, pos + 1);
+        dev_.open(slot);
+        const size_t at = dev_.take_input(e_, rows.size() * 4);
+        const size_t full = dev_.take_input(full_, size_t(most_gated) * 12);
+        dev_.inputs_taken();
+        layer(states, row, count, pos, e_, 0);
+        for (U k = 0; k < asked_; ++k) {
+            head(0);
+            if (!k && with_scores) copy(1, U(words.size()), logits_, 0, U(words.size()), scores_, 0, U(words.size()));
+            pick(k);
+            if (k + 1 == asked_) break;
+            gate(k, sure * 0.999f);     // a hair under: collect() decides, and must find made what it does not drop
+            go("draft_fetch", {table_, res_, em_, -1}, ops({width_, k}), up(width_ / 2, 64));
+            layer(x_, 0, 1, pos + count + k, -1, 0);
+        }
+        end_gate();
+        need(gated_.size() <= most_gated, "the drafter's chain has too many programs");
+        std::memcpy(dev_.input(full), gated_.data(), gated_.size() * 12);
+        flush();
+        dev_.close(res_, 8 * (std::max)(1u, asked_));
+        std::memcpy(dev_.input(at), rows.data(), rows.size() * 4);
+        dev_.launch(slot);
+    }
+    // The guesses of the last launch(), while the product of their probabilities is at least `sure`.
+    std::vector<Guess> collect(float sure) {
+        std::vector<U> got(2 * (std::max)(1u, asked_));
+        dev_.await(got.data(), got.size() * 4);
+        if (with_scores && asked_) { scores.resize(words.size()); dev_.read(scores_, scores.data(), scores.size() * 4); }
+        std::vector<Guess> found;
+        float product = 1;
+        for (U k = 0; k < asked_; ++k) {
+            const float p = as_float(got[2 * k + 1]);
+            product *= p;
+            if (!(product >= sure) || got[2 * k] >= words.size()) break;
+            found.push_back({words[got[2 * k]], p});
+        }
+        return found;
+    }
+    // One newest position, its state from the processor: its cell stays. Then up to `most` guesses.
+    std::vector<Guess> guess(const float* state, U word, U pos, U most, float sure) {
+        if (!most) { follow(state, &word, 1, pos); return {}; }
+        dev_.upload(st_, state, size_t(streams_) * width_ * 4);
+        launch(st_, 0, &word, 1, pos, most, sure);
+        return collect(sure);
+    }
+
+private:
+    struct Gates { Vec norm; Mat down, up, inject; };
+    struct At { U x0 = 0, y0 = 0, xstep = 0, ystep = 0, share = 1, cycle = 0; int ids = -1; };
+    using Push = std::array<U, 16>;
+    static constexpr int slot = 2;          // the device's recording that is the drafter's
+    static constexpr U most_parts = 64;     // of the list, for the pick
+    static constexpr U most_runs = 64;      // of cells, for the blend of one position
+    static constexpr U batch = 64;          // words of the table made at once
+    static constexpr U most_gated = 1024;   // programs of a chain that its gates may call off
+
+    Device& dev_;
+    const File &draft_, &model_;
+    const Tensor* embed_ = nullptr;
+    U context_, width_ = 0, streams_ = 0, heads_ = 0, stored_ = 0, size_ = 0, experts_ = 0, used_ = 0, turned_ = 0, asked_ = 0, held_ = 0;
+    float eps_ = 1e-5f;
+    bool lanes_ = false;
+    size_t card_ = 0;
+    std::map<std::string, int> prog_;
+    struct Job { int id; std::array<int, 6> b; Push p; U gx, gy, gz, rank; int gated; bool gate, ready; };
+    std::vector<std::array<U, 3>> gated_;          // the groups of the programs a gate may call off
+    int open_ = -1, args_ = -1, full_ = -1;        // the gate that gathers; the groups the card reads, and as they are when nothing stops
+    std::vector<Job> jobs_;                        // gathered by go(), written down by flush()
+    Stretches<Job> stretches_;
+    std::vector<std::array<uint8_t, 6>> uses_;     // by program, see uses()
+    std::vector<float> plain_;     // the rotations by position
+    std::array<U, 3> sections_{};
+    const qe::hooks::ImagePlan* plan_ = nullptr;
+    Gates into_attn_, into_ffn_, out_;
+    Vec enorm_, hnorm_, qnorm_, knorm_;
+    Mat e_proj_, h_proj_, q_, k_, v_, o_, router_, sweigh_, xgate_, xup_, xdown_, sgate_, sup_, sdown_, out_rows_;
+    int wave_ = -1, none_ = -1, x_ = -1, n_ = -1, g_ = -1, h_ = -1, u_ = -1, k2_ = -1, v2_ = -1, qh_ = -1, qq_ = -1, gate_ = -1, a_ = -1,
+        runs_ = -1, y_ = -1, keys_ = -1, st_ = -1, e_ = -1, em_ = -1, in_ = -1, inj_ = -1, sg_ = -1, zeros_ = -1, r_ = -1, ids_ = -1, share_ = -1, s_ = -1,
+        logits_ = -1, scores_ = -1, part_ = -1, res_ = -1, table_ = -1, wb_ = -1, kc_ = -1, vc_ = -1;
+
+    int room(size_t floats) { const size_t bytes = (std::max)(size_t(16), floats) * 4; card_ += bytes; return dev_.alloc(bytes); }
+    int filled(const std::vector<float>& v) { const int b = room(v.size()); dev_.upload(b, v.data(), v.size() * 4); return b; }
+    Vec vec(const std::string& name) {
+        const auto& t = draft_.get(name + ".weight");
+        std::vector<float> v(size_t(t.row() * t.rows()));
+        for (uint64_t r = 0; r < t.rows(); ++r) decode_row(t.format->id, t.data + r * t.row_bytes(), v.data() + r * t.row(), t.row());
+        return {filled(v)};
+    }
+    // A matrix of all of a tensor's rows, or of the named ones only.
+    Mat rows_of(const Tensor& t, const std::vector<U>& which = {}) {
+        need(t.format && t.row() % 32 == 0, t.name + " has rows the card cannot multiply");
+        Mat m;
+        m.f = t.format;
+        m.n0 = U(t.row());
+        const uint64_t rows = which.empty() ? t.rows() : which.size();
+        m.n1 = which.empty() ? U(t.shape.size() > 1 ? t.shape[1] : 1) : U(which.size());
+        m.row = row_words(*m.f, m.n0);
+        m.step = m.row * m.n1;
+        std::vector<U> packed(size_t(rows) * m.row);
+        for (uint64_t r = 0; r < rows; ++r) {
+            const uint64_t from = which.empty() ? r : which[size_t(r)];
+            need(from < t.rows(), "a word of the short list is outside the model's vocabulary");
+            align_row(*m.f, t.data + from * t.row_bytes(), packed.data() + r * m.row, m.n0);
+        }
+        m.buf = dev_.alloc(packed.size() * 4);
+        card_ += packed.size() * 4;
+        dev_.upload(m.buf, packed.data(), packed.size() * 4);
+        return m;
+    }
+    Mat mat(const std::string& name) { return rows_of(draft_.get(name + ".weight")); }
+    void hyper(Gates& h, const std::string& part, bool writes) {
+        h.norm = vec(part + "norm");
+        h.down = mat(part + "down"); h.up = mat(part + "up");
+        if (writes) h.inject = mat(part + "inject");
+        need(h.down.n0 == width_ * streams_ && h.up.n1 == width_ * streams_ && h.up.n0 == h.down.n1, "incomplete hyper-connection " + part);
+    }
+    // Their rows of the embedding, decoded. at: the position of the first, if they stand in the text; a picture's cell has its own row.
+    std::vector<float> rows_of_words(const U* ids, U count, size_t at = SIZE_MAX) const {
+        std::vector<float> rows(size_t(count) * width_);
+        for (U t = 0; t < count; ++t) {
+            need(ids[t] < embed_->rows(), "token outside the vocabulary");
+            if (plan_ && at != SIZE_MAX && at + t < plan_->row_of.size() && plan_->row_of[at + t] >= 0)
+                std::copy_n(plan_->rows.data() + plan_->row_of[at + t], width_, rows.data() + size_t(t) * width_);
+            else decode_row(embed_->format->id, embed_->data + ids[t] * embed_->row_bytes(), rows.data() + size_t(t) * width_, width_);
+        }
+        return rows;
+    }
+    // What the chain takes of a guessed word, e_proj of its normed embedding, for every word of the list, in half precision:
+    // it is used as it is, and a guess is only a guess.
+    void make_table() {
+        table_ = room(words.size() * (width_ / 2));
+        const int raw = room(size_t(batch) * width_), normed = room(size_t(batch) * width_), made = room(size_t(batch) * width_);
+        for (size_t at = 0; at < words.size(); at += batch) {
+            const U some = U((std::min)(size_t(batch), words.size() - at));
+            const auto rows = rows_of_words(words.data() + at, some);
+            dev_.upload(raw, rows.data(), rows.size() * 4);
+            dev_.begin();
+            norm(raw, enorm_, normed, width_, some);
+            mul(e_proj_, normed, made, some);
+            go("draft_pack", {made, table_, -1, -1}, ops({some * (width_ / 2), U(at) * (width_ / 2)}), up(some * (width_ / 2), 64));
+            flush();
+            dev_.finish();
+        }
+    }
+
+    // -------------------------------------------------------------------------------------------- dispatches, as model.hpp's
+    static Push ops(std::array<U, 8> u, std::array<float, 8> f = {}) {
+        Push p{};
+        for (int i = 0; i < 8; ++i) { p[i] = u[i]; p[8 + i] = bits(f[i]); }
+        return p;
+    }
+    void go(const std::string& name, std::array<int, 4> b, const Push& p, U gx, U gy = 1, U gz = 1) {
+        auto made = prog_.find(name);
+        if (made == prog_.end()) {
+            const auto& code = *programs::all().at(name);
+            made = prog_.emplace(name, dev_.pipeline(code)).first;
+            uses_.resize((std::max)(uses_.size(), size_t(made->second) + 1));
+            uses_[size_t(made->second)] = uses(code);
+        }
+        for (auto& each : b) if (each < 0) each = none_;
+        int slot_of = -1;
+        if (open_ >= 0) { slot_of = int(gated_.size()); gated_.push_back({gx, gy, gz}); }
+        jobs_.push_back({made->second, {b[0], b[1], b[2], b[3], none_, none_}, p, gx, gy, gz, 0, slot_of, false, false});
+    }
+    // What go() gathers from here to the next gate runs only if the product of the guesses 0..k is `least` or more.
+    void gate(U k, float least) {
+        end_gate();
+        go("draft_gate", {res_, full_, args_, -1}, ops({k, asked_, U(gated_.size())}, {least}), 1);
+        jobs_.back().gate = true;
+        open_ = int(jobs_.size()) - 1;
+    }
+    void end_gate() {
+        if (open_ < 0) return;
+        Job& g = jobs_[size_t(open_)];
+        g.p[3] = U(gated_.size()) - g.p[2];
+        g.gx = up((std::max)(3 * g.p[3], g.p[1]), 64);
+        open_ = -1;
+    }
+    // Writes down what go() gathered, rank by rank as the model puts a recorded word down: a rank holds the programs that need only
+    // what earlier ranks made, read from their code, and one wait separates two ranks.
+    void flush() {
+        struct Used { size_t from, to; U wrote, read; };   // the first rank after those that write these bytes, and that read them
+        std::map<size_t, std::vector<Used>> used;          // by whole buffer
+        for (auto& job : jobs_) {
+            const auto each = [&](const auto& what) {
+                for (int i = 0; i < 6; ++i) if (const U use = uses_[size_t(job.id)][i]) {
+                    const auto [buf, from, to] = dev_.range(job.b[i]);
+                    what(used[buf], from, to, use);
+                }
+                if (job.gated >= 0) { const auto [buf, from, to] = dev_.range(args_); what(used[buf], from, to, U(1)); }
+            };
+            each([&](const std::vector<Used>& all, size_t from, size_t to, U use) {
+                for (const auto& u : all) if (u.from < to && from < u.to) job.rank = (std::max)(job.rank, use & 2 ? (std::max)(u.wrote, u.read) : u.wrote);
+            });
+            each([&](std::vector<Used>& all, size_t from, size_t to, U use) {
+                auto u = std::find_if(all.begin(), all.end(), [&](const Used& x) { return x.from == from && x.to == to; });
+                if (u == all.end()) u = all.insert(all.end(), {from, to, 0, 0});
+                if (use & 1) u->read = (std::max)(u->read, job.rank + 1);
+                if (use & 2) u->wrote = job.rank + 1;
+            });
+        }
+        std::stable_sort(jobs_.begin(), jobs_.end(), [](const Job& a, const Job& b) { return a.rank < b.rank; });
+        bool wrote_args = false;   // args_ready() follows the last program of a rank that holds a gate
+        for (size_t j = 0; j < jobs_.size(); ++j) {
+            wrote_args = wrote_args || jobs_[j].gate;
+            if (j + 1 == jobs_.size() || jobs_[j + 1].rank != jobs_[j].rank) { jobs_[j].ready = wrote_args; wrote_args = false; }
+        }
+        // What the last piece of this many jobs had too comes from the stretches kept with the card (kept.hpp).
+        stretches_.begin(dev_, jobs_.size(), dev_.recording_ahead());
+        stretches_.put(dev_, jobs_, 0, jobs_.size(), [&](const Job& job, bool wait) {
+            if (job.gated < 0) dev_.run(job.id, job.b, job.p, job.gx, job.gy, job.gz, wait);
+            else dev_.run_indirect(job.id, job.b, job.p, args_, size_t(job.gated) * 12, wait);
+            if (job.ready) dev_.args_ready();
+        });
+        stretches_.end();
+        jobs_.clear();
+        gated_.clear();
+    }
+    void mul(const Mat& m, int x, int y, U T, At a = {}) {
+        const U xs = a.xstep ? a.xstep : m.n0, ys = a.ystep ? a.ystep : m.n1;
+        const bool each = a.ids >= 0 || a.cycle;
+        const Push p{m.n0, m.n1, T, a.x0 / 4, a.y0, xs / 4, ys, m.row, each ? m.step : 0, a.share, a.cycle};
+        const std::string q = m.f->name;
+        const U groups = 128 / (std::max)(dev_.subgroup_size, 1u);
+        if (wide_words && (each || T < 16)) {   // the model's programs for a few inputs, chosen as Model::mul() chooses them
+            const bool large = m.n1 > 4096 && size_t(m.row) * m.n1 > 2'000'000;
+            if (large && T == 1 && wide_heads) { go("lane_" + q, {m.buf, x, y, a.ids}, p, up(m.n1, 4 * groups), T); return; }
+            const bool heavy = m.f->bytes * 8 >= 16 * m.f->block, two = T > 1 && !each;
+            const U rows = heavy ? 1 : !two ? size_t(m.n0) * m.n1 >= 4'000'000 ? 4 : 2 : size_t(m.n0) * m.n1 >= 2'000'000 || T > 2 ? 8 : 4;
+            const bool within = two && large && wide_heads;
+            Push u = p;
+            u[13] = bits(1.0f);
+            if (within) u[10] = 1;
+            go("few" + std::to_string(rows) + (two ? "x2_" : "_") + q, {m.buf, x, y, a.ids}, u, two ? up(T, 2) : T, few_groups(m.n0 / 32, m.n1, rows, within));
+        }
+        else if (each || T < 4) go("step_" + q, {m.buf, x, y, a.ids}, p, up(m.n1, 8), T);
+        else if (lanes_) go("side_" + q, {m.buf, x, y, -1}, p, up(m.n1, 2 * groups), up(T, 8));
+        else go("many_" + q, {m.buf, x, y, -1}, p, up(m.n1, 4), up(T, 8));
+    }
+    U few_groups(U groups, U n1, U rows, bool within) const {   // as Model's: how mulfew.comp divides 256 lanes
+        const U S = dev_.subgroup_size, all = 256 / S, span = within ? 1 : (std::min)(up(groups, S), all);
+        U wide = S;
+        while (wide > 4 && wide / 2 >= groups) wide /= 2;
+        return up(n1, all / span * (S / wide) * rows);
+    }
+    void norm(int x, Vec w, int y, U n, U rows, U repeat = 0, U x0 = 0) {
+        go("norm", {x, w.buf, y, -1}, ops({n, x0, 0, 1, 0, 0, rows, repeat}, {eps_, 1}), (std::min)(rows, 1024u), up(rows, 1024));
+    }
+    void mix(U count, int a, int b, int y, U kind, U curve = 0, float scale = 1) {
+        go("mix", {a, b, y, -1}, ops({count, 0, 0, 0, kind << 8 | curve, 0}, {scale, 1}), up(count, 256));
+    }
+    void copy(U rows, U n, int a, U a0, U as, int y, U y0, U ys) { go("copy", {a, y, -1, -1}, ops({rows, n, a0, as, y0, ys}), up(n, 64), rows); }
+    void turn(const char* name, int x, int to, U T, U heads, U pos, U row0, U rows, U turned) {   // rows: per head where it is put
+        go(name, {x, wave_, to, -1}, ops({T, heads, size_, pos, row0, rows, turned, 1}, {1.0f, 0.0f}),
+           name[0] == 's' ? up(size_, 128) : up(size_, 64), T, heads);
+    }
+    void add_streams(int gate, int part, U T) {   // x_[stream] += 2 sigmoid(gate[stream] / C) part
+        go("addgated", {x_, gate, part, -1}, ops({T, width_, streams_}, {2, 1.0f / float(streams_)}), up(width_, 64), T, streams_);
+    }
+
+    // -------------------------------------------------------------------------------------------- the layer
+    void read_streams(const Gates& h, U rows, U row = 0) {   // x_, from row `row` -> in_ (and inj_)
+        const U C = streams_, many = rows * C, narrow = h.down.n1;
+        norm(x_, h.norm, n_, width_, many, C, row * C * width_);
+        mul(h.down, n_, g_, rows);
+        mix(rows * narrow, g_, -1, g_, 0, 0, 1.0f / float(C));
+        mix(rows * narrow, g_, -1, h_, 0, 1);
+        mul(h.up, h_, u_, rows);
+        go("gather", {n_, u_, in_, -1}, ops({rows, width_, C}), up(width_, 64), rows);
+        if (h.inject) mul(h.inject, n_, inj_, rows);
+    }
+    void head(U row) {   // x_'s row -> logits_
+        read_streams(out_, 1, row);
+        mul(out_rows_, in_, logits_, 1);
+    }
+    void pick(U k) {   // logits_ -> res_[k]: the best and its probability among the list
+        const U n = U(words.size()), parts = (std::min)(most_parts, up(n, 4096));
+        go("draft_pick", {logits_, part_, -1, -1}, ops({n, parts}), parts);
+        go("draft_pickall", {part_, res_, -1, -1}, ops({parts, k}), 1);
+    }
+    // from: the states of T positions, from row `row`; e: the words after them, from row erow, or -1: em_ holds their vectors.
+    // -> x_: the drafter's state after the last of them, in row 0; the cells of pos.. are written. cells: no more than those.
+    void layer(int from, U row, U T, U pos, int e, U erow, bool cells = false) {
+        if (e >= 0) {
+            norm(e, enorm_, n_, width_, T, 0, erow * width_);
+            mul(e_proj_, n_, em_, T);
+        }
+        norm(from, hnorm_, n_, width_ * streams_, T, 0, row * width_ * streams_);
+        mul(h_proj_, n_, x_, T * streams_);
+        add_streams(zeros_, em_, T);   // 2 sigmoid(0) = 1: the word, added to every stream
+
+        read_streams(into_attn_, T);
+        mul(k_, in_, k2_, T); mul(v_, in_, v2_, T);
+        norm(k2_, knorm_, keys_, size_, T * stored_);
+        turn("store", keys_, kc_, T, stored_, pos, pos, context_, turned_);
+        turn("store", v2_, vc_, T, stored_, pos, pos, context_, 0);
+        if (cells) return;
+        if (T > 1) {   // only the last position goes on, in row 0
+            const U last = T - 1, state = streams_ * width_;
+            copy(1, state, x_, last * state, 0, x_, 0, 0);
+            copy(1, width_, in_, last * width_, 0, in_, 0, 0);
+            copy(1, streams_, inj_, last * streams_, 0, inj_, 0, 0);
+            pos += last;
+            T = 1;
+        }
+        mul(q_, in_, g_, T);
+        copy(T * heads_, size_, g_, 0, 2 * size_, qq_, 0, size_);       // each head's query, then the gate on what it says
+        copy(T * heads_, size_, g_, size_, 2 * size_, gate_, 0, size_);
+        norm(qq_, qnorm_, g_, size_, T * heads_);
+        turn("turn", g_, qh_, T, heads_, pos, 0, T, turned_);
+        attend(T, pos);
+        mix(T * heads_ * size_, gate_, a_, a_, 2, 4);
+        mul(o_, a_, y_, T);
+        add_streams(inj_, y_, T);
+
+        read_streams(into_ffn_, T);
+        experts(T);
+        add_streams(inj_, v2_, T);
+    }
+    void attend(U T, U pos) {   // qh_, kc_, vc_ -> a_
+        const U n = pos + T, line = (n + 3) & ~3u, group = heads_ / stored_;
+        const float scale = 1.0f / std::sqrt(float(size_));
+        if (T == 1) {   // every stored row is read once for the query heads that share it, as in the model's attend_few()
+            // In pieces that run side by side, as the model's: few cells make few workgroups, and one workgroup over thousands of
+            // cells is slow. The blend takes a run of cells each, and ADDRUNS adds the runs.
+            const U wide = size_ / 4, cols = wide >= 16 ? 16u : 8u, heads = up(group, 4) * 4;
+            need(group <= 32, "too many query heads per stored head");
+            const U down = (std::max)(up(group, 32), (std::min)(up(group, 4), up(16, up(n, 64))));
+            const U span = (std::min)(32u, up(up(group, down), 4) * 4);
+            const U run = (std::max)(64u, up(n, most_runs)), runs = up(n, run);
+            go("score1", {qh_, kc_, s_, -1}, ops({n, size_, context_, group, pos, 0, span}, {scale, 0, as_float(1), 0}), up(n, 64), up(group, span), stored_);
+            go("soft", {s_, -1, -1, -1}, ops({heads_, n}), heads_);
+            go("blend1", {s_, vc_, runs > 1 ? runs_ : a_, -1}, ops({n, size_, context_, group, run, runs, cols, heads}),
+               up(wide, cols) * up(group, heads), runs, stored_);
+            if (runs > 1) go("addruns", {runs_, -1, a_, -1}, ops({heads_ * wide, runs}), up(heads_ * wide, 64));
+            return;
+        }
+        need(line <= (context_ + 3 & ~3u), "the drafter's cells do not reach so far");
+        go("score", {qh_, kc_, s_, -1}, ops({T, n, size_, context_, 0, group, pos, 0}, {scale, 0}), up(n, 64), up(T, 4), heads_);
+        go("soft", {s_, -1, -1, -1}, ops({heads_ * T, n}), (std::min)(heads_ * T, 1024u), up(heads_ * T, 1024));
+        go("blend", {s_, vc_, a_, -1}, ops({T, n, size_, context_, 0, group, heads_}), up(size_, 16), up(T, 4), heads_);
+    }
+    void experts(U T) {   // in_ -> v2_
+        mul(router_, in_, r_, T);
+        go(pick_name(dev_, experts_, used_), {r_, -1, ids_, share_}, ops({T, experts_, used_, 0, 0, 1}, {1}), T);
+        const U rows = T * used_;
+        At each; each.ids = ids_; each.share = used_;
+        mul(xgate_, in_, g_, rows, each); mul(xup_, in_, u_, rows, each);
+        mix(rows * xgate_.n1, g_, u_, h_, 2, 1);
+        each.share = 1;
+        mul(xdown_, h_, g_, rows, each);
+        go("merge", {g_, share_, v2_, -1}, ops({T, used_, width_}), up(width_, 64), T);
+        mul(sgate_, in_, g_, T); mul(sup_, in_, u_, T);
+        mix(T * sgate_.n1, g_, u_, h_, 2, 1);
+        mul(sdown_, h_, y_, T);
+        mul(sweigh_, in_, sg_, T);
+        go("addgated", {v2_, sg_, y_, -1}, ops({T, width_, 1}, {1, 1}), up(width_, 64), T);
+    }
+};
+
+// ------------------------------------------------------------------------------------------------ what the walk needs of a model
+// A window of words read in one pass, whose later words can be taken back: read_each() reads it, and its states stay on the card
+// where the drafter takes them. A recurrent model that can be cut does that itself (set_cuttable(), keep_words()). One that cannot,
+// or whose card has no room for it, keeps its state before every window and, when a draft did not hold, returns to it and reads the
+// good words again.
+class Window {
+public:
+    // words: in the largest window.
+    Window(Model& model, U words) : m_(model), cut_(model.recurrent() && model.set_cuttable((std::min)(words, Model::window))) {}
+    // Reads words[0..count) at positions pos... The model has the scores after word t as its row t, until it reads again.
+    void read(const U* words, U count, U pos) {
+        if (m_.recurrent() && !cut_ && count > 1) slot_ = m_.keep(slot_);
+        last_.assign(words, words + count);
+        at_ = pos;
+        m_.read_each(words, count, pos);
+    }
+    // Forgets the words of the last read after the first `kept`.
+    void keep(U kept) {
+        if (kept >= last_.size() || !m_.recurrent()) return;   // attention cells are by position: later words write over them
+        if (cut_) { m_.keep_words(kept - 1); return; }        // kept is 1 or more: the word that was chosen
+        m_.go_back(slot_);
+        if (kept) m_.read(last_.data(), kept, at_);
+    }
+    int states() const { return m_.states(); }     // rows 0.. : after the words of the last read that are kept
+    void prepare(U count, U pos) { m_.prepare(count, pos); }
+
+private:
+    Model& m_;
+    bool cut_;
+    std::vector<U> last_;
+    U at_ = 0;
+    int slot_ = -1;
+};
+
+// Reads words[from..from+count) the model's usual way and gives the drafter the cells of those positions, except that of the last
+// word of the text: the word after it is not known yet. Returns the scores after the last word read; row: where its state is in
+// the model's states.
+inline const std::vector<float>& read_followed(Model& m, Drafter& f, const std::vector<U>& words, size_t from, size_t count, U& row) {
+    need(count && from + count <= words.size(), "nothing to read");
+    const auto before = m.progress;
+    size_t done = 0;
+    U last = 0;
+    m.progress = [&](U now, U count) {
+        const U some = now - U(done);     // the model has just read this many, and their states are on the card
+        const size_t at = from + done;
+        f.follow(m.states(), 0, words.data() + at + 1, U((std::min)(size_t(some), words.size() - 1 - at)), U(at));
+        done = now;
+        last = some;
+        if (before) before(now, count);
+    };
+    const std::vector<float>* scores = nullptr;
+    try { scores = &m.read(words.data() + from, U(count), U(from)); }
+    catch (...) { m.progress = before; throw; }
+    m.progress = before;
+    row = last - 1;
+    return *scores;
+}
+
+// ------------------------------------------------------------------------------------------------ the walk
+struct Drafting {
+    U most = 1;            // drafts in a window, at most; 0: none. Speed only, as `sure`.
+    float sure = 0.4f;     // a draft joins the window while the product of the probabilities is at least this
+    std::function<void(std::vector<U>&, size_t)> change;   // for tests: rewrite the window's drafts; the position of its first word
+};
+struct Written {
+    size_t words = 0, offered = 0, kept = 0, passes = 0;
+    double drafter_ms = 0, read_ms = 0, back_ms = 0;   // waiting for the drafter, reading windows, taking words back
+    std::array<size_t, 8> windows{};                    // by size - 1: how many, and their reading time
+    std::array<double, 8> window_ms{};
+    std::array<size_t, 7> tried{}, right{};             // by draft: offered with all before it right; right itself
+};
+
+// Writes up to `most` words after a prompt, with the same choices as one word at a time.
+// past: the words the model has read (the prompt), just now: it still has the scores after the last, whose state is row `row` of its states.
+// The drafter's cells of every earlier position must be there (read_followed()). pick(row, past) chooses a word from the model's scores;
+// said(word) is told it and answers false to stop.
+template <class Pick, class Said>
+Written write(Window& m, Drafter& f, std::vector<U>& past, U row, size_t most, const Drafting& how, Pick pick,
+              Said said) {
+    Written done;
+    if (!most || past.empty()) return done;
+    U id = pick(0, past);
+    done.words = 1;
+    bool more = said(id);
+    std::vector<U> next{id};     // the word after each position whose cell is still to be made: the last `next.size()` of past
+    U planned = 0;
+    auto mark = std::chrono::steady_clock::now();
+    const auto lap = [&](double& into) {
+        const auto now = std::chrono::steady_clock::now();
+        into += std::chrono::duration<double, std::milli>(now - mark).count();
+        mark = now;
+    };
+    while (more && done.words < most) {
+        const U p = U(past.size());   // id is word p, chosen and not read yet
+        if (p >= f.context()) break;
+        const U room = U((std::min)({size_t(how.most), size_t(Drafter::most_rows - 1), most - done.words - 1, size_t(f.context() - p - 1)}));
+        f.launch(m.states(), row, next.data(), U(next.size()), p - U(next.size()), room, how.sure);
+        m.prepare(planned ? planned : room + 1, p);     // the model's commands are written while the drafter runs
+        mark = std::chrono::steady_clock::now();
+        std::vector<U> window{id};
+        for (const auto& g : f.collect(how.sure)) window.push_back(g.word);
+        if (how.change) how.change(window, p);
+        if (const size_t fits = (std::min)(most - done.words, size_t(f.context() - p)); window.size() > fits) window.resize(fits);
+        const U T = U(window.size());
+        lap(done.drafter_ms);
+        m.read(window.data(), T, p);
+        double took = 0;
+        lap(took);
+        done.read_ms += took;
+        ++done.windows[(std::min)(T, U(8)) - 1];
+        done.window_ms[(std::min)(T, U(8)) - 1] += took;
+        ++done.passes;
+        U t = 0;
+        for (;;) {   // rows in order, and only while the word chosen was the draft
+            past.push_back(window[t]);
+            id = pick(t, past);
+            ++done.words;
+            more = said(id);
+            if (!more || done.words == most || t + 1 == T || window[t + 1] != id) break;
+            ++t;
+        }
+        done.offered += T - 1;
+        done.kept += t;
+        for (U j = 0; j + 1 < T && j <= t && j < 7; ++j) ++done.tried[j], done.right[j] += j < t;
+        mark = std::chrono::steady_clock::now();
+        m.keep(t + 1);
+        lap(done.back_ms);
+        planned = t + 1 == T ? T : 0;
+        next.assign(window.begin() + 1, window.begin() + t + 1);
+        next.push_back(id);
+        row = 0;
+    }
+    // The last cells, for a prompt that goes on from here.
+    f.follow(m.states(), row, next.data(), U(next.size()), U(past.size() - next.size()));
+    return done;
+}
+
+}  // namespace any

@@ -29,9 +29,20 @@ void native_router_topk(const float* logits, int32_t* ids, float* weights, int n
 // Istos: read once at the first call, the same outputs bit for bit either way: the plan by one warp for n_tok <= 4
 // (QE_ROUTER_GROUP=0: off) and the top-k by the guarded compact key (QE_ROUTER_SELECT=native: the shuffle loop, =wide:
 // two maxima; sm_80+); QE_ROUTER_SHADOW=1 runs the native kernel again and compares every output.
+// Istos: with `tell` the same launch reports to the host, for a step that is queued whole (qe::model::StepGates): each token's
+// experts in one 8-byte store (a byte each, by rank), which needs no fence because the host waits for a word that is not 0; and
+// where the table lacks an expert of a token, that token's input (n_embd floats) and behind the last of them, in *here, a bit for
+// every expert it lacks (token * 8 + rank). Only with the default plan and top-k; else false, nothing launched.
+struct RouterTell {
+    const float* x;             // [n_tok][n_embd] the experts' inputs, 16-byte aligned
+    int n_embd;
+    unsigned long long* ids;    // [n_tok], these three in page-locked mapped memory, by the card's addresses
+    float* x_host;              // [n_tok][n_embd]
+    unsigned long long* here;
+};
 bool native_router_topk_plan(const float* logits, int32_t* ids, float* weights, int n_tok, const unsigned long long* tab,
                              unsigned long long* grp_ptr, int32_t* grp_start, int32_t* ent_dst, int32_t* ent_tok, int32_t* n_groups,
-                             void* stream);
+                             void* stream, const RouterTell* tell = nullptr);
 /// Istos: QE_ROUTER_SHADOW=1: one line with the comparison counts so far when there were calls since the last line,
 /// else empty. Synchronizes the device: call it between generations.
 std::string native_router_shadow_line();

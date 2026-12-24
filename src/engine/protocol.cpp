@@ -112,6 +112,12 @@ ArgsResult parse_engine_args(const std::vector<std::string>& argv) {
             }
             continue;
         }
+        if (f == "--adapt-min-use") {   // the engine's own flag
+            double use = 0.0;
+            if (i + 1 >= argv.size() || !parse_double(argv[++i], use) || use < 0) return fail("--adapt-min-use needs a number >= 0");
+            a.adapt_min_use = use;
+            continue;
+        }
         const auto arity = strata_flag_arity(f);
         if (!arity) return fail("unknown argument: " + f);
         if (*arity > 0 && i + static_cast<size_t>(*arity) >= argv.size()) return fail(f + " needs a value");
@@ -151,6 +157,7 @@ ArgsResult parse_engine_args(const std::vector<std::string>& argv) {
         else if (f == "--adapt-every") { int64_t x = 0; if (!need_int(0, x)) return fail("--adapt-every needs an integer >= 0"); a.adapt_every = (int) x; }
         else if (f == "--adapt-swaps") { int64_t x = 0; if (!need_int(0, x)) return fail("--adapt-swaps needs an integer >= 0"); a.adapt_swaps = (int) x; }
         else if (f == "--adapt-decay") { if (!parse_double(v, d)) return fail("--adapt-decay needs a number"); a.adapt_decay = std::clamp(d, 0.0, 1.0); }
+        else if (f == "--adapt-min-gain") { if (!parse_double(v, d) || d < 0) return fail("--adapt-min-gain needs a number >= 0"); a.adapt_min_gain = d; }
         else if (f == "--short-read") { int64_t x = 0; if (!need_int(0, x)) return fail("--short-read needs an integer >= 0"); a.short_read = x; }
         else if (f == "--pool-workers") { int64_t w = 0; if (!need_int(0, w)) return fail("--pool-workers needs an integer >= 0"); a.pool_workers = (int) w; }
         else if (f == "--resident-budget-gib") {
@@ -283,14 +290,15 @@ Command parse_command(std::string_view line) {
                 }
             } else if (key == "capsite") {
                 cap_keys = true;
-                o.cap_res = o.cap_router = false;
+                o.cap_res = o.cap_mid = o.cap_router = false;
                 size_t a = 0;
                 for (;;) {
                     const size_t b = std::min(val.find(',', a), val.size());
                     const std::string sname = val.substr(a, b - a);
                     if (sname == "res") o.cap_res = true;
+                    else if (sname == "mid") o.cap_mid = true;
                     else if (sname == "router") o.cap_router = true;
-                    else return fail("capsite= takes res and/or router");
+                    else return fail("capsite= takes res, mid and/or router");
                     if (b == val.size()) break;
                     a = b + 1;
                 }

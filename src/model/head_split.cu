@@ -16,7 +16,7 @@
 // that the exact scores are the dense kernel's bits). The norms are rounded up and the bound is evaluated rounding
 // upward. Shadow mode (QE_HEAD_SPLIT=shadow) checks it against every dense score.
 //
-// Geometry: n_in = 2048 (Qwen4's head: 8 Q6_K blocks a row, 128 groups of 16 weights), T = 1..3 positions.
+// Geometry: n_in = 2048 (Qwen4's head: 8 Q6_K blocks a row, 128 groups of 16 weights), T = 1..4 positions.
 #include "model/head_split.hpp"
 
 #include <cuda_fp16.h>
@@ -345,6 +345,19 @@ __global__ void __launch_bounds__(kThreads) split_exact_kernel(View v, const int
     }
 }
 
+// Warp per row: every exact score, no bound.
+template<int W>
+__global__ void __launch_bounds__(kThreads) split_dense_kernel(View v, float* __restrict__ out) {
+    const int r = warp_index();
+    if (r >= v.rows) return;
+    float e[W];
+    exact_dot<W>(v, r, e);
+    if (leader()) {
+#pragma unroll
+        for (int p = 0; p < W; ++p) out[(size_t) p * (size_t) v.rows + (size_t) r] = e[p];
+    }
+}
+
 // Thread per row: stats[0] windows, [1] kept rows, [2] kept scores whose bits differ from dense, [3] dropped rows
 // whose dense score reaches a cut, [4] the most rows kept in one window, [5] windows that kept over 10% of the rows.
 template<int W>
@@ -372,14 +385,21 @@ __global__ void split_compare_kernel(const float* __restrict__ dense, const floa
     if (missed) atomicAdd(stats + 3, missed);
 }
 
+unsigned row_blocks(const SplitHead& h) { return (unsigned) ((h.rows + kWarps - 1) / kWarps); }
+
+template<int W>
+void run_dense(const SplitHead& h, const void* x_q8_1, float* logits, cudaStream_t s) {
+    split_pack_kernel<<<W, kG, 0, s>>>((const uint8_t*) x_q8_1, (int4*) h.act, h.xd, h.xnorm);
+    split_dense_kernel<W><<<row_blocks(h), kThreads, 0, s>>>(view(h), logits);
+}
+
 template<int W>
 void run(const SplitHead& h, const void* x_q8_1, float* logits, cudaStream_t s) {
     const View v = view(h);
     cudaMemsetAsync(h.keys, 0, (size_t) W * SplitHead::kBuckets * sizeof(unsigned long long), s);
     cudaMemsetAsync(h.count, 0, sizeof(int), s);
     split_pack_kernel<<<W, kG, 0, s>>>((const uint8_t*) x_q8_1, (int4*) h.act, h.xd, h.xnorm);
-    const unsigned row_blocks = (unsigned) ((h.rows + kWarps - 1) / kWarps);
-    split_screen_kernel<W><<<row_blocks, kThreads, 0, s>>>(v, logits, h.upper, h.keys);
+    split_screen_kernel<W><<<row_blocks(h), kThreads, 0, s>>>(v, logits, h.upper, h.keys);
     split_seed_kernel<W><<<(unsigned) (W * SplitHead::kBuckets / kWarps), kThreads, 0, s>>>(v, h.keys, h.seeds);
     split_cut_kernel<<<W, SplitHead::kBuckets, 0, s>>>(h.seeds, h.cut, h.k);
     split_compact_kernel<W><<<(unsigned) ((h.rows + kThreads - 1) / kThreads), kThreads, 0, s>>>(h.upper, h.cut, (int) h.rows,
@@ -455,7 +475,21 @@ void split_head_logits(const SplitHead& h, const void* x_q8_1, int T, float* log
     switch (T) {
         case 1: run<1>(h, x_q8_1, logits, stream); break;
         case 2: run<2>(h, x_q8_1, logits, stream); break;
-        default: run<3>(h, x_q8_1, logits, stream); break;
+        case 3: run<3>(h, x_q8_1, logits, stream); break;
+        default: run<4>(h, x_q8_1, logits, stream); break;
+    }
+}
+
+void split_head_dense(const SplitHead& h, const void* x_q8_1, int T, float* logits, cudaStream_t stream) {
+    for (int t = 0; t < T; t += SplitHead::kMaxT) {
+        const uint8_t* x = (const uint8_t*) x_q8_1 + (size_t) t * kQ8 * 36;
+        float* out = logits + (size_t) t * (size_t) h.rows;
+        switch (T - t) {
+            case 1: run_dense<1>(h, x, out, stream); break;
+            case 2: run_dense<2>(h, x, out, stream); break;
+            case 3: run_dense<3>(h, x, out, stream); break;
+            default: run_dense<4>(h, x, out, stream); break;
+        }
     }
 }
 
@@ -464,7 +498,8 @@ void split_head_compare(const SplitHead& h, const float* dense, const float* spl
     switch (T) {
         case 1: split_compare_kernel<1><<<blocks, kThreads, 0, stream>>>(dense, split, h.cut, h.count, (int) h.rows, stats); break;
         case 2: split_compare_kernel<2><<<blocks, kThreads, 0, stream>>>(dense, split, h.cut, h.count, (int) h.rows, stats); break;
-        default: split_compare_kernel<3><<<blocks, kThreads, 0, stream>>>(dense, split, h.cut, h.count, (int) h.rows, stats); break;
+        case 3: split_compare_kernel<3><<<blocks, kThreads, 0, stream>>>(dense, split, h.cut, h.count, (int) h.rows, stats); break;
+        default: split_compare_kernel<4><<<blocks, kThreads, 0, stream>>>(dense, split, h.cut, h.count, (int) h.rows, stats); break;
     }
 }
 

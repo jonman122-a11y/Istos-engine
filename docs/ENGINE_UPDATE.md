@@ -2,6 +2,24 @@
 
 This update expands Qwen4 decoding and adds a standalone vision encoder, CPU model inspection tools and recovery tests. It includes source and synthetic fixtures. Bring your own compatible checkpoints, tokenizer, packs and profiles.
 
+## Windows Desktop Preview 3.5
+
+[Download the Windows ZIP and checksum](https://github.com/jonman122-a11y/Istos-engine/releases/tag/v0.1.0-preview.3.5). Extract the entire ZIP into a new folder and open **Istos.exe**. Models and settings from 3.4 stay where they are.
+
+- **More models on any graphics card.** Model finder now runs GGUF files on Istos's [general Vulkan engine](../src/any/README.md), for NVIDIA, AMD and Intel graphics. It reads the tokenizer and chat template from the file and has an 8,192-token window. The CPU worker remains as a fallback.
+- **Kernel settings.** On the first load of such a model Istos asks ten short questions on each engine that works and keeps the faster one. You can override the choice.
+- **Folder tools.** On a built-in Qwen4 preset you can connect one folder. Qwen can then read and change its files. Writing can be switched off. Running commands is a separate switch that starts off. A file edit made with the tools can be undone. What a command did cannot.
+- **Skills and answer check.** Short guides join your message when they fit the task. With tools on, Istos sends an answer back once if it claims a test, a change or a search that did not happen.
+- **Chat Notes and Memory.** Chat Notes are off at first and save a readable summary beside the app. Memory is on at first and keeps facts in a file on this PC. You can read, delete or pause it.
+- **Faster Qwen4.** All CUDA executables are rebuilt from this source. See the [serving check](BENCHMARKS.md#december-24-serving-check).
+
+## December 24 source update
+
+- `src/any` is a general engine that uses Vulkan only. `serve/istos_any` adds an OpenAI-style chat endpoint. [Build it](BUILD.md#general-vulkan-engine) without CUDA or llama.cpp.
+- The CUDA engine has new kernels for hyper-connection mixing, routing and attention, optional 8-bit hyper-connection weights (`STRATA_HC_Q8`), a drafting depth that follows measured acceptance, table rows that are read ahead, and expert exchange between GPU and CPU during prompts and generation.
+- An unmodified BF16 Qwen4 can run with its experts on the CPU.
+- The CPU worker can prepare the next prompt while you are not typing. This option is experimental.
+
 ## Windows Desktop Preview 3.4
 
 [Download the Windows ZIP and checksum](https://github.com/jonman122-a11y/Istos-engine/releases/tag/v0.1.0-preview.3.4). Extract the entire ZIP into a new folder and open **Istos.exe**. The [quick start](../README.md#get-started) covers in-app chat and optional tools.

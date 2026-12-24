@@ -1,0 +1,54 @@
+// y = W x for one input at a time. Each subgroup sums its own few rows, so nothing is shared and nobody waits.
+// The host counts workgroups by the card's subgroup size. ids may name an expert.
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+#ifndef ROWS
+#define ROWS 4
+#endif
+layout(local_size_x = 128) in;
+layout(std430, binding = 0) readonly buffer W { uint w[]; };
+layout(std430, binding = 1) readonly buffer X { vec4 x[]; };
+layout(std430, binding = 1) readonly buffer XH { uvec4 xh[]; };   // see mulfew.comp
+layout(std430, binding = 2) writeonly buffer Y { float y[]; };
+layout(std430, binding = 3) readonly buffer Ids { uint ids[]; };
+layout(push_constant) uniform Push { uint n0, n1, T, x0, y0, xStep, yStep, rowWords, expertWords, share, cycle, act, second; float scale; uint shortIn; } p;
+#include "weights.glsl"
+void main() {
+    uint t = gl_WorkGroupID.y, row0 = (gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID) * ROWS, groups = p.n0 >> 5;
+    if (row0 >= p.n1) return;
+    if (p.expertWords != 0 && p.cycle == 0 && ids[t] == 0xffffffffu) return;   // an expert that lies elsewhere (model.hpp)
+    uint base = row0 * p.rowWords + (p.expertWords != 0 ? (p.cycle != 0 ? t % p.cycle : ids[t]) * p.expertWords : 0);
+    uint from = p.x0 + t / p.share * p.xStep;
+    precise float acc[ROWS];
+    for (uint r = 0; r < ROWS; ++r) acc[r] = 0;
+    for (uint g = gl_SubgroupInvocationID; g < groups; g += gl_SubgroupSize) {
+        vec4 a[8];
+        if (p.shortIn != 0) [[unroll]] for (uint j = 0; j < 4; ++j) {
+            uvec4 v = xh[p.shortIn - 1 + ((from + g * 8) >> 1) + j];
+            a[2u * j] = vec4(unpackHalf2x16(v.x), unpackHalf2x16(v.y));
+            a[2u * j + 1u] = vec4(unpackHalf2x16(v.z), unpackHalf2x16(v.w));
+        }
+        else [[unroll]] for (uint j = 0; j < 8; ++j) a[j] = x[from + g * 8 + j];
+#ifndef PLAIN
+        vec2 all_ = bulk(a);
+#endif
+        for (uint r = 0; r < ROWS; ++r) {
+            if (row0 + r >= p.n1) break;
+            vec4 c[8];
+            vec2 s, m;
+            codes(base + r * p.rowWords, g, c, s, m);
+#ifdef PLAIN
+            acc[r] += product_of(a, c, s, m, vec2(0));
+#else
+            acc[r] += product_of(a, c, s, m, all_);
+#endif
+        }
+    }
+    for (uint r = 0; r < ROWS; ++r) {
+        float s = subgroupAdd(acc[r]);
+        if (p.shortIn != 0) s *= 32.0;
+        if (subgroupElect() && row0 + r < p.n1) y[p.y0 + t * p.yStep + row0 + r] = s;
+    }
+}

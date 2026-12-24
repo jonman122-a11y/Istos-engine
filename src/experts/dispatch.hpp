@@ -3,6 +3,7 @@
 // The CPU side binds the vendored Strata CPU kernels (ggml-cpu's vec_dot for a lone token, Strata's AVX-512/AVX2
 // multi-token kernels for groups), exactly as Strata's pool computes an expert: quantize x with the gate/up type's
 // vec_dot type, h[r] = silu(gate_r . x) * (up_r . x), quantize h with the down type's vec_dot type, y[c] = down_c . h.
+// Experts in 16-bit floats (BF16, F16) take x and h unrounded instead (float16_rows.hpp).
 // The GPU side (grouped kernels per format) is bound in the CUDA build (layer graph); this header is CPU-only.
 #pragma once
 #include <cstdint>

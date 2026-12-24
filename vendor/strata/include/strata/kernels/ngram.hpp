@@ -1,6 +1,6 @@
 // Vendored from Strata (MIT licence), speed-v2 tree 78c1fda0, path include/strata/kernels/ngram.hpp.
 // Copyright (c) 2026 Niko1221 and the Strata contributors. Full notice: vendor/strata/LICENSE.
-// Modified by Istos Engine (formerly qwen-engine): model areas (n_embd, PLE head dim and HC from core/geometry.hpp).
+// Modified by Istos Engine (formerly qwen-engine): model areas (n_embd, PLE head dim and HC from core/geometry.hpp); issue_batch (a prompt chunk's rows read ahead).
 // include/strata/kernels/ngram.hpp - P2.S4: the PLE n-gram hash and the per-layer token table.
 //
 // Two halves that share nothing but the row indices they exchange:
@@ -27,6 +27,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 #include "strata/core/geometry.hpp"
 
@@ -191,6 +192,13 @@ public:
     /// as ONE reader request - page dedupe and sort across the whole batch, the reader's full queue depth.  Not
     /// while a single-token `issue` is pending.  The mapped mode gathers row by row.
     bool gather_batch(const uint32_t* rows, size_t n_tokens, float* out, std::string& err);
+    /// Istos: the same into a vector, which gets the right size; rows that `issue_batch` has read move there uncopied.
+    bool gather_batch(const uint32_t* rows, size_t n_tokens, std::vector<float>& out, std::string& err);
+    /// Istos: a helper thread reads and decodes these rows for a later `gather_batch`; this call returns at once (Direct
+    /// mode; the mapped mode ignores it). The `gather_batch` that asks for exactly these rows waits for them; any other
+    /// one waits too and then reads its own, now from the row cache where the two overlap. One batch at a time: a
+    /// second call while one is waiting is ignored.
+    void issue_batch(const uint32_t* rows, size_t n_tokens);
 
     /// Fault injection (Direct mode): every row read completes no earlier than `us` after issue.
     void set_injected_delay_us(double us);

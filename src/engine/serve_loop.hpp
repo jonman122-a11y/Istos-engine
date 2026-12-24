@@ -72,6 +72,9 @@ public:
     void push_eof();
     // Blocks until a line or EOF; false at EOF with no line left.
     bool pop(std::string& line);
+    // Set before starting the reader. One optional slice on the serve thread
+    // after an idle interval, then check for input before each further slice.
+    std::function<bool()> idle_step;
     // At the start of the request just popped: the stop flag is set exactly when a STOP aimed at it has arrived.
     void begin_request();
     std::atomic<bool>& stop_flag() { return stop_; }

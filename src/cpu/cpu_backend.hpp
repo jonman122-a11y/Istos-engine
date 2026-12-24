@@ -20,8 +20,10 @@ struct Options {
     int vk_layers = 0;
     PrefixMode prefix_mode = PrefixMode::Off;
     bool avx2_greedy = false;
+    bool idle_prepare = false;
 };
 struct Engine : serve::Backend {
+    virtual bool idle_slice() = 0;
     virtual std::vector<int64_t> format(const std::string& text) const = 0;
     virtual std::string piece(int32_t token) const = 0;
     virtual bool terminal(int32_t token) const = 0;

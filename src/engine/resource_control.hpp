@@ -42,10 +42,12 @@ inline unsigned budget(unsigned n, unsigned elapsed_ms, unsigned& credit) {
 class Channel {
 #ifdef _WIN32
     volatile LONG* words_ = nullptr;
+    bool idle_reader_ = false;
 #endif
 public:
-    Channel() {
+    explicit Channel(bool idle_reader = false) {
 #ifdef _WIN32
+        idle_reader_ = idle_reader;
         char name[64]{};
         const DWORD n = GetEnvironmentVariableA("ISTOS_DESKTOP_RESOURCE", name, sizeof(name));
         if (!n || n >= sizeof(name)) return;
@@ -55,8 +57,10 @@ public:
             key.substr(prefix.size()).find_first_not_of("0123456789abcdef") != std::string_view::npos) return;
         HANDLE h = OpenFileMappingA(FILE_MAP_WRITE, FALSE, name);
         if (!h) return;
-        words_ = static_cast<volatile LONG*>(MapViewOfFile(h, FILE_MAP_WRITE, 0, 0, 16));
+        words_ = static_cast<volatile LONG*>(MapViewOfFile(h, FILE_MAP_WRITE, 0, 0, idle_reader ? 20 : 16));
         CloseHandle(h);
+#else
+        (void)idle_reader;
 #endif
     }
     Channel(const Channel&) = delete;
@@ -87,6 +91,17 @@ public:
         if (words_) return level(static_cast<uint32_t>(words_[0]), GetTickCount64() / 1000);
 #endif
         return 0;
+    }
+    // The additional word is provided only by the opt-in Desktop CPU mode.
+    // A missing sensor or a stale reading never grants background work.
+    bool idle_allowed() const {
+#ifdef _WIN32
+        if (words_ && idle_reader_) {
+            const auto stamp = static_cast<uint32_t>(words_[4]);
+            return stamp && static_cast<uint32_t>(GetTickCount64() / 1000 - stamp) <= 20 && !cooling();
+        }
+#endif
+        return false;
     }
     void record_pause() {
 #ifdef _WIN32

@@ -1,6 +1,6 @@
 // Vendored from Strata (MIT licence), speed-v2 tree 78c1fda0, path include/strata/core/native_head.hpp.
 // Copyright (c) 2026 Niko1221 and the Strata contributors. Full notice: vendor/strata/LICENSE.
-// Unmodified except for this note.
+// Modified by Istos Engine: drop_weights; a BF16 head.
 #pragma once
 
 #include <cstddef>
@@ -12,7 +12,8 @@ namespace strata::core {
 
 /// Opt-in native output projection. Uploads unchanged GGUF blocks once at startup and owns its
 /// activation scratch. The normal canonical head remains available for numerical A/B comparisons.
-/// Plan v0.3 P6: any type the native MMVQ takes (Q5_K in the Q2_0 / IQ3_XXS files, IQ4_XS in IQ2_XS).
+/// Plan v0.3 P6: any type the native MMVQ takes (Q5_K in the Q2_0 / IQ3_XXS files, IQ4_XS in IQ2_XS). Istos: or BF16
+/// (type 30), whose product reads the float input (bf16_gemv_fp32_mmvf).
 /// `load` takes the model's shards (strata::gguf_split_paths): the architecture is checked on the first, the
 /// tensor is read from the shard that holds it.
 class NativeHead {
@@ -24,6 +25,8 @@ public:
 
     bool load(const std::vector<std::string>& shards, int64_t n_in, int64_t n_out, std::string& err);
     void unload();
+    /// Free the GGUF blocks and keep the type and sizes, for a caller that holds the same weights in another layout.
+    void drop_weights();
     bool run(const float* mixed, float* logits, void* stream, std::string& err) const;
     /// Isolated SC117 output-adapter experiment: F32 output.lora_a/b, rank <= 16.
     bool load_lora(const std::string& path, float user_scale, std::string& err);

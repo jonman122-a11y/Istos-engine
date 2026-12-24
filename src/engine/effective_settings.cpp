@@ -30,7 +30,7 @@ constexpr Retired kRetired[] = {
 Settings resolve(const protocol::EngineArgs& a, const Env& env) {
     Settings s;
     if (a.kv != s.kv)
-        s.notes.push_back("--kv " + a.kv + " is not used: this engine keeps its KV cache in int8");
+        s.notes.push_back("--kv " + a.kv + " is not used: this engine keeps its KV cache in int8 (QE_DEPTH_KV=f16: 16-bit floats)");
     ConversationCache& c = s.conv;
     // the backend's own parsing, unchanged (model_backend.cpp before this file)
     if (const char* v = env("QE_CONV_CHECKPOINTS")) c.checkpoints = (size_t) std::max(0, std::atoi(v));

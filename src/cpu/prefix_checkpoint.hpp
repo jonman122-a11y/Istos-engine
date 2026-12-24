@@ -88,8 +88,9 @@ class PrefixHistory {
 public:
     PrefixCheckpoint foreground, previous, public_template;
 
-    size_t remaining_bytes() const {
-        return prefix_cache_bytes - foreground.bytes() - previous.bytes() - public_template.bytes();
+    size_t remaining_bytes(size_t limit = prefix_cache_bytes) const {
+        const size_t held = foreground.bytes() + previous.bytes() + public_template.bytes();
+        return limit > held ? limit - held : 0;
     }
 
     void clear_private() {

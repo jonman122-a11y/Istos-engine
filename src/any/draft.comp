@@ -1,0 +1,84 @@
+// The drafter's own programs, so that a whole chain of guesses is one submission: the pick is made on the card, and the next
+// step takes the picked word's vector from a table on the card. draft.hpp says how they are used.
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+layout(push_constant) uniform Push { uint u[8]; float f[8]; } p;
+
+#if defined(PICK)   // the best of a part of the scores, and how much all of them weigh against it
+// u: words, parts. One workgroup a part; each leaves (best score, its place, sum of exp(score - best score)).
+layout(local_size_x = 128) in;
+layout(std430, binding = 0) readonly buffer A { float v[]; };
+layout(std430, binding = 1) writeonly buffer B { vec4 part[]; };
+shared float best_[128], sum_[128];
+shared uint at_[128];
+void main() {
+    uint n = p.u[0], parts = p.u[1], g = gl_WorkGroupID.x, me = gl_LocalInvocationIndex;
+    uint each = (n + parts - 1) / parts, from = g * each, to = min(n, from + each), at = from + me;
+    float best = -3.0e38, sum = 0;
+    for (uint i = from + me; i < to; i += 128) {
+        float x = v[i];
+        if (x > best) { sum *= exp(best - x); best = x; at = i; }
+        sum += exp(x - best);
+    }
+    best_[me] = best; sum_[me] = sum; at_[me] = at;
+    barrier();
+    if (me != 0) return;
+    for (uint i = 1; i < 128; ++i) {   // of equal scores the lower place wins, as on the processor
+        float x = best_[i];
+        if (x > best || (x == best && at_[i] < at)) { sum *= exp(best - x); best = x; at = at_[i]; sum += sum_[i]; }
+        else sum += sum_[i] * exp(x - best);
+    }
+    part[g] = vec4(best, uintBitsToFloat(at), sum, 0);
+}
+
+#elif defined(PICKALL)   // the parts' bests -> the guess: (place, probability). u: parts, which guess
+layout(local_size_x = 1) in;
+layout(std430, binding = 0) readonly buffer A { vec4 part[]; };
+layout(std430, binding = 1) writeonly buffer B { uvec2 guess[]; };
+void main() {
+    float best = part[0].x, sum = part[0].z;
+    uint at = floatBitsToUint(part[0].y);
+    for (uint i = 1; i < p.u[0]; ++i) {
+        float x = part[i].x;
+        if (x > best) { sum *= exp(best - x); best = x; at = floatBitsToUint(part[i].y); sum += part[i].z; }
+        else sum += part[i].z * exp(x - best);
+    }
+    guess[p.u[1]] = uvec2(at, floatBitsToUint(1.0 / sum));
+}
+
+#elif defined(GATE)   // does the chain go on after guess k: the product of the probabilities so far. If not, the programs that
+// follow get no groups and the later guesses the probability 0. u: k, guesses in all, first of those programs, how many; f: the least product.
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer A { uvec2 guess[]; };
+layout(std430, binding = 1) readonly buffer B { uint full[]; };
+layout(std430, binding = 2) writeonly buffer C { uint args[]; };
+void main() {
+    float product = 1;
+    for (uint j = 0; j <= p.u[0]; ++j) product *= uintBitsToFloat(guess[j].y);
+    bool on = product >= p.f[0];
+    uint i = gl_GlobalInvocationID.x;
+    if (i < 3 * p.u[3]) args[3 * p.u[2] + i] = on ? full[3 * p.u[2] + i] : 0;
+    if (!on && p.u[0] + 1 + i < p.u[1]) guess[p.u[0] + 1 + i] = uvec2(0, 0);
+}
+
+#elif defined(FETCH)   // the guessed word's row of the half-precision table. u: width, which guess
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer A { uint table[]; };
+layout(std430, binding = 1) readonly buffer B { uvec2 guess[]; };
+layout(std430, binding = 2) writeonly buffer C { float y[]; };
+void main() {
+    uint half_ = p.u[0] >> 1, i = gl_GlobalInvocationID.x;
+    if (i >= half_) return;
+    vec2 v = unpackHalf2x16(table[guess[p.u[1]].x * half_ + i]);
+    y[2 * i] = v.x; y[2 * i + 1] = v.y;
+}
+
+#elif defined(PACK)   // floats into the half-precision table. u: pairs, where in the table
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer A { float x[]; };
+layout(std430, binding = 1) writeonly buffer B { uint table[]; };
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i < p.u[0]) table[p.u[1] + i] = packHalf2x16(vec2(x[2 * i], x[2 * i + 1]));
+}
+#endif

@@ -29,6 +29,17 @@ Run `build-qwen4/istos-qwen4.exe` with the [prepared pack example](MODEL_AREAS.m
 
 The native executable speaks the Strata protocol over standard input and output. Use the [Strata front end](https://github.com/Niko1221/Strata) for HTTP.
 
+## General Vulkan engine
+
+This engine needs neither CUDA nor llama.cpp. Install a Vulkan SDK, Python 3.11 or newer, CMake and Ninja, open an x64 Visual Studio Developer Command Prompt and run:
+
+```powershell
+.\build-any.cmd
+.\build-any\istos-any.exe --self-test
+```
+
+The build compiles about 900 shader variants and takes several minutes. [Run it and see what it supports](../src/any/README.md).
+
 ## GTX 1060 with 6 GiB
 
 Use a separate x64 Developer PowerShell with **CUDA 12.9** first on PATH and the same pinned ggml checkout as in [Shared setup](#shared-setup). Keep its DLLs separate from CUDA 13. The Pascal build is an experimental native text backend for a prepared Qwen4 IQ3_XXS pack. Select exactly `61-real` in its own build directory. Mixed architecture builds, Flash-Next, FP8 and Trellis are outside this path.

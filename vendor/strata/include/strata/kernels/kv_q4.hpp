@@ -1,6 +1,6 @@
 // Vendored from Strata (MIT licence), speed-v2 tree 78c1fda0, path include/strata/kernels/kv_q4.hpp.
 // Copyright (c) 2026 Niko1221 and the Strata contributors. Full notice: vendor/strata/LICENSE.
-// Unmodified except for this note.
+// Extended for Istos' resident compressed cache.
 // include/strata/kernels/kv_q4.hpp - Q4_0 KV storage with Walsh-Hadamard rotation for the QSA layers (`--kv q4_0`).
 //
 // From PR #21 (code-martin). K and V are rotated by the orthonormal 256-point Hadamard matrix H before they are
@@ -43,6 +43,13 @@ inline uint64_t kv_q4_bytes_per_cell(const QsaShapes& s) {
 /// Orthonormal Fast Walsh-Hadamard Transform of rows of 256 floats (scale 1/16): its own inverse.
 void fwht256_cuda(const float* src, float* dst, int64_t n_rows, void* stream);
 inline void fwht256_inplace_cuda(float* data, int64_t n_rows, void* stream) { fwht256_cuda(data, data, n_rows, stream); }
+
+/// Append unrotated projected K/V from contiguous token rows at step[token][kStepPos].
+/// With `k_scale`, store K as INT8 and V as rotated Q4_0. Otherwise both are rotated Q4_0.
+/// The corresponding reader must inverse-transform the attention result, and rotate Q only in Q4/Q4 mode.
+void kv_append_packed_steps(uint8_t* k, uint8_t* v, uint16_t* k_scale, const int32_t* page_table,
+                            const int32_t* steps, const float* keys, const float* values, int n_tokens,
+                            const QsaShapes& s, void* stream);
 
 /// Append the (already rotated) cell at step[kStepPos]. With a host copy (KV streaming) it is written there too,
 /// and to VRAM only if its block is resident.

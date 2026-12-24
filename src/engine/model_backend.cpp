@@ -4,7 +4,7 @@
 //
 // Startup values are resolved once (engine/effective_settings.hpp) and so is placement (engine/strata_residency.hpp,
 // Strata's pinned ranking, with no tail skip unless STRATA_ROUTE_TAIL_SKIP asks for one). A request this backend
-// cannot serve (control vectors, the router capture site, an unknown adapter) is refused, and serve stays up.
+// cannot serve (control vectors, an unknown adapter) is refused, and serve stays up.
 #include "engine/model_backend.hpp"
 
 #include <algorithm>
@@ -56,7 +56,10 @@ public:
     std::vector<std::pair<std::string, Adapter>> adapters;   // in load order
     std::string active;                                      // the id last activated ("" = none)
     std::vector<int> cap_layers;                             // the running SCORE's capture
-    std::vector<std::vector<float>> cap_data;
+    std::vector<std::vector<float>> cap_data;                // the residuals, where they are asked for
+    hooks::RouterRows cap_routes;                            // the router's choices, where they are
+    std::vector<std::vector<float>> cap_mid_data;            // and the residual between mixer and experts
+    bool cap_res = false, cap_mid = false, cap_router = false;   // which of these
     int64_t cap_lo = 0, cap_hi = 0;
     int64_t cap_base = -1;   // the position of cap_data's first row (the first captured window's start)
     bool capturing = false;
@@ -255,7 +258,7 @@ public:
     protocol::InfoFields info() const override {
         protocol::InfoFields f;
         f.context = args.max_context;
-        f.kv = eff.kv;   // what the replay keeps, not the --kv argument (effective_settings.hpp)
+        f.kv = replay->kv_encoding();   // the allocated cache, including experimental packed layouts
         if (eff.conv.checkpoints > 0) {
             f.conversation_cache_slots = (int64_t) eff.conv.checkpoints;
             f.conversation_cache_mib = eff.conv.cache_mib;
@@ -283,6 +286,7 @@ public:
         const auto t0 = Clock::now();
         cancelled = false;
         read_n = 0;
+        if (!replay->keep_routing(capturing && cap_router, err)) return false;
         if (start == 0) {
             session.clear();
             cells.clear();
@@ -301,7 +305,7 @@ public:
         const bool single_prompt = replay->dflash2_ready() && std::getenv("QE_DFLASH2_DIAG_AT") &&
                                    single_env && std::strcmp(single_env, "1") == 0;
         if (batched && !single_prompt && (!capturing || cap_lo >= first_window_at) && embd_rows == nullptr && first_window_at - start >= std::max(short_read, prompt_min)) {
-            const int64_t cmax = replay->prompt_begin(first_window_at - start, err);
+            const int64_t cmax = replay->prompt_begin(first_window_at - start, err, start);
             if (cmax < 0) return false;
             struct EndRead {
                 model::GpuLayerReplay* r; bool done = false;
@@ -315,7 +319,9 @@ public:
                     return true;
                 }
                 const int T = (int) std::min<int64_t>(cmax, next_save(p_from, first_window_at) - p_from);
-                if (!replay->prompt_chunk(ids.data() + p_from, ids.data() + p_from + 1, p_from, T, err)) return false;
+                const int64_t rest_from = p_from + T;
+                const int follow = rest_from < first_window_at ? (int) std::min<int64_t>(cmax, next_save(rest_from, first_window_at) - rest_from) : 0;
+                if (!replay->prompt_chunk(ids.data() + p_from, ids.data() + p_from + 1, p_from, T, err, follow)) return false;
                 session.insert(session.end(), ids.begin() + p_from, ids.begin() + p_from + T);
                 cells.insert(cells.end(), ids.begin() + p_from, ids.begin() + p_from + T);
                 p_from += T;
@@ -341,9 +347,13 @@ public:
             // used to, about 2 MiB a position with cap=all); the windows are consecutive, so the rows are too
             const bool cap_this = capturing && p + T > cap_lo && p < cap_hi;
             if (cap_this && cap_base < 0) cap_base = p;
-            if (!replay->forward_window(ids.data() + p, p, T, logits.data(), cap_layers, cap_this ? &cap_data : nullptr, err,
-                                        embd_rows ? embd_rows->data() + p : nullptr))
+            if (!replay->forward_window(ids.data() + p, p, T, logits.data(), cap_layers, cap_this && (cap_res || cap_mid) ? &cap_data : nullptr, err,
+                                        embd_rows ? embd_rows->data() + p : nullptr, cap_this && cap_mid ? &cap_mid_data : nullptr))
                 return false;
+            if (cap_this && cap_router) {
+                const model::StepRouting r = replay->routing();
+                cap_routes.add(r.ids, r.weights, T, T);
+            }
             // the draft layer's cells: row t pairs the final residual at p + t with the token at p + t + 1 (the
             // prompt's last cell has no next token yet: the first draft round catches it up)
             if (mtp_fill && p + T < (int64_t) ids.size() && !replay->mtp_prefill(T, ids.data() + p + 1, p, err)) return false;
@@ -439,7 +449,7 @@ public:
         // under the same adapter, the read resumes there. At most n-1 tokens are reused: the last prompt token is
         // always fed. Anything else starts from token 0.
         int64_t start = 0;
-        if (!session.empty() && session_adapter == active && (int64_t) session.size() <= n - 1 &&
+        if (!replay->mtp_ring_active() && !session.empty() && session_adapter == active && (int64_t) session.size() <= n - 1 &&
             std::equal(session.begin(), session.end(), ids.begin()))
             start = (int64_t) session.size();
         session_adapter = active;
@@ -503,6 +513,13 @@ public:
         if (cancelled) { r.done.finish = protocol::Finish::Cancel; return r; }
         const auto t1 = Clock::now();
         r.done.finish = protocol::Finish::Length;
+        auto step_failed = [&] {   // the conversation is lost, and the engine unless only the processor was held up
+            session.clear();
+            drop_ckpts();
+            r.kind = replay->stalled() ? serve::GenOutcome::Kind::Refused : serve::GenOutcome::Kind::Fatal;
+            r.error = err;
+            return r;
+        };
         if (use_draft) {
             // Draft and verify (Strata's serve loop, generate.cpp:13328-13552): a window is
             // the token to feed and the drafts after it; row t's pick is the model's token after window[t]; drafts
@@ -580,7 +597,8 @@ public:
             // recomputes the accept count from the picks and stops on any difference.
             static const bool dev_accept_on = [] { const char* v = std::getenv("QE_DEV_ACCEPT"); return v && v[0] == '1'; }();
             static const float dev_cum_thr = [] { const char* v = std::getenv("QE_SPEC_CUM"); return v && *v ? (float) std::atof(v) : 0.0f; }();
-            const bool dev_accept = dev_accept_on && !dflash && (dev_picks || dev_sample) && min_p <= 0.0f && dev_cum_thr <= 0.0f;
+            const bool dev_accept = dev_accept_on && !replay->mtp_ring_active() && !dflash &&
+                                    (dev_picks || dev_sample) && min_p <= 0.0f && dev_cum_thr <= 0.0f;
             const int fused_steps = std::min(mtp_spec - 1, 15);
             struct DeferOff { model::GpuLayerReplay* r; ~DeferOff() { r->set_defer_head_wait(false); } } defer_off{replay.get()};
             while (!done && made < req.max_new) {
@@ -590,7 +608,7 @@ public:
                     const bool fused_want = dev_accept && T >= 2 && fused_steps >= 1 && p + T - 1 + fused_steps < max_context - 1;
                     replay->set_defer_head_wait(fused_want);
                     if (loop_prof) { lp_rest += lp_ms(lp_t, lp_now()); lp_t = lp_now(); }
-                    if (!replay->forward_window(window, p, T, logits.data(), {}, nullptr, err)) return fatal(err);
+                    if (!replay->forward_window(window, p, T, logits.data(), {}, nullptr, err)) return step_failed();
                     fused = fused_want && replay->window_full();
                     replay->set_defer_head_wait(false);
                     if (loop_prof) { lp_fwd += lp_ms(lp_t, lp_now()); lp_t = lp_now(); ++lp_windows; }
@@ -683,6 +701,7 @@ public:
                 int nd = 0;
                 if (loop_prof) { lp_rest += lp_ms(lp_t, lp_now()); lp_t = lp_now(); }
                 if (trace_draft) round_start = lp_now();
+                replay->expect(outv + a, 1);   // the next window starts with it
                 if (fused) nd = nd_fused;   // the drafts came with the window's one wait
                 else if (!replay->propose_drafts(T, outv, p, a, mtp_spec - 1, min_p, drafts, dprob, nd, err)) return fatal(err);
                 if (trace_draft) verify_start = lp_now();
@@ -762,12 +781,7 @@ public:
                 const int32_t tok = (int32_t) top;
                 ids.push_back(tok);
                 pick_row = 0;
-                if (!replay->forward_window(&tok, pos, 1, logits.data(), {}, nullptr, err)) {
-                    session.clear();
-                    r.kind = serve::GenOutcome::Kind::Fatal;
-                    r.error = err;
-                    return r;
-                }
+                if (!replay->forward_window(&tok, pos, 1, logits.data(), {}, nullptr, err)) return step_failed();
                 session.push_back(tok);
                 if (!req.image) { cells.resize((size_t) pos); cells.push_back(tok); }
                 if (dev_greedy) on_device = true;
@@ -818,8 +832,7 @@ public:
             cap_hi = req.cap_to < 0 ? P : req.cap_to;
             if (cap_layers.empty()) cap_err = "capture: cap= names no layer";
             else if (cap_layers.back() >= g.n_layers) cap_err = "capture: layers are 0.." + std::to_string(g.n_layers - 1);
-            else if (req.cap_router) cap_err = "capture: the router site is not supported by this engine yet";
-            else if (!req.cap_res) cap_err = "capture: capsite= names no site";
+            else if (!req.cap_res && !req.cap_mid && !req.cap_router) cap_err = "capture: capsite= names no site";
             else if (req.cap_file.empty()) cap_err = "capture: capfile= is required";
             else if (cap_lo < req.from - 1) cap_err = "capture: capfrom must be >= from-1 (" + std::to_string(req.from - 1) + "): only the scored part's verify windows capture";
             else if (cap_hi > P) cap_err = "capture: capto must be <= " + std::to_string(P) + " (the last id is only a target)";
@@ -829,7 +842,12 @@ public:
                 r.error = cap_err;
                 return r;
             }
+            cap_res = req.cap_res;
+            cap_mid = req.cap_mid;
+            cap_router = req.cap_router;
             cap_data.assign(cap_layers.size(), {});
+            cap_mid_data.assign(cap_layers.size(), {});
+            cap_routes.start(cap_layers, g.n_expert_used);
         }
         auto on_window = [&](int64_t p, int T, const float* lg) {
             for (int t = 0; t < T; ++t) {
@@ -862,6 +880,9 @@ public:
             c.n_layers = g.n_layers; c.hc = g.hc; c.n_embd = g.n_embd; c.k = g.n_expert_used;
             c.from = cap_lo; c.to = cap_hi;
             c.layers = cap_layers;
+            c.res = cap_res;
+            c.mid = cap_mid;
+            c.router = cap_router;
             c.token_ids.assign(ids.begin() + cap_lo, ids.begin() + cap_hi);
             c.extra = "\"adapter\":\"" + (active.empty() ? std::string("none") : active) + "\",\"score_from\":" +
                       std::to_string(req.from) + ",\"cvec_keys\":\"\"";
@@ -870,21 +891,30 @@ public:
             bool ok = w.open(req.cap_file, c, we);
             // rows from cap_base (the first captured window); every position in [cap_lo, cap_hi) is covered
             ok = ok && cap_base >= 0 && cap_base <= cap_lo && !cap_data.empty() &&
-                 cap_data[0].size() >= (size_t) (cap_hi - cap_base) * row;
+                 (!(cap_res || cap_mid) || cap_data[0].size() >= (size_t) (cap_hi - cap_base) * row) &&
+                 (!cap_router || cap_routes.positions() >= (size_t) (cap_hi - cap_base));
             if (!ok && we.empty()) we = "capture: the captured windows do not cover capfrom..capto";
             for (int64_t p = cap_lo; p < cap_hi && ok; ++p) {
                 std::vector<const float*> rr;
-                for (auto& v : cap_data) rr.push_back(v.data() + (size_t) (p - cap_base) * row);
-                ok = w.write_record(rr);
+                if (cap_res)
+                    for (auto& v : cap_data) rr.push_back(v.data() + (size_t) (p - cap_base) * row);
+                if (cap_mid)
+                    for (auto& v : cap_mid_data) rr.push_back(v.data() + (size_t) (p - cap_base) * row);
+                ok = cap_router ? w.write_record(rr, cap_routes.ids_at((size_t) (p - cap_base)), cap_routes.weights_at((size_t) (p - cap_base)))
+                                : w.write_record(rr);
             }
             if (ok) ok = w.finish(we);
             if (!ok) out("CAPERR " + (we.empty() ? std::string("capture: writing the file failed") : we) + "\n");
             else {
-                const uint64_t bytes = hooks::capture_header(c).size() + (uint64_t) (cap_hi - cap_lo) * cap_layers.size() * row * 4;
+                size_t record = 0;
+                (void) hooks::capture_sites(c, record);
+                const uint64_t bytes = hooks::capture_header(c).size() + (uint64_t) (cap_hi - cap_lo) * record;
                 out("CAP " + std::to_string(cap_hi - cap_lo) + " " + std::to_string(bytes) + " " + req.cap_file + "\n");
             }
         }
+        std::vector<std::vector<float>>().swap(cap_mid_data);
         std::vector<std::vector<float>>().swap(cap_data);   // released after the CAP line, not kept to the next SCORE
+        cap_routes = {};
         return r;
     }
 };
@@ -963,10 +993,35 @@ std::unique_ptr<serve::Backend> make_model_backend(const protocol::EngineArgs& a
     cfg.adapt_every = a.adapt_every;
     cfg.adapt_swaps = a.adapt_swaps;
     cfg.adapt_decay = a.adapt_decay;
+    cfg.adapt_min_use = a.adapt_min_use;
+    cfg.adapt_min_gain = a.adapt_min_gain;
     cfg.tail_rank = 0;   // canonical: no route tail skip unless asked for
     if (const char* v = std::getenv("STRATA_ROUTE_TAIL_SKIP")) cfg.tail_rank = std::max(0, std::min(9, std::atoi(v)));
+    const char* spill = std::getenv("QE_EXPERT_SPILL");
+    if (spill && std::string(spill) == "1") {
+        if (!(a.resident_budget_gib >= 0.0 && a.resident_budget_gib <= 28.0) ||
+            cfg.tail_rank || cfg.adapt_every > 0) {
+            err = "expert spill requires bounded residency and all selected experts";
+            return nullptr;
+        }
+        cfg.spill_host_bytes = int64_t(a.resident_budget_gib * 1073741824.0);
+    }
     b->replay = model::GpuLayerReplay::create(cfg, *b->model, err);
     if (!b->replay) return nullptr;
+    if (b->replay->initial_expert_count() != b->n_gpu) {
+        b->n_gpu = b->replay->initial_expert_count();
+        b->fixed_placement = false;
+    }
+    if (cfg.spill_host_bytes >= 0) {
+        b->n_ram = b->replay->initial_host_count();
+        if (b->n_gpu < (int64_t)cfg.gpu_set.size()) b->fixed_placement = false;
+    }
+    // Target checkpoints do not carry the draft history. A wrapped cache cannot
+    // satisfy a rewind, so the opt-in ring rebuilds each request from row zero.
+    if (b->replay->mtp_ring_active()) {
+        b->ckpt_max = b->eff.conv.checkpoints = 0;
+        std::fprintf(stderr, "istos: MTP ring rebuilds every request, no prefix or checkpoint reuse\n");
+    }
     b->logits.resize((size_t) 8 * (size_t) b->replay->n_vocab());
     // --vision: the position table exists from the start, as in Strata (the identity until a picture request)
     if (a.vision && !b->replay->set_cell_positions(nullptr, err)) return nullptr;

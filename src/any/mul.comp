@@ -1,0 +1,83 @@
+// y = W x for one weight format, on any GPU with subgroup arithmetic.
+// STEP: one input per dispatch row, eight weight rows at a time; ids may name an expert. Otherwise eight inputs share each decoded weight.
+// GROUP: a dispatch row is an expert. It gathers the inputs that chose it, so its weights are read once per eight of them.
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#ifdef STEP
+#define ROWS 8
+#define TT 1
+#else
+#define ROWS 4
+#define TT 8
+#endif
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer W { uint w[]; };
+layout(std430, binding = 1) readonly buffer X { vec4 x[]; };
+layout(std430, binding = 2) writeonly buffer Y { float y[]; };
+layout(std430, binding = 3) readonly buffer Ids { uint ids[]; };
+layout(push_constant) uniform Push { uint n0, n1, T, x0, y0, xStep, yStep, rowWords, expertWords, share, cycle; } p;   // xStep and x0 count vec4
+#include "weights.glsl"
+shared float part[64][ROWS * TT];
+#ifdef GROUP
+shared uint chosen[MOST_CHOSEN];
+shared uint count;
+#endif
+
+void main() {
+    uint row0 = gl_WorkGroupID.x * ROWS;
+#ifdef GROUP
+    uint expert = gl_WorkGroupID.y, base = expert * p.expertWords;
+    if (gl_LocalInvocationIndex == 0) count = 0;
+    barrier();
+    for (uint t = gl_LocalInvocationIndex; t < p.T; t += 64) if (ids[t] == expert) chosen[atomicAdd(count, 1)] = t;
+    barrier();
+    uint all_ = count;
+    for (uint t0 = 0; t0 < all_; t0 += TT) {
+#define INPUT(t) chosen[min(t, all_ - 1)]
+#define LIMIT all_
+#else
+    uint t0 = gl_WorkGroupID.y * TT;
+#define INPUT(t) min(t, p.T - 1)
+#define LIMIT p.T
+#ifdef STEP
+    if (p.expertWords != 0 && p.cycle == 0 && ids[t0] == 0xffffffffu) return;   // an expert that lies elsewhere (model.hpp)
+#endif
+    uint base = p.expertWords != 0 ? (p.cycle != 0 ? t0 % p.cycle : ids[t0]) * p.expertWords : 0;
+#endif
+    uint groups = p.n0 >> 5;
+    float acc[ROWS * TT];
+    for (uint i = 0; i < ROWS * TT; ++i) acc[i] = 0;
+    for (uint g = gl_LocalInvocationIndex; g < groups; g += 64) {
+        vec4 a[TT][8];
+        for (uint t = 0; t < TT; ++t) {
+            uint from = p.x0 + INPUT(t0 + t) / p.share * p.xStep + g * 8;
+            for (uint j = 0; j < 8; ++j) a[t][j] = x[from + j];
+        }
+        for (uint r = 0; r < ROWS; ++r) {
+            if (row0 + r >= p.n1) break;
+            vec4 v[8];
+            unpack(base + (row0 + r) * p.rowWords, g, v);
+            for (uint t = 0; t < TT; ++t) {
+                float s = 0;
+                for (uint j = 0; j < 8; ++j) s += dot(a[t][j], v[j]);
+                acc[r * TT + t] += s;
+            }
+        }
+    }
+    for (uint i = 0; i < ROWS * TT; ++i) {
+        float s = subgroupAdd(acc[i]);
+        if (subgroupElect()) part[gl_SubgroupID][i] = s;
+    }
+    barrier();
+    uint i = gl_LocalInvocationIndex, r = row0 + i / TT, t = t0 + i % TT;
+    if (i < ROWS * TT && r < p.n1 && t < LIMIT) {
+        float s = 0;
+        for (uint k = 0; k < gl_NumSubgroups; ++k) s += part[k][i];
+        y[p.y0 + INPUT(t) * p.yStep + r] = s;
+    }
+#ifdef GROUP
+    barrier();
+    }
+#endif
+}

@@ -1,7 +1,10 @@
 // src/engine/ws_trim.cpp - see ws_trim.hpp.
 #include "engine/ws_trim.hpp"
 
+#include "cpu/working_set.hpp"
+
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -10,6 +13,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <thread>
 #include <vector>
@@ -22,6 +26,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <psapi.h>
 #include "engine/resource_control.hpp"
 #endif
 
@@ -158,6 +163,20 @@ void report_target(resources::Channel& display, const Config& c, double base, do
 struct View { uint8_t* base; uint64_t size; };
 
 // The process's large read-only mapped file views (committed MEM_MAPPED regions, merged when contiguous).
+bool readonly_mapping(const MEMORY_BASIC_INFORMATION& info) {
+    return info.State == MEM_COMMIT && info.Type == MEM_MAPPED && info.Protect == PAGE_READONLY;
+}
+
+bool readonly_mapping(uintptr_t begin, size_t bytes) {
+    MEMORY_BASIC_INFORMATION info{};
+    if (VirtualQuery(reinterpret_cast<const void*>(begin), &info, sizeof(info)) != sizeof(info) ||
+        !readonly_mapping(info))
+        return false;
+    const auto region = reinterpret_cast<uintptr_t>(info.BaseAddress);
+    return begin >= region && begin - region <= info.RegionSize &&
+        bytes <= info.RegionSize - (begin - region);
+}
+
 std::vector<View> find_views() {
     std::vector<View> out;
     SYSTEM_INFO si;
@@ -288,6 +307,191 @@ void full_mode(const Config& c) {
 
 }  // namespace
 #endif
+
+namespace {
+thread_local ExpertTier* active_expert_tier = nullptr;
+}
+
+struct ExpertTier::State {
+#if defined(_WIN32)
+    using Clock = std::chrono::steady_clock;
+    static constexpr size_t kMaxTables = 256;
+    static constexpr size_t kMaxExperts = 256;
+    static constexpr size_t kAttemptLimit = 4 * cpu::ws::MiB;
+    static constexpr auto kCheckGap = std::chrono::seconds(1);
+
+    struct Table {
+        uintptr_t base = 0;
+        size_t stride = 0, count = 0;
+        std::array<uint64_t, kMaxExperts> touched{};
+    };
+
+    size_t page = 0;
+    double reserve_floor = 0.0, hyst = 0.0;
+    uint64_t position = 0;
+    std::array<Table, kMaxTables> tables{};
+    size_t table_count = 0, next_table = 0;
+    Clock::time_point last_check{};
+    uint64_t expert_bytes = 0, unlock_errors = 0;
+    bool paused = false;
+
+    static std::optional<size_t> working_set() {
+        PROCESS_MEMORY_COUNTERS counters{};
+        if (!K32GetProcessMemoryInfo(GetCurrentProcess(), &counters, sizeof(counters))) return std::nullopt;
+        return counters.WorkingSetSize;
+    }
+
+    void unlock(uintptr_t begin, size_t bytes) {
+        if (!VirtualUnlock(reinterpret_cast<void*>(begin), bytes) && GetLastError() != ERROR_NOT_LOCKED)
+            ++unlock_errors;
+    }
+
+    // At most one contiguous cold run per interval. Releasing mapped pages
+    // can be expensive, even when Windows reports ERROR_NOT_LOCKED.
+    size_t trim_cold(Table& table) {
+        if (!readonly_mapping(table.base, table.stride * table.count)) {
+            table.touched.fill(0);
+            return 0;
+        }
+        for (size_t i = 0; i < table.count; ++i) {
+            const auto limit = std::min(table.count - i, kAttemptLimit / table.stride);
+            const auto length = cpu::ws::cold_run(table.touched.data() + i, limit, position);
+            if (!length) continue;
+            const auto pages = cpu::ws::interior_pages(table.base + i * table.stride, length * table.stride, page);
+            if (pages.bytes) {
+                unlock(pages.begin, pages.bytes);
+                std::fill_n(table.touched.data() + i, length, 0);
+                return pages.bytes;
+            }
+        }
+        return 0;
+    }
+
+    void trim() {
+        const auto now = Clock::now();
+        if (paused || !table_count || now - last_check < kCheckGap) return;
+        last_check = now;
+        const auto ram = physical_ram();
+        const double floor = std::max(reserve_floor, current_target_gib()) + hyst;
+        if (!ram || !cpu::ws::expert_pressure(ram->available, floor)) return;
+        const auto ws = working_set();
+        if (!ws || *ws < cpu::ws::expert_trigger_bytes) return;
+        // Global sweeps remain solely with the normal low-memory regulator.
+        for (size_t visited = 0; visited < std::min<size_t>(4, table_count); ++visited) {
+            auto& table = tables[next_table];
+            next_table = (next_table + 1) % table_count;
+            const size_t bytes = trim_cold(table);
+            if (!bytes) continue;
+            expert_bytes += bytes;
+            paused = unlock_errors || Clock::now() - now > std::chrono::milliseconds(2);
+            journal::Event("ws_trim").s("mode", "expert")
+                .u("tables", table_count).u("expert_bytes_attempted", expert_bytes)
+                .u("paused", paused ? 1 : 0).u("unlock_errors", unlock_errors).emit();
+            break;
+        }
+    }
+
+    void used(const void* data, size_t stride, size_t count, const int64_t* rows) {
+        if (!data || !rows || !count || count > kMaxExperts || stride < page || stride > kPiece) return;
+        const auto base = reinterpret_cast<uintptr_t>(data);
+        const auto bytes = stride * count;
+        size_t i = 0;
+        for (; i < table_count; ++i) {
+            const auto& table = tables[i];
+            if (table.base == base) {
+                if (table.stride != stride || table.count != count) {
+                    tables[i].touched.fill(0);
+                    return;
+                }
+                break;
+            }
+        }
+        if (i == table_count) {
+            if (i >= tables.size() || !cpu::ws::interior_pages(base, bytes, page).bytes ||
+                !readonly_mapping(base, bytes))
+                return;
+            tables[i].base = base;
+            tables[i].stride = stride;
+            tables[i].count = count;
+            ++table_count;
+        }
+        auto& stamps = tables[i].touched;
+        for (size_t expert = 0; expert < count; ++expert)
+            if (rows[expert] > 0) stamps[expert] = position;
+    }
+#endif
+};
+
+ExpertTier::ExpertTier() noexcept {
+#if defined(_WIN32)
+    char opt_in[2]{};
+    if (GetEnvironmentVariableA("QE_WS_TRIM_EXPERTS", opt_in, sizeof(opt_in)) != 1 || opt_in[0] != '1')
+        return;
+    const auto c = from_env();
+    SIZE_T minimum = 0, maximum = 0;
+    DWORD flags = 0;
+    if (c.full || c.every_sec > 0.0 || c.below_gib <= 0.0 ||
+        !GetProcessWorkingSetSizeEx(GetCurrentProcess(), &minimum, &maximum, &flags) ||
+        !(flags & QUOTA_LIMITS_HARDWS_MAX_ENABLE) || (flags & QUOTA_LIMITS_HARDWS_MAX_DISABLE) ||
+        maximum != cpu::ws::expert_cap_bytes) {
+        std::fprintf(stderr, "istos: expert working-set trim requires the regulator and an 8 GiB hard cap\n");
+        return;
+    }
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    if (!info.dwPageSize) return;
+    state_.reset(new (std::nothrow) State);
+    if (!state_) return;
+    state_->page = info.dwPageSize;
+    state_->reserve_floor = c.below_gib;
+    state_->hyst = c.hyst_gib;
+    std::fprintf(stderr, "istos: expert working-set trim near reserve only (age 12, max 4 MiB/s)\n");
+#endif
+}
+
+ExpertTier::~ExpertTier() = default;
+
+ExpertTier::Evaluation ExpertTier::evaluation(size_t positions) noexcept {
+#if defined(_WIN32)
+    if (state_ && !state_->paused && !active_expert_tier && positions &&
+        positions <= std::numeric_limits<uint64_t>::max() - state_->position) {
+        try {
+            state_->trim();
+        } catch (const std::bad_alloc&) {
+            // The ordinary regulator and hard cap still run when the optional pass lacks memory.
+        }
+        state_->position += positions;
+        active_expert_tier = this;
+        return Evaluation(true);
+    }
+#else
+    (void) positions;
+#endif
+    return Evaluation(false);
+}
+
+ExpertTier::Evaluation::~Evaluation() {
+    if (active_) active_expert_tier = nullptr;
+}
+
+void ExpertTier::used(const void* table, size_t stride, size_t count, const int64_t* rows) noexcept {
+#if defined(_WIN32)
+    if (active_expert_tier == this) state_->used(table, stride, count, rows);
+#else
+    (void) table;
+    (void) stride;
+    (void) count;
+    (void) rows;
+#endif
+}
+
+extern "C" int istos_ws_experts_tracking() noexcept {
+    return active_expert_tier != nullptr;
+}
+
+extern "C" void istos_ws_experts_used(const void* table, size_t stride, size_t count, const int64_t* rows) noexcept {
+    if (active_expert_tier) active_expert_tier->used(table, stride, count, rows);
+}
 
 void start() {
 #if defined(_WIN32)

@@ -1,6 +1,7 @@
 // Vendored from Strata (MIT licence), speed-v2 tree 78c1fda0, path src/kernels/cuda/shared_expert.cu.
 // Copyright (c) 2026 Niko1221 and the Strata contributors. Full notice: vendor/strata/LICENSE.
-// Istos changes include skipping redundant residual writes and fusing shared expert operations.
+// Istos changes: redundant residual writes are skipped in one-token decode graphs, shared expert operations are fused,
+// and shared_expert_multi takes BF16 projections.
 // src/kernels/cuda/shared_expert.cu - P2.S2: the shared expert.
 //
 // `ref/moe.py::shared_expert`, transcribed:
@@ -222,8 +223,13 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
         throw std::invalid_argument("shared_expert_multi: needs 1..8 tokens, native weights, scratch and a stream");
     cudaStream_t cs = (cudaStream_t) stream;
     // the activation's q8_1: the caller's (STRATA_VERIFY_QDEDUP, x_q8_1_ready) or the descriptor's, else quantized here
+    // Istos: a BF16 projection reads the float input instead
+    const bool fg = nw.gate_type == kSharedBf16, fu = nw.up_type == kSharedBf16, fd = nw.down_type == kSharedBf16;
+    const auto rows = [&](const void* w, const float* in, int64_t n_in, float* to, int64_t n_out) {
+        bf16_gemv_fp32_mmvf_multi(in, n_in, (const uint16_t*) w, to, n_out, n_in, n_out, n_tok, stream);
+    };
     const void* x_q8_1 = x_q8_1_ready ? x_q8_1_ready : nw.x_q8_1;
-    if (!x_q8_1) {
+    if (!x_q8_1 && !(fg && fu)) {
         native_quantize_q8_1(x, nw.q8_1, (int) n_embd, n_tok, stream);
         x_q8_1 = nw.q8_1;
     }
@@ -236,19 +242,29 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
         const NativeQ8Mat mats[2] = {{nw.gate_data, gate, (int) n_ff}, {nw.up_data, up, (int) n_ff}};
         return native_q8_0_mmvq_group(mats, 2, x_q8_1, (int) n_embd, stream);
     };
-    if (!(pair && nw.gate_type == nw.up_type &&
+    if (fg && fu && n_tok == 1) {
+        bf16_gemv_fp32_mmvf2(x, (const uint16_t*) nw.gate_data, gate, n_ff, (const uint16_t*) nw.up_data, up, n_ff, n_embd, stream);
+    } else if (fg || fu) {
+        if (fg) rows(nw.gate_data, x, n_embd, gate, n_ff);
+        else native_mmvq(nw.gate_type, nw.gate_data, x_q8_1, gate, (int) n_embd, (int) n_ff, n_tok, stream);
+        if (fu) rows(nw.up_data, x, n_embd, up, n_ff);
+        else native_mmvq(nw.up_type, nw.up_data, x_q8_1, up, (int) n_embd, (int) n_ff, n_tok, stream);
+    } else if (!(pair && nw.gate_type == nw.up_type &&
           (pair1() || native_mmvq_pair(nw.gate_type, nw.gate_data, nw.up_data, x_q8_1, gate, up, (int) n_embd, (int) n_ff, n_tok, stream)))) {
         native_mmvq(nw.gate_type, nw.gate_data, x_q8_1, gate, (int) n_embd, (int) n_ff, n_tok, stream);
         native_mmvq(nw.up_type, nw.up_data, x_q8_1, up, (int) n_embd, (int) n_ff, n_tok, stream);
     }
     const int n = (int) (n_ff * n_tok);
-    if (fused_swiglu_q81_enabled()) {
+    if (fd) {
+        native_swiglu_kernel<<<(unsigned) ((n + THREADS - 1) / THREADS), THREADS, 0, cs>>>(gate, up, gate, n);
+        rows(nw.down_data, gate, n_ff, out, n_embd);
+    } else if (fused_swiglu_q81_enabled()) {
         native_swiglu_quantize_q8_1(gate, up, nw.q8_1, (int) n_ff, n_tok, stream);
     } else {
         native_swiglu_kernel<<<(unsigned) ((n + THREADS - 1) / THREADS), THREADS, 0, cs>>>(gate, up, gate, n);
         native_quantize_q8_1(gate, nw.q8_1, (int) n_ff, n_tok, stream);
     }
-    native_mmvq(nw.down_type, nw.down_data, nw.q8_1, out, (int) n_ff, (int) n_embd, n_tok, stream);
+    if (!fd) native_mmvq(nw.down_type, nw.down_data, nw.q8_1, out, (int) n_ff, (int) n_embd, n_tok, stream);
     if (gate_deferred) {   // the caller computed g (raw) with the router and scales `out` in the combine
         const cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess) throw std::runtime_error(std::string("shared_expert_multi: ") + cudaGetErrorString(e));

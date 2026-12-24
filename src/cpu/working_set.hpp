@@ -1,5 +1,7 @@
 #pragma once
 #include <cstddef>
+#include <cstdint>
+#include <limits>
 
 namespace qe::cpu::ws {
 constexpr size_t MiB = 1024u * 1024u;
@@ -9,6 +11,45 @@ constexpr size_t ceiling_bytes = 7168 * MiB;
 #else
 constexpr size_t ceiling_bytes = 8192 * MiB;
 #endif
+// Research policy for the verified 8 GiB hard cap. The smaller admission
+// fallbacks still use only the ordinary free-memory regulator.
+constexpr size_t expert_cap_bytes = 8192 * MiB;
+constexpr size_t expert_trigger_bytes = 7936 * MiB;
+// Only offer targeted relief on the approach to the active free-RAM
+// reserve. Leave the lower band entirely to the ordinary regulator.
+inline bool expert_pressure(double available_gib, double floor_gib) {
+    return floor_gib > 0 && available_gib > floor_gib && available_gib <= floor_gib + 1.0;
+}
+constexpr uint64_t expert_idle_positions = 12;
+
+inline bool cold_expert(uint64_t last, uint64_t position) {
+    return last && last <= position && position - last >= expert_idle_positions;
+}
+
+inline size_t cold_run(const uint64_t* stamps, size_t limit, uint64_t position) {
+    size_t length = 0;
+    while (length < limit && cold_expert(stamps[length], position)) ++length;
+    return length;
+}
+
+struct PageRange {
+    uintptr_t begin = 0;
+    size_t bytes = 0;
+};
+
+// Only discard whole pages contained in the range. Its boundary pages may
+// include experts that just ran or another tensor in the mapped file.
+inline PageRange interior_pages(uintptr_t base, size_t bytes, size_t page) {
+    if (!page || !bytes || bytes > std::numeric_limits<uintptr_t>::max() - base) return {};
+    const auto end = base + bytes;
+    const auto remainder = base % page;
+    const auto skip = remainder ? page - remainder : 0;
+    if (skip >= bytes) return {};
+    const auto first = base + skip;
+    const auto last = end - end % page;
+    return last > first ? PageRange{first, last - first} : PageRange{};
+}
+
 struct Limits {
     size_t minimum;
     size_t maximum;

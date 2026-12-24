@@ -1,8 +1,9 @@
 // Vendored from Strata (MIT licence), speed-v2 tree 78c1fda0, path src/core/native_head.cpp.
 // Copyright (c) 2026 Niko1221 and the Strata contributors. Full notice: vendor/strata/LICENSE.
-// Unmodified except for this note.
+// Modified by Istos Engine: drop_weights; a BF16 head.
 #include "strata/core/native_head.hpp"
 #include "strata/artifact/gguf_reader.hpp"
+#include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/ple.hpp"
@@ -19,6 +20,8 @@
 
 namespace strata::core {
 
+static constexpr int kBf16 = 30;   // GGUF's number
+
 NativeHead::~NativeHead() {
     unload();
 }
@@ -28,10 +31,14 @@ void NativeHead::unload() {
     if (lora_b_) cudaFree(lora_b_);
     lora_a_ = lora_b_ = nullptr;
     lora_rank_ = 0; lora_scale_ = 0.0f;
-    if (weights_) strata::kernels::native_q6_k_unpack(weights_);
     if (scratch_) cudaFree(scratch_);
-    if (weights_) cudaFree(weights_);
     scratch_ = nullptr;
+    drop_weights();
+}
+
+void NativeHead::drop_weights() {
+    if (weights_) strata::kernels::native_q6_k_unpack(weights_);
+    if (weights_) cudaFree(weights_);
     weights_ = nullptr;
 }
 
@@ -50,12 +57,14 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         size_t at = 0;
         const strata::TensorInfo* tensor = model.find("output.weight", &at);
         const strata::GgufFile& gguf = model.shard(at);
-        if (!tensor || !strata::kernels::native_mmvq_supported((int) tensor->type) || tensor->shape.size() != 2 ||
+        const bool bf16 = tensor && (int) tensor->type == kBf16;
+        if (!tensor || !(bf16 || strata::kernels::native_mmvq_supported((int) tensor->type)) || tensor->shape.size() != 2 ||
             tensor->shape[0] != (uint64_t) n_in || tensor->shape[1] != (uint64_t) n_out) {
             err = "native head: expected a natively supported output.weight with the canonical head dimensions";
             return false;
         }
-        const uint64_t bytes = strata::kernels::native_mmvq_weight_bytes((int) tensor->type, (int) n_in, (int) n_out);
+        const uint64_t bytes = bf16 ? (uint64_t) n_in * (uint64_t) n_out * 2
+                                    : strata::kernels::native_mmvq_weight_bytes((int) tensor->type, (int) n_in, (int) n_out);
         const uint64_t payload = gguf.file_size() - gguf.data_start();
         if (tensor->offset > payload || bytes > payload - tensor->offset) {
             err = "native head: truncated output.weight payload";
@@ -162,7 +171,9 @@ bool NativeHead::run(const float* mixed, float* logits, void* stream, std::strin
         return false;
     }
     try {
-        if (type_ == 13) {
+        if (type_ == kBf16) {
+            strata::kernels::bf16_gemv_fp32_mmvf(mixed, (const uint16_t*) weights_, logits, n_in_, n_out_, stream);
+        } else if (type_ == 13) {
             strata::kernels::native_q5_k_f32(weights_, mixed, scratch_, logits, n_in_, n_out_, 1, stream);
         } else {
             strata::kernels::native_quantize_q8_1(mixed, scratch_, n_in_, 1, stream);

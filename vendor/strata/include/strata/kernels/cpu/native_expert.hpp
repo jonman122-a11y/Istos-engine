@@ -1,6 +1,6 @@
 // Vendored from Strata (MIT licence), speed-v2 tree 78c1fda0, path include/strata/kernels/cpu/native_expert.hpp.
 // Copyright (c) 2026 Niko1221 and the Strata contributors. Full notice: vendor/strata/LICENSE.
-// Unmodified except for this note.
+// Modified by Istos Engine: a format may bring its own row kernels (NativeFmt::own_gate_up / own_down), and larger activations.
 // include/strata/kernels/cpu/native_expert.hpp - plan v0.3 P6: one routed expert in its GGUF form on the CPU.
 //
 // The IQ2_XS / IQ3_XXS model files keep their experts in i-quant formats (IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS,
@@ -16,10 +16,10 @@
 
 namespace strata::kernels::cpu {
 
-/// Bytes of the largest quantized activation any native layer uses (2560 values as Q8_K: 10 x 292).
-inline constexpr size_t kNativeActBytes = 4096;
-/// Bytes of the largest quantized down activation (640 values as Q8_0: 20 x 34, or Q8_K 3 x 292).
-inline constexpr size_t kNativeHBytes = 1024;
+/// Bytes of the largest activation any native layer uses (Istos: 2560 values as float32; quantized, 2560 as Q8_K: 10 x 292).
+inline constexpr size_t kNativeActBytes = 10240;
+/// Bytes of the largest down activation (Istos: 640 values as float32; quantized, 640 as Q8_0: 20 x 34, or Q8_K 3 x 292).
+inline constexpr size_t kNativeHBytes = 2560;
 
 /// One layer's native expert geometry.
 struct NativeFmt {
@@ -35,6 +35,11 @@ struct NativeFmt {
     /// projection's FP32 output: gate * s_gate, up * s_up, down * s_down. Do not fold s_down into up: the hidden
     /// drops to ~1e-5 and its q8 block scale becomes an FP16 subnormal (expert error 2-12% instead of 1.1%).
     size_t tail_off = 0;
+    /// Istos: row kernels a format brings along (src/experts/float16_rows.hpp), used instead of all of this library's.
+    /// Their activation is the plain float32 one (gu_act / d_act: GGML_TYPE_F32).
+    using Rows = void (*)(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* out,
+                          int r0, int r1);
+    Rows own_gate_up = nullptr, own_down = nullptr;
 };
 constexpr int kNvfp4Type = 40;
 constexpr size_t kNvfp4Tail = 16;

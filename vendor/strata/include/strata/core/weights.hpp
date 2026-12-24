@@ -1,6 +1,6 @@
 ﻿// Vendored from Strata (MIT licence), speed-v2 tree 78c1fda0, path include/strata/core/weights.hpp.
 // Copyright (c) 2026 Niko1221 and the Strata contributors. Full notice: vendor/strata/LICENSE.
-// Unmodified except for this note.
+// Modified by Istos Engine: a record can say that its 8-bit hyper-connection bytes are re-arranged (hc_q8_to_bf16).
 // include/strata/core/weights.hpp - the dense weights, loaded into VRAM in ENGINE form.
 //
 // The pack is the ARTIFACT's business; this is the ENGINE's.  The differences are deliberate, and they run in
@@ -96,6 +96,9 @@ struct WeightRef {
     /// S23 experiment (STRATA_HC_Q8=1): a hyper-connection projection's Q8_0 bytes as the GGUF stores them, owned by
     /// NativeDense, for the verify window's read (every other path keeps the pack's BF16 `data`)
     const void* hc_q8 = nullptr;
+    /// Istos: set when those bytes were re-arranged for our own read (src/model/gr_q8.cu): writes the matrix as the
+    /// BF16 rows fused_gr_dequant_q8_0 makes of the GGUF's order
+    void (*hc_q8_to_bf16)(const void* q8, uint16_t* bf16, void* stream) = nullptr;
     /// Plan v0.3 P1: false when the loader SKIPPED this tensor's canonical bytes because another form serves it
     /// (native GGUF projections, the native head).  The metadata above stays valid; `data` is null.
     bool resident = true;
@@ -139,6 +142,8 @@ public:
     bool read_bf16_host(const std::string& name, std::vector<uint16_t>& out, std::string& err) const;
 
     const WeightRef* find(const std::string& name) const;
+    /// Istos: the same record to change in place (null: no such tensor)
+    WeightRef* edit(const std::string& name) { return const_cast<WeightRef*>(find(name)); }
     const std::map<std::string, WeightRef>& all() const { return table_; }
     const LoadReport& report() const { return report_; }
 

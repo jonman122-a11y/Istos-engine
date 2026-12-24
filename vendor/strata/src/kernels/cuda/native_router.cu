@@ -1,6 +1,6 @@
 // Vendored from Strata (MIT licence), speed-v2 tree 78c1fda0, path src/kernels/cuda/native_router.cu.
 // Copyright (c) 2026 Niko1221 and the Strata contributors. Full notice: vendor/strata/LICENSE.
-// Modified by Istos Engine since vendoring (git log -- this file): router top-k and the device expert plan in one launch, then the warp-grouped plan and compact-key top-k.
+// Modified by Istos Engine since vendoring (git log -- this file): router top-k and the device expert plan in one launch, then the warp-grouped plan and compact-key top-k; the same launch reporting to the host.
 // Adapted from topk-moe.cu/common.cuh in llama.cpp
 // 3cf03257f219afbe7334045ff7c6a06ac68c627d; finite F32, 512-expert/10-output path.
 // MIT License
@@ -27,6 +27,7 @@
 #include <cstdlib>
 #include "strata/kernels/native_router.hpp"
 #include <cuda_runtime.h>
+#include <cuda/atomic>
 #include <atomic>
 #include <cfloat>
 #include <cstddef>
@@ -437,6 +438,43 @@ __global__ void route_topk_plan_kernel(const float* __restrict__ logits, int32_t
     route_plan_body<GROUP, SEL>(logits, ids_out, weights_out, n_tok, tab, grp_ptr, grp_start, ent_dst, ent_tok, n_groups,
                                 s_id, s_cnt, s_g, s_e);
 }
+// The same, and the report to the host (native_router.hpp, RouterTell).
+template<bool GROUP, int SEL>
+__launch_bounds__(256, 1)
+__global__ void route_topk_plan_tell_kernel(const float* __restrict__ logits, int32_t* __restrict__ ids_out, float* __restrict__ weights_out,
+                                            int n_tok, const unsigned long long* __restrict__ tab, unsigned long long* grp_ptr,
+                                            int32_t* grp_start, int32_t* ent_dst, int32_t* ent_tok, int32_t* n_groups,
+                                            const float4* __restrict__ x, int n4, unsigned long long* told, float4* x_host,
+                                            unsigned long long* here) {
+    constexpr int K = 8;
+    __shared__ int32_t s_id[256];
+    __shared__ int32_t s_cnt[256];
+    __shared__ int32_t s_g[256];
+    __shared__ int32_t s_e[256];
+    route_plan_body<GROUP, SEL>(logits, ids_out, weights_out, n_tok, tab, grp_ptr, grp_start, ent_dst, ent_tok, n_groups,
+                                s_id, s_cnt, s_g, s_e);
+    __syncthreads();
+    const int i = (int) (threadIdx.y * 32 + threadIdx.x);
+    if (i < n_tok) {
+        unsigned long long word = 0;
+        for (int e = 0; e < K; ++e) word |= (unsigned long long) s_id[i * K + e] << (8 * e);
+        cuda::atomic_ref<unsigned long long, cuda::thread_scope_system>(told[i]).store(word, cuda::memory_order_relaxed);
+    }
+    if (i < n_tok * K) s_cnt[i] = tab[s_id[i]] == 0ull;
+    __syncthreads();
+    unsigned long long lacks = 0;
+    for (int t = 0; t < n_tok; ++t) {
+        unsigned missing = 0;
+        for (int e = 0; e < K; ++e) missing |= (unsigned) s_cnt[t * K + e] << e;
+        if (!missing) continue;
+        lacks |= (unsigned long long) missing << (K * t);
+        for (int c = i; c < n4; c += 256) x_host[(size_t) t * n4 + c] = x[(size_t) t * n4 + c];
+    }
+    if (!lacks) return;
+    __threadfence_system();   // every thread's part is with the host before the word that says so
+    __syncthreads();
+    if (i == 0) cuda::atomic_ref<unsigned long long, cuda::thread_scope_system>(*here).store(lacks, cuda::memory_order_release);
+}
 // QE_ROUTER_SHADOW=1: after the selected kernel, the native one (GROUP off, SEL 0) again into device scratch, and every
 // output compared bit for bit. rs_stats: [0] calls, [1] calls with any difference, [2] ids, [3] weights, [4] group
 // counts, [5] groups (pointer or start, the terminal offset included), [6] entries (destination or token), [7] calls
@@ -626,12 +664,16 @@ void native_route_resident(const float* logits, int32_t* ids, float* weights, co
 }
 bool native_router_topk_plan(const float* logits, int32_t* ids, float* weights, int n_tok, const unsigned long long* tab,
                      unsigned long long* grp_ptr, int32_t* grp_start, int32_t* ent_dst, int32_t* ent_tok, int32_t* n_groups,
-                     void* stream) {
+                     void* stream, const RouterTell* tell) {
     static const bool on = [] { const char* v = std::getenv("QE_ROUTE_PLAN"); return !(v && v[0] == '0'); }();
     if (!on || n_tok < 1 || n_tok > 8) return false;
     const RouterChoice& c = router_choice();
     const auto s = (cudaStream_t) stream;
-    if (c.group) launch_route_plan<true>(c.sel, s, logits, ids, weights, n_tok, tab, grp_ptr, grp_start, ent_dst, ent_tok, n_groups);
+    if (tell != nullptr) {
+        if (!c.group || c.sel != 2 || tell->n_embd % 4 != 0 || (((uintptr_t) tell->x | (uintptr_t) tell->x_host) & 15) != 0) return false;
+        route_topk_plan_tell_kernel<true, 2><<<1, dim3(32, 8), 0, s>>>(logits, ids, weights, n_tok, tab, grp_ptr, grp_start, ent_dst, ent_tok, n_groups,
+            (const float4*) tell->x, tell->n_embd / 4, tell->ids, (float4*) tell->x_host, tell->here);
+    } else if (c.group) launch_route_plan<true>(c.sel, s, logits, ids, weights, n_tok, tab, grp_ptr, grp_start, ent_dst, ent_tok, n_groups);
     else launch_route_plan<false>(c.sel, s, logits, ids, weights, n_tok, tab, grp_ptr, grp_start, ent_dst, ent_tok, n_groups);
     if (c.shadow)
         route_plan_shadow_kernel<<<1, dim3(32, 8), 0, s>>>(logits, ids, weights, n_tok, tab, grp_ptr, grp_start, ent_dst, ent_tok, n_groups);

@@ -95,15 +95,18 @@ add_library(qe_model STATIC
   src/model/flash_next.cpp
   src/model/trellis_pack.cpp
   src/experts/dispatch.cpp
+  src/experts/float16_rows_avx2.cpp
   src/experts/trellis_cpu.cpp
   src/experts/trellis_cpu_avx512.cpp
 )
 target_link_libraries(qe_model PUBLIC qe_core qe_strata_cpu PRIVATE qe_warnings)
-# the trellis CPU routine's AVX-512 body (runs only after a CPU check; the rest of the build keeps its flags)
+# the trellis CPU routine's AVX-512 body and the 16-bit float rows (run only after a CPU check; the rest of the build keeps its flags)
 if(MSVC)
   set_source_files_properties(src/experts/trellis_cpu_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
+  set_source_files_properties(src/experts/float16_rows_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
 else()
   set_source_files_properties(src/experts/trellis_cpu_avx512.cpp PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512dq;-mavx512vl")
+  set_source_files_properties(src/experts/float16_rows_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
 endif()
 
 add_executable(istos src/engine/main.cpp src/engine/deepseek_worker.cpp src/engine/deepseek_router_cmd.cpp)
@@ -132,9 +135,9 @@ if(QE_CUDA)
   # The GPU layer graph links against the vendored CUDA library.
   add_library(qe_gpu STATIC src/model/layer_replay.cpp src/model/mtp_draft.cpp src/engine/layer_replay_cmd.cpp src/engine/score_cmd.cpp
               src/engine/strata_residency.cpp
-              src/engine/model_backend.cpp src/engine/trellis_check_cmd.cpp src/model/trellis_expert.cu src/model/trellis_gemm.cu src/model/fp8_expert.cu src/model/device_plan.cu src/model/gr_fast.cu
+              src/engine/model_backend.cpp src/engine/trellis_check_cmd.cpp src/engine/float16_check_cmd.cpp src/model/trellis_expert.cu src/model/trellis_gemm.cu src/model/fp8_expert.cu src/model/float16_expert.cu src/model/device_plan.cu src/model/gr_fast.cu src/model/gr_q8.cu src/model/bf16_rows.cu src/model/attn_fast.cu src/model/qsa_tiles.cu
               src/nano/qnano.cpp src/nano/t3.cu src/engine/nano_t3_check_cmd.cpp src/nano/s3gen.cu src/engine/nano_s3gen_check_cmd.cpp src/engine/nano_speak_cmd.cpp)
-  set_source_files_properties(src/model/trellis_expert.cu src/model/trellis_gemm.cu src/model/fp8_expert.cu src/model/device_plan.cu src/model/gr_fast.cu src/nano/t3.cu src/nano/s3gen.cu PROPERTIES LANGUAGE CUDA)
+  set_source_files_properties(src/model/trellis_expert.cu src/model/trellis_gemm.cu src/model/fp8_expert.cu src/model/float16_expert.cu src/model/device_plan.cu src/model/gr_fast.cu src/model/gr_q8.cu src/model/bf16_rows.cu src/model/attn_fast.cu src/model/qsa_tiles.cu src/nano/t3.cu src/nano/s3gen.cu PROPERTIES LANGUAGE CUDA)
   set_target_properties(qe_gpu PROPERTIES CUDA_ARCHITECTURES ${QE_CUDA_ARCH})
   # the split Q6_K head (Hermes E2): its exact scores must be the dense head's bits, so it builds with the vendored
   # kernels' float settings (--use_fast_math, as vendor/strata's CMakeLists sets for them)
@@ -199,6 +202,7 @@ if(QE_TESTS)
     tests/unit/test_checkpoint_policy.cpp
     tests/unit/test_native_group_plan.cpp
     tests/unit/test_image_rows.cpp
+    tests/unit/test_ple_ahead.cpp
     tests/unit/test_trellis.cpp
     tests/unit/test_model_dispatch.cpp
     tests/unit/test_deepseek_router.cpp
@@ -219,11 +223,26 @@ if(QE_TESTS)
     tests/unit/test_host_publication.cpp
     tests/unit/test_score_recovery.cpp
     tests/unit/test_prompt_memory.cpp
+    tests/unit/test_depth_policy.cpp
+    tests/unit/test_expert_spill.cpp
+    tests/unit/test_expert_use.cpp
+    tests/unit/test_step_gates.cpp
+    tests/unit/test_step_routing.cpp
+    tests/unit/test_float16_rows.cpp
+    tests/unit/test_depth_kv.cpp
     tests/unit/test_replay_settings.cpp
     tests/unit/test_replay_graph.cpp
   )
   target_link_libraries(qe_unit_tests PRIVATE qe_core qe_model qe_image qe_warnings)
   target_include_directories(qe_unit_tests PRIVATE tests/unit)
+  # test_ple_ahead.cpp: the per-token table's reader has no GPU code but is part of the CUDA library, which these
+  # tests do not link, so they build its files themselves
+  set(_qe_ple_sources vendor/strata/src/kernels/ngram.cpp vendor/strata/src/ngram/ple_reader.cpp
+                      vendor/strata/src/platform/memory.cpp vendor/strata/src/platform/direct_file.cpp)
+  target_sources(qe_unit_tests PRIVATE ${_qe_ple_sources})
+  if(MSVC)
+    set_source_files_properties(${_qe_ple_sources} PROPERTIES COMPILE_OPTIONS "/W0")
+  endif()
   add_test(NAME unit COMMAND qe_unit_tests)
   add_test(NAME strata_suffix_drafter COMMAND qe_strata_suffix_drafter_test)
   add_test(NAME strata_draft_policy COMMAND qe_strata_draft_policy_test)

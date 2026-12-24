@@ -11,6 +11,7 @@
 #include <map>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 // One compute queue and one synchronous batch in flight. The caller serializes access.
@@ -24,6 +25,7 @@ public:
     uint32_t subgroup_size = 0;
     bool arithmetic = false;
     bool shuffle = false;
+    bool clustered = false;   // sums over part of a subgroup
     bool half = false;
     bool storage16 = false;
     bool coop16 = false;
@@ -51,7 +53,8 @@ public:
     Device(const Device&) = delete;
     Device& operator=(const Device&) = delete;
 
-    int alloc(size_t bytes) {
+    // host: in system memory, which the GPU reads over the bus. For what does not fit on the card.
+    int alloc(size_t bytes, bool host = false, VkBufferUsageFlags also = 0) {
         require_usable();
         if (bytes == 0 || bytes > max_storage_buffer_range) {
             throw std::invalid_argument("Vulkan storage size must be in [1, " +
@@ -60,7 +63,7 @@ public:
         require_allocation_capacity();
         auto& buffer = buffers_.emplace_back();
         try {
-            create_buffer(buffer, bytes, transfer_usage | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false);
+            create_buffer(buffer, bytes, transfer_usage | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | also, host);
         } catch (...) {
             destroy_buffer(buffer);
             buffers_.pop_back();
@@ -68,6 +71,28 @@ public:
         }
         return static_cast<int>(buffers_.size() - 1);
     }
+
+    // A part of a buffer as a buffer of its own. It shares the memory, so it is not counted or freed.
+    int part(int handle, size_t offset, size_t bytes) {
+        const auto whole = buffers_.at(static_cast<size_t>(handle));
+        if (!bytes || offset + bytes > whole.size || offset % (std::max)(VkDeviceSize{4}, properties_.limits.minStorageBufferOffsetAlignment)) {
+            throw std::invalid_argument("A part of a Vulkan buffer must be aligned and lie inside it");
+        }
+        auto& made = buffers_.emplace_back(whole);
+        made.memory = VK_NULL_HANDLE;
+        made.offset = whole.offset + offset;
+        made.size = bytes;
+        made.shared = true;
+        if (made.whole < 0) made.whole = handle;
+        ++parts_;
+        return static_cast<int>(buffers_.size() - 1);
+    }
+    int whole(int handle) const { return buffers_.at(size_t(handle)).whole < 0 ? handle : buffers_[size_t(handle)].whole; }   // what it is a part of
+    std::array<size_t, 3> range(int handle) const {   // the whole buffer, and which of its bytes these are
+        const auto& b = buffers_.at(size_t(handle));
+        return {size_t(whole(handle)), size_t(b.offset), size_t(b.offset + b.size)};
+    }
+    size_t alignment() const { return size_t((std::max)(VkDeviceSize{4}, properties_.limits.minStorageBufferOffsetAlignment)); }
 
     void upload(int handle, const void* data, size_t n) {
         transfer(handle, nullptr, data, n, true);
@@ -77,9 +102,27 @@ public:
         transfer(handle, out, nullptr, n, false);
     }
 
-    void reuse_descriptors(bool enable) {
+    // One buffer into another of at least its size, for saved states.
+    void duplicate(int from, int to) {
+        const auto& source = buffers_.at(static_cast<size_t>(from));
+        const auto& target = buffers_.at(static_cast<size_t>(to));
+        if (target.size < source.size) throw std::invalid_argument("The copy does not fit its buffer");
+        begin();
+        constexpr auto users = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+        barrier(users, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+        const VkBufferCopy copy{source.offset, target.offset, source.size};
+        vkCmdCopyBuffer(command_, source.handle, target.handle, 1, &copy);
+        barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, users,
+                VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+        finish();
+    }
+
+    // most: tuples kept for good. Beyond them a set is made for every dispatch, and nothing can be recorded ahead.
+    void reuse_descriptors(bool enable, size_t most = sets_per_pool) {
         require_idle();
         reuse_descriptors_ = enable;
+        kept_sets_ = std::max(kept_sets_, most);   // several users of a device: none lowers what another needs
     }
 
     int pipeline(const std::vector<uint32_t>& code) {
@@ -128,7 +171,7 @@ public:
         barrier(users,writes,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_WRITE_BIT);
         for(int id:handles) {
             const auto& target=buffers_.at(static_cast<size_t>(id));
-            vkCmdFillBuffer(command_,target.handle,0,VK_WHOLE_SIZE,0);
+            vkCmdFillBuffer(command_,target.handle,target.offset,target.shared?target.size:VK_WHOLE_SIZE,0);
         }
         barrier(VK_PIPELINE_STAGE_TRANSFER_BIT,VK_ACCESS_TRANSFER_WRITE_BIT,users,
                 writes|VK_ACCESS_TRANSFER_READ_BIT|VK_ACCESS_SHADER_READ_BIT);
@@ -176,7 +219,7 @@ public:
             return true;
         }
         begin(key!=0);
-        const VkBufferCopy copy{offset,0,sizeof(input)};
+        const VkBufferCopy copy{offset,target.offset,sizeof(input)};
         // All earlier writes (notably K/V) remain visible on resubmission.
         barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_TRANSFER_BIT,
                 VK_ACCESS_SHADER_WRITE_BIT|VK_ACCESS_TRANSFER_WRITE_BIT,
@@ -192,24 +235,59 @@ public:
     void run(int pipeline_handle, std::array<int, 6> binding, std::array<uint32_t, 16> push,
              uint32_t gx, uint32_t gy = 1, uint32_t gz = 1, bool finish_group = true) {
         require_recording();
-        VkPipeline selected = pipelines_.at(static_cast<size_t>(pipeline_handle));
         const auto* max_groups = properties_.limits.maxComputeWorkGroupCount;
         if (!gx || !gy || !gz || gx > max_groups[0] || gy > max_groups[1] || gz > max_groups[2]) {
             throw std::invalid_argument("Vulkan dispatch dimensions are outside device limits");
         }
+        bind_program(pipeline_handle, binding, push);
+        vkCmdDispatch(command_, gx, gy, gz);
+        ran(pipeline_handle, finish_group);
+    }
 
+    // As run(), with the numbers of groups (three words at `offset`) read when the card gets there, from a buffer that
+    // alloc_args() made: a program can then call off the ones after it. args_ready() once it has written them.
+    int alloc_args(size_t bytes) { return alloc(bytes, false, VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT); }
+    void run_indirect(int pipeline_handle, std::array<int, 6> binding, std::array<uint32_t, 16> push,
+                      int args, size_t offset, bool finish_group = true) {
+        require_recording();
+        const auto& from = buffers_.at(static_cast<size_t>(args));
+        if (offset % 4 || offset + 12 > from.size) throw std::invalid_argument("Vulkan dispatch arguments are outside their buffer");
+        bind_program(pipeline_handle, binding, push);
+        vkCmdDispatchIndirect(command_, from.handle, from.offset + offset);
+        ran(pipeline_handle, finish_group);
+    }
+    void args_ready() {
+        require_recording();
+        barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+                VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+    }
+
+private:
+    void bind_program(int pipeline_handle, const std::array<int, 6>& binding, const std::array<uint32_t, 16>& push) {
+        VkPipeline selected = pipelines_.at(static_cast<size_t>(pipeline_handle));
         const VkDescriptorSet set = descriptor_set(binding);
-        vkCmdBindPipeline(command_, VK_PIPELINE_BIND_POINT_COMPUTE, selected);
+        if (selected != bound_) vkCmdBindPipeline(command_, VK_PIPELINE_BIND_POINT_COMPUTE, bound_ = selected);
         vkCmdBindDescriptorSets(command_, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_layout_,
                                0, 1, &set, 0, nullptr);
         vkCmdPushConstants(command_, pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT,
                            0, push_bytes, push.data());
-        vkCmdDispatch(command_, gx, gy, gz);
+    }
+    void ran(int pipeline_handle, bool finish_group) {
         ++launches[pipeline_handle];
         if(pending_decode_) ++sequence_[pipeline_handle];
         // The last dispatch orders ALL earlier independent siblings before
         // any consumer. Transfers and unrelated dispatches retain their fences.
         if (!finish_group) return;
+        barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+    }
+
+public:
+    // What is recorded after this waits for the programs before it: for a caller that passes finish_group = false.
+    void wait() {
+        require_recording();
         barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                 VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
@@ -264,14 +342,235 @@ public:
             return;
         }
         initialize_staging();
-        record_read(target.handle, 0, bytes);
+        record_read(target.handle, target.offset, bytes);
         finish();
         copy_from_staging(dst, bytes);
         decode_key_=pending_decode_;
         pending_decode_=0;
     }
 
+    // Recording ahead. What a word is does not change the commands that read it, only where it stands, so the next word's commands
+    // can be recorded while the card works on this one. Two recordings exist for that: one in flight, one being written or waiting.
+    // The third is a drafter's, which runs while the next word's commands are written.
+    // Inputs are copied from mapped memory by the commands themselves; the caller fills that memory just before launch().
+    void open(int which) {
+        require_usable();
+        if (recording_ || which == flying_) throw std::logic_error("This Vulkan recording is in use");
+        auto& r = recordings_.at(size_t(which));
+        if (!r.pool) {
+            auto pool = info<VkCommandPoolCreateInfo>(VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO);
+            pool.queueFamilyIndex = family_;
+            create_owned(vkCreateCommandPool, device_, pool, r.pool, "vkCreateCommandPool");
+            auto allocate = info<VkCommandBufferAllocateInfo>(VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO);
+            allocate.commandPool = r.pool;
+            allocate.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+            allocate.commandBufferCount = 2;
+            std::array<VkCommandBuffer, 2> both{};
+            check(vkAllocateCommandBuffers(device_, &allocate, both.data()), "vkAllocateCommandBuffers");
+            r.commands = both[0];
+            r.head = both[1];
+        }
+        initialize_staging();
+        if (!input_) {
+            require_allocation_capacity();
+            create_buffer(inputs_, input_bytes, transfer_usage, true);
+            void* mapped = nullptr;
+            check(vkMapMemory(device_, inputs_.memory, 0, VK_WHOLE_SIZE, 0, &mapped), "vkMapMemory");
+            input_ = static_cast<unsigned char*>(mapped);
+        }
+        check(vkResetCommandPool(device_, r.pool, 0), "vkResetCommandPool");
+        std::swap(command_, r.commands);   // back in close()
+        ahead_ = true;
+        opened_ = which;
+        r.used = 0;
+        r.written = r.parted = false;
+        try { open_commands(); } catch (...) { std::swap(command_, r.commands); ahead_ = false; opened_ = -1; throw; }
+        recording_ = true;
+        // Everything an earlier submission wrote is there for this one.
+        barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+        if (!timestamps) return;
+        if (!clock_) {
+            auto create = info<VkQueryPoolCreateInfo>(VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO);
+            create.queryType = VK_QUERY_TYPE_TIMESTAMP;
+            create.queryCount = 2 * uint32_t(recordings_.size());
+            create_owned(vkCreateQueryPool, device_, create, clock_, "vkCreateQueryPool");
+        }
+        vkCmdResetQueryPool(command_, clock_, 2 * uint32_t(which), 2);
+        vkCmdWriteTimestamp(command_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, clock_, 2 * uint32_t(which));
+    }
+    // The next `bytes` of the mapped input go into this buffer. Returns where in the input they are.
+    size_t take_input(int handle, size_t bytes) {
+        require_recording();
+        const auto& target = buffers_.at(size_t(handle));
+        auto& r = recordings_[size_t(opened_)];
+        if (!ahead_ || bytes > target.size || r.used + bytes > input_bytes) throw std::invalid_argument("The input does not fit a Vulkan recording");
+        const size_t at = r.used;
+        const VkBufferCopy copy{at, target.offset, bytes};
+        vkCmdCopyBuffer(command_, inputs_.handle, target.handle, 1, &copy);
+        r.used += (bytes + 15) & ~size_t{15};
+        return at;
+    }
+    // What was recorded so far may run while the caller still fetches inputs that only the rest needs: launch() starts it, follow() the rest.
+    void part() {
+        require_recording();
+        auto& r = recordings_[size_t(opened_)];
+        if (!ahead_ || r.parted) throw std::logic_error("A Vulkan recording has two parts at most");
+        check(vkEndCommandBuffer(command_), "vkEndCommandBuffer");
+        std::swap(command_, r.head);
+        r.parted = true;
+        open_commands();
+    }
+    void inputs_taken() {   // before the first program that reads them
+        barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+    }
+    void close(int answer, size_t bytes) {   // the answer is copied where await() finds it
+        require_recording();
+        const auto& target = buffers_.at(size_t(answer));
+        if (!ahead_ || bytes > target.size || bytes > staging_bytes) throw std::invalid_argument("The answer does not fit a Vulkan recording");
+        record_read(target.handle, target.offset, bytes);
+        if (timestamps) vkCmdWriteTimestamp(command_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, clock_, 2 * uint32_t(opened_) + 1);
+        check(vkEndCommandBuffer(command_), "vkEndCommandBuffer");
+        std::swap(command_, recordings_[size_t(opened_)].commands);
+        recordings_[size_t(opened_)].written = true;
+        recording_ = ahead_ = false;
+        opened_ = -1;
+    }
+    // Stretches of commands that are kept. A step at another place differs from the last in a few programs only, and giving the
+    // rest to the driver again is most of what writing a step down costs. keep_open() to keep_close(): the run() calls between go
+    // into a stretch, which is also made part of the recording that is open; replay(stretch) makes it part of a later one. A stretch
+    // holds only what run() writes, and what it binds must stay as it is: the caller keeps a stretch only for the same programs,
+    // buffers, numbers and waits. forget_kept() when nothing flies and nothing is recorded.
+    // A stretch binds descriptor sets, and it outlives the recording it was made in. That holds because a recording made ahead takes
+    // its sets only from persistent_sets_, whose pools are never reset (descriptor_set() throws when they are full), and because
+    // begin() resets command_pool_ and not kept_pool_. Whoever lets such recordings use the sets that are reset must forget the
+    // stretches there too: nothing would say so otherwise.
+    // replay() does not count launches[] or sequence_[]: what reads those sees only the programs written job by job.
+    int keep_open() {
+        require_recording();
+        if (!ahead_ || keeping_ >= 0) throw std::logic_error("No Vulkan recording to keep a stretch of, or one is being kept");
+        if (!kept_pool_) {
+            auto pool = info<VkCommandPoolCreateInfo>(VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO);
+            pool.queueFamilyIndex = family_;
+            create_owned(vkCreateCommandPool, device_, pool, kept_pool_, "vkCreateCommandPool");
+        }
+        auto allocate = info<VkCommandBufferAllocateInfo>(VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO);
+        allocate.commandPool = kept_pool_;
+        allocate.level = VK_COMMAND_BUFFER_LEVEL_SECONDARY;
+        allocate.commandBufferCount = 1;
+        VkCommandBuffer stretch = VK_NULL_HANDLE;
+        check(vkAllocateCommandBuffers(device_, &allocate, &stretch), "vkAllocateCommandBuffers");
+        kept_.push_back(stretch);
+        auto inherit = info<VkCommandBufferInheritanceInfo>(VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO);
+        auto begin = info<VkCommandBufferBeginInfo>(VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO);
+        begin.flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;   // in the recording that flies and in the one written for after it
+        begin.pInheritanceInfo = &inherit;
+        check(vkBeginCommandBuffer(stretch, &begin), "vkBeginCommandBuffer");
+        std::swap(command_, kept_.back());   // back in keep_close()
+        bound_ = VK_NULL_HANDLE;
+        keeping_ = int(kept_.size()) - 1;
+        return keeping_;
+    }
+    void keep_close() {
+        if (keeping_ < 0) throw std::logic_error("No stretch of a Vulkan recording is being kept");
+        const VkResult ended = vkEndCommandBuffer(command_);
+        std::swap(command_, kept_[size_t(keeping_)]);
+        const int which = keeping_;
+        keeping_ = -1;
+        check(ended, "vkEndCommandBuffer");
+        replay(which);
+    }
+    void replay(int stretch) {
+        require_recording();
+        if (!ahead_ || keeping_ >= 0) throw std::logic_error("A kept stretch goes into a Vulkan recording that is open, and not into another stretch");
+        vkCmdExecuteCommands(command_, 1, &kept_.at(size_t(stretch)));
+        bound_ = VK_NULL_HANDLE;   // what a stretch bound does not hold after it
+    }
+    size_t kept() const { return kept_.size(); }
+    bool recording_ahead() const { return recording_ && ahead_; }
+    size_t kept_era() const { return kept_era_; }   // changes when all stretches are forgotten: who remembers one must forget it too
+    void forget_kept() {
+        if (recording_ || flying_ >= 0 || keeping_ >= 0) throw std::logic_error("Kept stretches are in use");
+        if (!kept_.empty()) vkFreeCommandBuffers(device_, kept_pool_, uint32_t(kept_.size()), kept_.data());
+        kept_.clear();
+        ++kept_era_;
+    }
+    unsigned char* input(size_t at) { return input_ + at; }
+    void launch(int which) {
+        require_usable();
+        if (flying_ >= 0) throw std::logic_error("A Vulkan recording is already running");
+        auto& r = recordings_.at(size_t(which));
+        if (!r.written || which == opened_) throw std::logic_error("This Vulkan recording is not finished, or has run already");
+        r.written = false;
+        decode_key_ = pending_decode_ = 0;
+        check(vkResetFences(device_, 1, &fence_), "vkResetFences");
+        submit_recorded(r.parted ? r.head : r.commands, r.parted ? VK_NULL_HANDLE : fence_);
+        flying_ = which;
+        half_ = r.parted;
+    }
+    void follow() {   // the second part, when its inputs are in place
+        if (!half_) throw std::logic_error("No second part of a Vulkan recording waits");
+        submit_recorded(recordings_[size_t(flying_)].commands, fence_);
+        half_ = false;
+    }
+    void submit_recorded(VkCommandBuffer commands, VkFence fence) {
+        if (!(inputs_.flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+            auto range = info<VkMappedMemoryRange>(VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE);
+            range.memory = inputs_.memory;
+            range.size = VK_WHOLE_SIZE;
+            check(vkFlushMappedMemoryRanges(device_, 1, &range), "vkFlushMappedMemoryRanges");
+        }
+        auto submit = info<VkSubmitInfo>(VK_STRUCTURE_TYPE_SUBMIT_INFO);
+        submit.commandBufferCount = 1;
+        submit.pCommandBuffers = &commands;
+        try { check(vkQueueSubmit(queue_, 1, &submit, fence), "vkQueueSubmit"); } catch (...) { broken_ = true; throw; }
+    }
+    // After an error: what was being recorded is dropped, what runs is waited for, and the device takes work again. What the programs
+    // had written by then stays, so the caller starts over from data it knows.
+    void abandon() noexcept {
+        if (flying_ >= 0) {
+            if ((half_ ? vkQueueWaitIdle(queue_) : vkWaitForFences(device_, 1, &fence_, VK_TRUE, (std::numeric_limits<uint64_t>::max)())) != VK_SUCCESS) broken_ = true;
+            half_ = false;
+            flying_ = -1;
+        }
+        if (keeping_ >= 0) { std::swap(command_, kept_[size_t(keeping_)]); keeping_ = -1; }   // its handle stays and is never replayed: the caller forgets what it kept
+        if (ahead_) std::swap(command_, recordings_[size_t(opened_)].commands);
+        recording_ = ahead_ = false;
+        opened_ = -1;
+        decode_key_ = pending_decode_ = 0;
+    }
+    bool usable() const { return !broken_; }
+    void await(void* out, size_t bytes) {
+        if (flying_ < 0 || half_ || recording_) throw std::logic_error("No Vulkan recording is running");
+        try { check(vkWaitForFences(device_, 1, &fence_, VK_TRUE, (std::numeric_limits<uint64_t>::max)()), "vkWaitForFences"); } catch (...) { broken_ = true; throw; }
+        const int which = flying_;
+        flying_ = -1;
+        if (timestamps) {
+            std::array<uint64_t, 2> ticks{};
+            check(vkGetQueryPoolResults(device_, clock_, 2 * uint32_t(which), 2, sizeof ticks, ticks.data(), sizeof(uint64_t),
+                                        VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT), "vkGetQueryPoolResults");
+            const uint64_t mask = timestamp_bits_ >= 64 ? ~uint64_t{0} : (uint64_t{1} << timestamp_bits_) - 1;
+            flown_ms = double((ticks[1] - ticks[0]) & mask) * properties_.limits.timestampPeriod / 1e6;
+        }
+        copy_from_staging(out, bytes);
+    }
+    double flown_ms = 0;   // how long the card worked on the recording that was awaited last
+
 private:
+    static constexpr size_t input_bytes = 4 * 1024 * 1024;
+    struct Recording { VkCommandPool pool = VK_NULL_HANDLE; VkCommandBuffer commands = VK_NULL_HANDLE, head = VK_NULL_HANDLE; size_t used = 0; bool written = false, parted = false; };
+    std::array<Recording, 3> recordings_{};
+    VkCommandPool kept_pool_ = VK_NULL_HANDLE;
+    std::vector<VkCommandBuffer> kept_;
+    int keeping_ = -1;
+    size_t kept_era_ = 0;
+    int flying_ = -1, opened_ = -1;
+    bool half_ = false;   // of the flying recording only the first part was submitted
+    VkQueryPool clock_ = VK_NULL_HANDLE;
+    bool ahead_ = false;
+    uint32_t family_ = 0;
+    unsigned char* input_ = nullptr;
     static constexpr uint32_t binding_count = 6;
     static constexpr uint32_t push_bytes = 16 * sizeof(uint32_t);
     static constexpr uint32_t sets_per_pool = 1024;
@@ -285,6 +584,9 @@ private:
         VkDeviceMemory memory = VK_NULL_HANDLE;
         VkDeviceSize size = 0;
         VkMemoryPropertyFlags flags = 0;
+        VkDeviceSize offset = 0;
+        int whole = -1;
+        bool shared = false;   // a part of another buffer
     };
 
     VkInstance instance_ = VK_NULL_HANDLE;
@@ -302,12 +604,23 @@ private:
     VkPipelineLayout pipeline_layout_ = VK_NULL_HANDLE;
     VkQueryPool queries_ = VK_NULL_HANDLE;
     std::vector<VkDescriptorPool> descriptor_pools_;
-    VkDescriptorPool persistent_pool_ = VK_NULL_HANDLE;
-    std::map<std::array<int, binding_count>, VkDescriptorSet> persistent_sets_;
+    std::vector<VkDescriptorPool> persistent_pools_;
+    size_t kept_sets_ = sets_per_pool;
+    size_t parts_ = 0;
+    struct BindingHash {
+        size_t operator()(const std::array<int, binding_count>& b) const {
+            uint64_t h = 0;
+            for (const int v : b) h = (h ^ uint32_t(v)) * 0x9e3779b97f4a7c15ull, h ^= h >> 32;
+            return size_t(h);
+        }
+    };
+    std::unordered_map<std::array<int, binding_count>, VkDescriptorSet, BindingHash> persistent_sets_;
     std::vector<VkPipeline> pipelines_;
+    VkPipeline bound_ = VK_NULL_HANDLE;   // in the commands being recorded
     std::vector<uint32_t> sequence_;
     std::vector<Buffer> buffers_;
     Buffer staging_;
+    Buffer inputs_;
     void* mapped_ = nullptr;
     size_t dispatch_count_ = 0;
     uint32_t mark_count_ = 0;
@@ -410,6 +723,7 @@ private:
         arithmetic = (subgroup.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) &&
                      (subgroup.supportedOperations & subgroup_features) == subgroup_features;
         shuffle = arithmetic && (subgroup.supportedOperations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT);
+        clustered = arithmetic && (subgroup.supportedOperations & VK_SUBGROUP_FEATURE_CLUSTERED_BIT);
         const auto& limits = properties_.limits;
         shared_bytes = limits.maxComputeSharedMemorySize;
         max_lanes = (std::min)(limits.maxComputeWorkGroupSize[0], limits.maxComputeWorkGroupInvocations);
@@ -436,6 +750,7 @@ private:
         timestamp_bits_ = families[family].timestampValidBits;
         timestamps = timestamp_bits_ != 0 && limits.timestampPeriod > 0;
 
+        family_ = family;
         const float priority = 1.0f;
         auto queue = info<VkDeviceQueueCreateInfo>(VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO);
         queue.queueFamilyIndex = family;
@@ -496,18 +811,18 @@ private:
             shaderInt8 = coopInt16 || coopInt8;
             if (coop16 || coop8 || shaderInt8) {
                 logical.pNext = &enabled_12;
-                storage16 = (coop16 || coop8) && available_11.storageBuffer16BitAccess != VK_FALSE;
-                if (storage16) {
-                    logical.pNext = &enabled_11;
-                    enabled_11.storageBuffer16BitAccess = VK_TRUE;
-                    enabled_11.pNext = &enabled_12;
-                }
                 enabled_12.shaderInt8 = shaderInt8 ? VK_TRUE : VK_FALSE;
                 enabled_12.vulkanMemoryModel = VK_TRUE;
                 enabled_coop.pNext = enabled_12.pNext;
                 enabled_12.pNext = &enabled_coop;
                 enabled_coop.cooperativeMatrix = VK_TRUE;
                 enabled_extensions[logical.enabledExtensionCount++] = coop_extension;
+            }
+            storage16 = available_11.storageBuffer16BitAccess != VK_FALSE;
+            if (storage16) {
+                enabled_11.storageBuffer16BitAccess = VK_TRUE;
+                enabled_11.pNext = const_cast<void*>(logical.pNext);
+                logical.pNext = &enabled_11;
             }
         }
         logical.ppEnabledExtensionNames = enabled_extensions.data();
@@ -716,13 +1031,13 @@ private:
             open_commands();
             if (upload) {
                 barrier(users, writes, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
-                const VkBufferCopy copy{0, offset, chunk};
+                const VkBufferCopy copy{0, target.offset + offset, chunk};
                 vkCmdCopyBuffer(command_, staging_.handle, target.handle, 1, &copy);
                 barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, users,
                         VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
                         VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
             } else {
-                record_read(target.handle, offset, chunk);
+                record_read(target.handle, target.offset + offset, chunk);
             }
             submit_commands();
             if (!upload) copy_from_staging(static_cast<unsigned char*>(out) + offset, chunk);
@@ -764,11 +1079,12 @@ private:
             const auto found = persistent_sets_.find(binding);
             if (found != persistent_sets_.end()) return found->second;
             // Keep the immutable cache bounded. Additional tuples use transient sets.
-            if (persistent_sets_.size() < sets_per_pool) {
+            if (persistent_sets_.size() < kept_sets_) {
+                const size_t block = persistent_sets_.size() / sets_per_pool;
                 const auto entry = persistent_sets_.emplace(binding, VK_NULL_HANDLE).first;
                 try {
-                    if (!persistent_pool_) create_descriptor_pool(persistent_pool_);
-                    entry->second = make_descriptor_set(binding, persistent_pool_);
+                    if (block == persistent_pools_.size()) create_descriptor_pool(persistent_pools_.emplace_back(VK_NULL_HANDLE));
+                    entry->second = make_descriptor_set(binding, persistent_pools_[block]);
                     return entry->second;
                 } catch (...) {
                     persistent_sets_.erase(entry);
@@ -777,6 +1093,7 @@ private:
             }
         }
 
+        if (ahead_) throw std::length_error("Too many Vulkan bindings to record ahead");
         const size_t block = dispatch_count_ / sets_per_pool;
         if (block == descriptor_pools_.size()) {
             auto& pool = descriptor_pools_.emplace_back(VK_NULL_HANDLE);
@@ -796,7 +1113,7 @@ private:
         std::array<VkDescriptorBufferInfo, binding_count> buffers{};
         for (size_t i = 0; i < binding_count; ++i) {
             const auto& buffer = buffers_.at(static_cast<size_t>(binding[i]));
-            buffers[i] = {buffer.handle, 0, buffer.size};
+            buffers[i] = {buffer.handle, buffer.offset, buffer.size};
         }
         auto allocation = info<VkDescriptorSetAllocateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO);
         allocation.descriptorPool = pool;
@@ -822,6 +1139,7 @@ private:
         auto begin = info<VkCommandBufferBeginInfo>(VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO);
         begin.flags = reusable?0:VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         check(vkBeginCommandBuffer(command_, &begin), "vkBeginCommandBuffer");
+        bound_ = VK_NULL_HANDLE;
     }
 
     void submit_commands(bool replay=false) {
@@ -853,7 +1171,7 @@ private:
     }
 
     void require_allocation_capacity() const {
-        if (buffers_.size() + bool(staging_.memory) >= properties_.limits.maxMemoryAllocationCount) {
+        if (buffers_.size() - parts_ + bool(staging_.memory) + bool(inputs_.memory) >= properties_.limits.maxMemoryAllocationCount) {
             throw std::runtime_error("Vulkan GPU reached its memory allocation count limit");
         }
     }
@@ -861,6 +1179,7 @@ private:
     void require_idle() const {
         require_usable();
         if (recording_) throw std::logic_error("Vulkan compute batch is open");
+        if (flying_ >= 0) throw std::logic_error("A Vulkan recording is running");
     }
 
     void require_recording() const {
@@ -869,6 +1188,7 @@ private:
     }
 
     void destroy_buffer(const Buffer& buffer) noexcept {
+        if (buffer.shared) return;
         if (buffer.handle) vkDestroyBuffer(device_, buffer.handle, nullptr);
         if (buffer.memory) vkFreeMemory(device_, buffer.memory, nullptr);
     }
@@ -876,16 +1196,22 @@ private:
     void release() noexcept {
         if (device_) {
             if (broken_) (void)vkDeviceWaitIdle(device_);
+            if (flying_ >= 0) (void)vkDeviceWaitIdle(device_);
             if (command_pool_) vkDestroyCommandPool(device_, command_pool_, nullptr);
+            for (const auto& r : recordings_) if (r.pool) vkDestroyCommandPool(device_, r.pool, nullptr);
+            if (kept_pool_) vkDestroyCommandPool(device_, kept_pool_, nullptr);
             if (queries_) vkDestroyQueryPool(device_, queries_, nullptr);
+            if (clock_) vkDestroyQueryPool(device_, clock_, nullptr);
             if (fence_) vkDestroyFence(device_, fence_, nullptr);
             for (auto pool : descriptor_pools_) vkDestroyDescriptorPool(device_, pool, nullptr);
-            if (persistent_pool_) vkDestroyDescriptorPool(device_, persistent_pool_, nullptr);
+            for (auto pool : persistent_pools_) vkDestroyDescriptorPool(device_, pool, nullptr);
             for (auto pipe : pipelines_) vkDestroyPipeline(device_, pipe, nullptr);
             if (pipeline_layout_) vkDestroyPipelineLayout(device_, pipeline_layout_, nullptr);
             if (descriptor_layout_) vkDestroyDescriptorSetLayout(device_, descriptor_layout_, nullptr);
             if (mapped_) vkUnmapMemory(device_, staging_.memory);
             destroy_buffer(staging_);
+            if (input_) vkUnmapMemory(device_, inputs_.memory);
+            destroy_buffer(inputs_);
             for (const auto& buffer : buffers_) destroy_buffer(buffer);
             vkDestroyDevice(device_, nullptr);
         }

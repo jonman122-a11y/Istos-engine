@@ -73,6 +73,20 @@ TEST(args_accept_the_example_argv) {
     CHECK(r.args.mode == "fast");
 }
 
+TEST(args_say_when_an_expert_moves_in) {
+    const auto before = parse_engine_args(example_argv());
+    CHECK(before.ok && before.args.adapt_min_use == 2.0 && before.args.adapt_min_gain == 1.5);
+    auto argv = example_argv();
+    argv.insert(argv.end(), {"--adapt-min-use", "0.9", "--adapt-min-gain", "0.1"});
+    const auto set = parse_engine_args(argv);
+    CHECK(set.ok && set.args.adapt_min_use == 0.9 && set.args.adapt_min_gain == 0.1);
+    for (const char* flag : {"--adapt-min-use", "--adapt-min-gain"}) {
+        CHECK(!parse_engine_args({"--serve", flag}).ok);
+        CHECK(!parse_engine_args({"--serve", flag, "-1"}).ok);
+        CHECK(!parse_engine_args({"--serve", flag, "often"}).ok);
+    }
+}
+
 TEST(args_accept_every_strata_flag) {
     // every flag in the extracted table parses with the right number of values (numbers are valid everywhere)
     const char* sample[] = {"--adapt-async", "--control-vector-layer-range", "--no-pool", "--gpu-stages",
@@ -250,6 +264,9 @@ TEST(score_command_parsing) {
     CHECK(cc.score.cap_file == "C:\\x y.cap" && cc.score.cap_from == 0 && cc.score.cap_to == 1 && !cc.score.cap_router);
     CHECK(parse_command("SCORE capfile=x 1,2").error == "score: capsite=/capfrom=/capto=/capfile= need cap=");
     CHECK(parse_command("SCORE cap=all capsite=res,router 1,2").score.cap_router);
+    const auto between = parse_command("SCORE cap=all capsite=mid,router 1,2").score;
+    CHECK(between.cap_mid && between.cap_router && !between.cap_res);
+    CHECK(parse_command("SCORE cap=all capsite=middle 1,2").error == "score: capsite= takes res, mid and/or router");
     CHECK(parse_command("SCORE adapter=a1 1,2").score.adapter == std::optional<std::string>("a1"));
 }
 
@@ -414,6 +431,29 @@ TEST(serve_stop_semantics) {
     CHECK(tokens == 2);
     CHECK(r.out.back().find(" cancel ") != std::string::npos);
     CHECK(r.out.back().rfind("DONE 2 1 ", 0) == 0);
+}
+
+TEST(serve_idle_yields_to_input_and_eof) {
+    qe::serve::LineQueue q;
+    int slices = 0;
+    q.idle_step = [&] {
+        // Synchronously push from a callback to prove the queue lock is free.
+        if (++slices == 2) {
+            q.push_line("GEN 2 3");
+            q.push_line("STOP");
+            q.push_line("RESET");
+            q.push_eof();
+        }
+        return slices < 3;
+    };
+    std::string line;
+    q.push_line("INFO");
+    CHECK(q.pop(line) && line == "INFO" && slices == 0);
+    CHECK(q.pop(line) && line == "GEN 2 3" && slices == 2);
+    q.begin_request();
+    CHECK(q.stop_flag().load());
+    CHECK(q.pop(line) && line == "RESET" && slices == 2);
+    CHECK(!q.pop(line) && slices == 2);
 }
 
 TEST(serve_stop_queued_request) {

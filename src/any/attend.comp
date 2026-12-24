@@ -1,0 +1,92 @@
+// Attention for many tokens at a time on GPUs with matrix units: both of its products, 64 tokens by 64 columns per workgroup,
+// divided over eight subgroups like mulcoop.comp.
+// MATCH: s[head][token][position] = q . k, with what a token may not see masked. TAKE: o[token][head * width] = sum of s * v.
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#pragma use_vulkan_memory_model
+#define STRIDE 72
+layout(local_size_x = 256) in;
+layout(std430, binding = 1) readonly buffer B { uint store[]; };
+layout(push_constant) uniform Push { uint u[8]; float f[8]; } p;   // as SCORE and BLEND of ops.comp
+#include "context.glsl"
+#ifdef MATCH
+layout(std430, binding = 0) readonly buffer A { vec4 q[]; };
+layout(std430, binding = 2) writeonly buffer C { float s[]; };
+#define SHRINK 32.0
+#else
+layout(std430, binding = 0) readonly buffer A { float s[]; };
+layout(std430, binding = 2) writeonly buffer C { float o[]; };
+#define SHRINK (1.0 / 1024.0)   // Shares are at most one, so they have room to grow and small ones survive.
+#endif
+shared float16_t left[64 * STRIDE], right[64 * STRIDE];
+shared float sums[64 * 64];
+vec4 near(vec4 v) { return uintBitsToFloat((floatBitsToUint(v) + 0x1000u) & 0xffffe000u); }
+#define LEFT coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define RIGHT coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define SUMS coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+void main() {
+    uint me = gl_LocalInvocationIndex, T = p.u[0], n = p.u[1], d = p.u[2], line = (n + 3) & ~3u;
+    uint head = p.u[4] + gl_WorkGroupID.z, base = head / p.u[5] * p.u[3], t0 = gl_WorkGroupID.y * 64, c0 = gl_WorkGroupID.x * 64;
+    uint col = (gl_SubgroupID & 1) * 32, tok = (gl_SubgroupID >> 1) * 16;
+    SUMS acc0 = SUMS(0.0), acc1 = SUMS(0.0);
+#ifdef MATCH
+    uint deep = d;
+#else
+    uint deep = n;
+#endif
+    for (uint k = 0; k < deep; k += 64) {
+        uint row = (me & 127) >> 1, half_ = (me & 1) * 32, at = row * STRIDE + half_;
+        for (uint j = 0; j < 8; ++j) {
+            vec4 v = vec4(0);
+#ifdef MATCH
+            uint c = k + half_ + j * 4;
+            if (me < 128) { if (c0 + row < n && c < d) v = KV_READ(store, (base + c0 + row) * KV_WORDS(d), (c >> 2)); }
+            else if (t0 + row < T && c < d) v = q[((head * T + t0 + row) * d + c) >> 2] / SHRINK;
+#else
+            uint c = (me < 128 ? c0 : k) + half_ + j * 4;
+            if (me < 128) { if (k + row < n && c < d) v = KV_READ(store, (base + k + row) * KV_WORDS(d), (c >> 2)); }
+            else if (t0 + row < T && c < line) {
+                uint from = (gl_WorkGroupID.z * T + t0 + row) * line + c;
+                v = vec4(s[from], c + 1 < n ? s[from + 1] : 0, c + 2 < n ? s[from + 2] : 0, c + 3 < n ? s[from + 3] : 0) / SHRINK;
+            }
+#endif
+            v = near(v);
+            for (uint i = 0; i < 4; ++i) { if (me < 128) right[at + j * 4 + i] = float16_t(v[i]); else left[at + j * 4 + i] = float16_t(v[i]); }
+        }
+        barrier();
+        for (uint i = 0; i < 64; i += 16) {
+            LEFT a;
+            RIGHT b0, b1;
+            coopMatLoad(a, left, tok * STRIDE + i, STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+#ifdef MATCH
+            coopMatLoad(b0, right, col * STRIDE + i, STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+            coopMatLoad(b1, right, (col + 16) * STRIDE + i, STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+#else
+            coopMatLoad(b0, right, i * STRIDE + col, STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(b1, right, i * STRIDE + col + 16, STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+#endif
+            acc0 = coopMatMulAdd(a, b0, acc0);
+            acc1 = coopMatMulAdd(a, b1, acc1);
+        }
+        barrier();
+    }
+    coopMatStore(acc0, sums, tok * 64 + col, 64, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(acc1, sums, tok * 64 + col + 16, 64, gl_CooperativeMatrixLayoutRowMajor);
+    barrier();
+    for (uint i = me; i < 4096; i += 256) {
+        uint t = t0 + (i >> 6), c = c0 + (i & 63);
+        if (t >= T) break;
+#ifdef MATCH
+        if (c >= n) continue;
+        uint ring = floatBitsToUint(p.f[1]), last = p.u[6] + T - 1, now = p.u[6] + t;
+        uint pos = ring != 0 && last >= ring ? last - (last - c) % ring : c;
+        bool seen = pos <= now && (p.u[7] == 0 || pos + p.u[7] > now);
+        s[(gl_WorkGroupID.z * T + t) * line + c] = seen ? sums[i] * SHRINK * p.f[0] : -1e30;
+#else
+        if (c < d) o[(t * p.u[6] + head) * d + c] = sums[i] * SHRINK;
+#endif
+    }
+}

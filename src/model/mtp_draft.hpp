@@ -22,6 +22,9 @@ struct ModelGeometry;
 class NativeEmbed;
 class NativeHead;
 }  // namespace strata::core
+namespace strata::prefill {
+class Gemm;
+}
 
 namespace qe::model {
 
@@ -39,6 +42,18 @@ public:
     // Cells [cell0, cell0 + n) of a prompt: R_rows (device, n rows of hc * n_embd: the main model's final residual
     // at each position), next_tokens[t] = the token at position cell0 + t + 1. Appends the cells' K/V. n <= max_t.
     bool prefill(const float* R_rows, const int32_t* next_tokens, int n, int64_t cell0, std::string& err);
+
+    // prefill() for a whole prompt chunk of T cells in one pass, with the prompt path's kernels and products. The cells
+    // differ from prefill()'s by rounding, as the main layers' do between chunks and windows. The buffers are the prompt
+    // workspace's, for T rows each, which nothing reads once the chunk's last layer is done. R holds R_rows and is
+    // overwritten; the 16-bit ones hold half floats, lo16 BF16. Not in ring mode: a chunk can be longer than the ring.
+    struct PromptRows {
+        float *R, *emb, *val, *gated, *rs, *lo, *mixed, *k, *v;
+        uint16_t *emb16, *x16, *lo16, *mixed16;
+        int32_t* tok;
+    };
+    bool prefill_chunk(strata::prefill::Gemm& gm, const PromptRows& b, const int32_t* next_tokens, int T, int64_t cell0,
+                       std::string& err);
 
     // One round after a verify window at position p whose first a + 1 rows were kept: the catch-up over cells
     // p .. p + T - 1 (R_rows and tokens as in prefill; tokens[t] = the window's pick at row t), then the chain from
@@ -58,6 +73,11 @@ public:
 
     uint64_t vram_bytes() const;
     int max_t() const;
+    bool ring_active() const;
+
+    // Forget the old sequence. In ring mode, subsequent writes must start at position 0 and advance in order.
+    // This does not clear the storage: every visible cell is rewritten before it can be read by the new sequence.
+    void reset();
 
 private:
     MtpDraft();

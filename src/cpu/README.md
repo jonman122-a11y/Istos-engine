@@ -81,6 +81,31 @@ $pleGguf = Read-Host 'Path to the verified IQ4_NL table'
 - `--smoke` loads the model and checks for an exact OK with a natural stop. It has a 300-second model-process limit.
 - `--self-test`, `--phase-check` and `--memory-check` use no GGUFs. The first two check protocol behavior and linked CPU graph arithmetic. Run the memory check from the same account and launcher as the model process.
 
+Send `GEN <max_new> ckpt=0 <comma-separated token IDs>` for fresh execution. Always send the entire rendered history. Budget the full prompt and requested output plus eight positions within the advertised context, even on a cache hit. An over-budget request returns ERR and leaves the pipe open.
+
+On ordinary CPU builds Desktop Automatic enables `--prefix-cache aligned` and `--greedy avx2` through worker-only environment settings. Direct runs default to `--prefix-cache off` and `--greedy scalar`. Explicit options win. The vector scan rejects nonfinite rows and chooses the first tied winner. Only the vector translation unit requires the extra compiler flag. The same AVX2 hardware check applies.
+
+The optional `--prefix-cache aligned-branch` (Desktop's CPU branch setting) keeps up to two foreground checkpoints for edited conversations. Restoration tries the longest matching aligned prefix first. Replacement can be skipped when free physical memory falls below the reserve. The existing 64 MiB total covers retained and in-progress snapshots. Reset clears both conversation checkpoints. This setting does no background inference.
+
+The cache requires `INFO cpu_prefix=1`. With `ckpt=1` (the GEN default), reuse is limited to exact prompt tokens at full batch boundaries with at least one position left to process. `RESUME` and DONE report restored positions, never a promise of a successful save. The previous snapshot survives failed replacement. The normal and branch modes share a 64 MiB cap across all serialized buffers. `ckpt=0` clears conversation reuse and bypasses the cache. Send `RESET` between conversations and wait for `RESET OK` before continuing. This clears the foreground snapshot and active context. Only a batch-aligned prefix of the fixed built-in public system text can survive. No serialized conversations are written to disk.
+
+The model-free `--self-test` exercises parser boundaries, reuse after a rejection, checkpoint rollback and greedy selection.
+
+### Optional low-memory CPU experiments
+
+Desktop's **CPU · idle preparation** option prepares the next prompt while you are not typing. A direct worker can set the switch itself before startup. Automatic and Stock leave them off.
+
+* `ISTOS_CPU_IDLE=1` enables a larger foreground cache only in aligned, batch-16 serve mode on the ordinary CPU worker with a verified 8 GiB hard working-set limit. `INFO conversation_cache_mib` reports the ceiling, up to 256 MiB across the public header, saved foreground and uncommitted replacement. Before allocating beyond 64 MiB, Istos must see a valid RAM reserve and at least 256 MiB of additional headroom after the allocation in physical RAM above the reserve, system commit and the 4 GiB process commit limit. Otherwise it skips that save. The last good snapshot remains available.
+* The same option allows idle processing through the Desktop feedback channel. After 1.5 s of silence it can prepare at most 128 additional tokens, in full batches on the serve thread. A fresh CPU or firmware-zone reading of at most 70 °C, no cooling request and spare RAM are required. Without these signals it skips speculative work. A new command can wait for one batch. No automatic sending, sampling or tool use takes place.
+
+Preparation replays complete prompt batches and checks the actual next token prefix and native position before reuse. Edits, different rendering and retokenization can turn a prediction into a miss. An incomplete batch never becomes a reusable prefix. With `ckpt=0` only the immutable public header can be prepared. Its length is determined locally from the tokenizer. No portable state file is loaded. `RESET` clears private idle work along with foreground history. `--profile phases` includes the candidate snapshot size and remaining capacity for diagnosing cache misses.
+
+## CPU 03 batch and timing controls
+
+`--batch 16`, `--batch 32` and `--batch 34` set the outer prompt chunk and both library batch limits. A 34-token prompt takes three, two or one forward passes respectively. Normally each chunk requests its final logits. For controlled tests only, set `ISTOS_CPU_PROMPT_HEAD=last` on the ordinary CPU worker to skip unused logits before the final batch of an uncached prompt of at least 96 tokens. Desktop leaves this experiment off. Check the exact greedy output and stop reason per input because graph shapes can change rounding.
+
+`--profile phases` is optional. After a completed request, stderr reports two numeric lines for prefill and decode. Decode excludes the first ID. The normal protocol stays on stdout. The CPU build instruments the pinned graph loop in a fresh extraction. MSVC thread-local counters observe worker zero through the existing dispatch and barriers. The graph, fusions and worker count are unchanged. Compare on and off within this build to estimate overhead.
+
 Defaults are four threads, 256 context positions, FP16 KV, 16-token prompt chunks and greedy generation. Select `--threads` from 1 to 4, `--ctx` from 256, 512, 1024 or 2048, and `--batch` from 16, 32 or 34 in model modes. Context limits are reported in INFO and READY. This backend supports greedy text generation. Sampling, logit bias, adapters,
 drafting, scoring and images are unsupported.
 

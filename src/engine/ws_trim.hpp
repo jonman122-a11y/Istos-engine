@@ -17,6 +17,10 @@
 // The active target is reported on stderr at startup and when it changes, and in journal "ws_trim" events.
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+
 namespace qe::ws_trim {
 
 struct Config {
@@ -60,5 +64,30 @@ bool due(const Config& c, double avail_gib, double since_last_sec);
 void start();
 /// Current reserve target in GiB, or 0 when inactive or before the first valid sample.
 double current_target_gib();
+
+// Ordinary synchronous Windows CPU workers may opt in with QE_WS_TRIM_EXPERTS=1.
+// Construct after cap admission. Keep the model mapping valid until evaluation
+// ends. The scope captures expert use from the synchronous CPU caller only.
+class ExpertTier {
+public:
+    class Evaluation {
+    public:
+        ~Evaluation();
+        Evaluation(const Evaluation&) = delete;
+        Evaluation& operator=(const Evaluation&) = delete;
+    private:
+        friend class ExpertTier;
+        explicit Evaluation(bool active) : active_(active) {}
+        bool active_;
+    };
+
+    ExpertTier() noexcept;
+    ~ExpertTier();
+    [[nodiscard]] Evaluation evaluation(std::size_t positions) noexcept;
+    void used(const void* table, std::size_t stride, std::size_t count, const int64_t* rows) noexcept;
+private:
+    struct State;
+    std::unique_ptr<State> state_;
+};
 
 }  // namespace qe::ws_trim

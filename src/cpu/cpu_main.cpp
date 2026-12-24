@@ -6,6 +6,7 @@
 #include "cpu_backend.hpp"
 #include "greedy.hpp"
 #include "prefix_checkpoint.hpp"
+#include "idle_prefix.hpp"
 #include "working_set.hpp"
 #ifdef ISTOS_VULKAN
 #include "vk_device.hpp"
@@ -315,6 +316,8 @@ bool check_branch_checkpoints() {
         history.publish(saved, true);
     }
     if (history.remaining_bytes() != prefix_cache_bytes - 14 ||
+        history.remaining_bytes(idle_cache_bytes) != idle_cache_bytes - 14 ||
+        history.remaining_bytes(13) || history.remaining_bytes(14) || history.remaining_bytes(15) != 1 ||
         history.restore_best(ids, read) != 8 || history.restore_best(edited, read) != 4 ||
         history.restore_best(tokens.first(4), read) != 2)
         return false;
@@ -340,6 +343,45 @@ bool check_branch_checkpoints() {
            !history.foreground.count() && !history.previous.count() &&
            prefix_snapshot_has_room(513, 512, 1) && !prefix_snapshot_has_room(512, 512, 1) &&
            !prefix_snapshot_has_room(0, 0, 1) && !prefix_snapshot_has_room(513, 512, 0);
+}
+
+bool check_idle_prefix() {
+    // Check free memory, system commit and the process guard at their exact limits.
+    constexpr size_t unit = 1024u * 1024u;
+    constexpr uint64_t reserve = 3ull << 30, bytes = 66ull * unit;
+    constexpr uint64_t room = 256ull * unit + bytes, limit = (4ull << 30) - room;
+    if (prefix_cache_bytes != 64 * unit || idle_cache_bytes != 256 * unit ||
+        !admit_extended_prefix(reserve + room, reserve, room, limit, bytes) ||
+        admit_extended_prefix(reserve + room - 1, reserve, room, limit, bytes) ||
+        admit_extended_prefix(reserve - 1, reserve, room, limit, bytes) ||
+        admit_extended_prefix(reserve + room, reserve, room - 1, limit, bytes) ||
+        admit_extended_prefix(reserve + room, reserve, room, limit + 1, bytes) ||
+        admit_extended_prefix(reserve + room, reserve, room, limit, 0)) return false;
+    IdlePrefix idle;
+    std::array<int32_t, 193> ids{};
+    for (int i = 0; i < 193; ++i) ids[i] = i;
+    const std::span<const int32_t> all(ids);
+    idle.seed(all.first(32));
+    for (int i = 32; i < 192; ++i) idle.append(i);
+    idle.arm(16, 2048);
+    if (!idle.pending() || !idle.begin(16)) return false;
+    idle.advanced();
+    if (idle.match(all, 31) != 32 || idle.match(all.first(32), 31) || idle.match(all, 32)) return false;
+    ids[0] = 7;
+    if (idle.match(all, 31)) return false;
+    ids[0] = 0;
+    while (idle.pending()) idle.advanced();
+    if (idle.ready() != 144 || idle.match(all, 143) != 144) return false;
+    idle.seed(all);
+    idle.arm(16, 192);
+    if (!idle.begin(144)) return false;
+    while (idle.pending()) idle.advanced();
+    if (idle.match(all, 175) != 176) return false;
+    idle.clear();
+    if (idle.match(all, 175) || idle.pending() || !idle.tokens().empty()) return false;
+    idle.seed(all);
+    idle.arm(32, 2048);
+    return !idle.pending() && !idle.begin(3) && !idle.started();
 }
 
 int selftest() {
@@ -368,7 +410,7 @@ int selftest() {
 #endif
     if (!check_greedy() || base.avx2_greedy ||
         !parse({"--serve", "--greedy", "avx2"}).opts.avx2_greedy ||
-        !check_prefix_cache() || !check_branch_checkpoints() || base.prefix_mode != PrefixMode::Off ||
+        !check_idle_prefix() || !check_prefix_cache() || !check_branch_checkpoints() || base.prefix_mode != PrefixMode::Off ||
         base.profile || base.batch != 16 || base.threads != 4 ||
         base.context_size != default_context_size || !test.profile ||
         test.batch != 34 || test.threads != 3 || test.context_size != 2048 || !check_desktop_protocol()) return 1;
@@ -487,12 +529,16 @@ int run(Settings s) {
     memory_report("Before");
     protect(s.action == "--smoke");
     auto start = GetTickCount64();
-    auto engine = load(s.opts);
+    auto options = s.opts;
+    options.idle_prepare = s.action == "--serve" && options.prefix_mode == PrefixMode::Aligned &&
+                           options.batch == 16 && ordinary_cpu_environment(L"ISTOS_CPU_IDLE", L"1");
+    auto engine = load(options);
     std::fprintf(stderr, "Loaded in %llu ms\n", GetTickCount64()-start);
     memory_report("Ready");
     if (s.action == "--serve") {
         // Keep the queue alive while the detached pipe reader can still reach it.
         static auto* q = new serve::LineQueue();
+        if (options.idle_prepare) q->idle_step = [&] { return engine->idle_slice(); };
         serve::start_stdin_reader(*q);
         serve::LoopOptions opt;
         opt.max_context = engine->info().context;

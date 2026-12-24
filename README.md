@@ -26,24 +26,28 @@ Istos generated **229.0 tokens/s** with IQ3_XXS weights and native multi-token p
 | --- | ---: | --- |
 | [Decode](docs/BENCHMARKS.md#qwen4-decode-experiments) | **229.0** | Two greedy and two sampled requests per run, 256-token cap |
 | [Python](docs/BENCHMARKS.md#qwen4-code-and-prose) | **243.8** | One quicksort prompt, fixed seed, 800-token cap |
-| [Prose](docs/BENCHMARKS.md#qwen4-serving-checks) | **206.7–211.6** | Two essay requests through the server, thinking off |
-| [Prefill](docs/BENCHMARKS.md#qwen4-serving-checks) | **3,302** | One 64,862-token prompt, correct recall of a planted fact |
+| [Prose](docs/BENCHMARKS.md#december-24-serving-check) | **274** | Two runs of one essay request through the server, thinking off |
+| [Prefill](docs/BENCHMARKS.md#december-24-serving-check) | **4,929** | One 64,862-token prompt, correct recall of a planted fact |
 
-Measured in separate development runs on **one 24 GB RTX 3090**, a Ryzen 7 9800X3D and Windows 11. Prefill measures input speed. The other rows measure generation. [Test settings and limitations](docs/BENCHMARKS.md#qwen4-decode-experiments)
+Measured in separate development runs on **one 24 GB RTX 3090**, a Ryzen 7 9800X3D and Windows 11. Prefill measures input speed. The other rows measure generation. The first two rows are from an older build than the last two. [Test settings and limitations](docs/BENCHMARKS.md#qwen4-decode-experiments)
 
 ## Get started
 
-**[Download Istos Desktop 3.4 for Windows x64](https://github.com/jonman122-a11y/Istos-engine/releases/download/v0.1.0-preview.3.4/Istos-Desktop-0.1.0-preview.3.4-windows-x64.zip)** · [Release notes and checksum](https://github.com/jonman122-a11y/Istos-engine/releases/tag/v0.1.0-preview.3.4)
+**[Download Istos Desktop 3.5 for Windows x64](https://github.com/jonman122-a11y/Istos-engine/releases/download/v0.1.0-preview.3.5/Istos-Desktop-0.1.0-preview.3.5-windows-x64.zip)** · [Release notes and checksum](https://github.com/jonman122-a11y/Istos-engine/releases/tag/v0.1.0-preview.3.5)
 
 Extract the entire ZIP into a new folder, open **Istos.exe** and run **System tests → Run quick checks**. This unsigned Windows x64 preview needs an AVX2 CPU and [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/). Istos opens in its own window. Test sharing starts off.
 
-**Already have a GGUF?** Open **Model finder → Browse**, choose a trusted single-file model and click **Add**. This saves a local shortcut. You can also search Hugging Face from Model finder. Review the publisher and license before downloading. Fit and speed ranges are estimates.
+**Already have a GGUF?** Open **Model finder → Browse**, choose a trusted single-file model and click **Add**. This saves a local shortcut. You can also search Hugging Face from Model finder. Review the publisher and license before downloading. Fit and speed ranges are estimates. Istos tries its own [general Vulkan engine](src/any/README.md) and the CPU on your PC and keeps the faster one that works.
 
 **Starting with Qwen4?** Choose **IQ3_XXS** and leave **Automatic** selected. The model card shows the proposed engine and memory settings before the 25.2 GiB download. Allow about 27.2 GiB of disk space for CPU setup or 56.4 GiB for GPU preparation. The first reply checks whether the model runs. Memory estimates are advisory.
 
 **Chat inside Istos.** Load the model and wait for the first reply check. Type in **Message Istos** and press Enter. Shift+Enter starts a new line. Closing the window leaves Istos running. To quit, right-click the notification area icon and choose **Exit Istos**.
 
-**File access.** Tools start off. When you enable them on a built-in Qwen4 preset, file readers can use only the attachments selected for that message. A proposed file or revision is a preview you can download. Qwen has no general file browser or shell. Choosing a model file does not give the model access to the surrounding folder.
+**File access.** Tools start off. When you enable them on a built-in Qwen4 preset, file readers can use only the attachments selected for that message. A proposed file or revision is a preview you can download. Without a connected folder, Qwen has no file browser or shell. Choosing a model file does not give the model access to the surrounding folder.
+
+**Working in a folder (optional).** With a built-in Qwen4 preset you can connect one folder. With Tools on, Qwen can then read, search and change its files. Turn off the writing switch if it should only read. Running commands is a separate switch that starts off. Commands are not confined to the folder. They run with your Windows account, so read each one before you approve it. Connect only folders you have a copy of.
+
+**Memory.** Istos can remember facts from your chats in a file on this PC. It is on at first. Open **Memory** to read, delete or pause it.
 
 | IQ3_XXS hardware | Automatic plan |
 | --- | --- |
@@ -66,8 +70,9 @@ With `--spec 3`, the MTP draft layer proposes up to two additional tokens. Qwen4
 | Model | What Istos supports |
 | --- | --- |
 | **Qwen4-35B-A3B** | Batched prompt processing, prepared IQ3_XXS and UD-Q4_K_M packs, [native MTP](tools/mtp/README.md), optional [DFlash2 verification](docs/MODEL_AREAS.md#qwen4-draft-and-decode-settings) and [GPU-resident Trellis experts](docs/BENCHMARKS.md#qwen4-decode-experiments) |
+| **Other GGUF models** | [General Vulkan engine](src/any/README.md) for Llama, Mistral, Qwen2 to Qwen3.5, Qwen4, Gemma 3, Command R, InternLM2, GLM-4.7-Flash and Nemotron-H files on NVIDIA, AMD or Intel graphics. Finder chat uses an 8,192-token window. Intel is untested. |
 | **Qwen3-8B Q6_K** | [Direct Vulkan](src/vulkan_direct/README.md) on compatible devices, with [a Python adapter](tools/vulkan_direct/README.md) and Desktop text chat |
-| **Single-file GGUF** | [CPU text chat](src/gguf/README.md) for compatible ChatML, Llama 3 and Gemma templates on AVX2/BMI2 CPUs. Finder chat uses a 2,048-token window. Tools and Local API require a built-in Qwen4 preset. |
+| **GGUF on the CPU** | [CPU text chat](src/gguf/README.md) for compatible ChatML, Llama 3 and Gemma templates on AVX2/BMI2 CPUs. Finder chat uses a 2,048-token window. Tools and Local API require a built-in Qwen4 preset. |
 | **Qwen3.8-Flash-Next** | IQ3_S and experimental Trellis packs, speculative decoding, conversation checkpoints, [image embeddings](tools/vision/README.md) and [residual adapters](tools/training/qe_fit) |
 
 Istos also includes [DeepSeek CPU inspection and routing tools](docs/MODEL_AREAS.md#deepseek-cpu-tools) and experimental [Chatterbox Nano speech code](src/nano).
