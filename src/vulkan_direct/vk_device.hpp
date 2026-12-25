@@ -7,16 +7,41 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <chrono>
 #include <limits>
 #include <map>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
+// A device without a card: the same calls, answered by the processor (src/any/cpu_device.hpp). Buffers are system memory, a
+// program is a function chosen by the name of the code it stands for, and run() has computed when it returns. Nothing is recorded
+// ahead or kept, so its user takes the immediate calls only: begin(), run(), finish(), finish_read().
+class Device;
+struct SoftDevice {
+    virtual ~SoftDevice() = default;
+    virtual void describe(Device& device) = 0;   // sets the fields a card reports
+    virtual int alloc(size_t bytes) = 0;
+    virtual int part(int handle, size_t offset, size_t bytes) = 0;
+    virtual std::array<size_t, 3> range(int handle) const = 0;
+    virtual void upload(int handle, const void* data, size_t n) = 0;
+    virtual void read(int handle, void* out, size_t n) = 0;
+    virtual void read_at(int handle, size_t offset, void* out, size_t n) = 0;
+    virtual void duplicate(int from, int to) = 0;
+    virtual void clear(const std::vector<int>& handles) = 0;
+    virtual int pipeline(const std::vector<uint32_t>& code) = 0;
+    virtual void run(int program, const std::array<int, 6>& buffers, const std::array<uint32_t, 16>& push, uint32_t gx, uint32_t gy, uint32_t gz) = 0;
+    // A matrix of the model, as the file holds it: `rows` rows of `row_bytes` at `data` (the mapped file), n0 numbers each. only: the
+    // experts taken, in this order, of n1 rows each. The buffer `handle` stands for it; nothing is copied into that.
+    virtual void weights(int handle, int format, const uint8_t* data, size_t row_bytes, uint64_t rows, uint32_t n0, uint32_t n1, const uint32_t* only, size_t only_count) = 0;
+};
+
 // One compute queue and one synchronous batch in flight. The caller serializes access.
 class Device {
 public:
+    std::unique_ptr<SoftDevice> soft;   // set: no card, the processor computes
     std::string name;
     uint64_t free_bytes = 0;
     uint32_t max_storage_buffer_range = 0;
@@ -40,7 +65,8 @@ public:
     bool timestamps = false;
     std::vector<double> times_ms;
 
-    explicit Device(int index) {
+    explicit Device(int index, std::unique_ptr<SoftDevice> processor = nullptr) : soft(std::move(processor)) {
+        if (soft) { soft->describe(*this); return; }
         try {
             initialize(index);
         } catch (...) {
@@ -55,6 +81,7 @@ public:
 
     // host: in system memory, which the GPU reads over the bus. For what does not fit on the card.
     int alloc(size_t bytes, bool host = false, VkBufferUsageFlags also = 0) {
+        if (soft) return soft->alloc(bytes);
         require_usable();
         if (bytes == 0 || bytes > max_storage_buffer_range) {
             throw std::invalid_argument("Vulkan storage size must be in [1, " +
@@ -74,6 +101,7 @@ public:
 
     // A part of a buffer as a buffer of its own. It shares the memory, so it is not counted or freed.
     int part(int handle, size_t offset, size_t bytes) {
+        if (soft) return soft->part(handle, offset, bytes);
         const auto whole = buffers_.at(static_cast<size_t>(handle));
         if (!bytes || offset + bytes > whole.size || offset % (std::max)(VkDeviceSize{4}, properties_.limits.minStorageBufferOffsetAlignment)) {
             throw std::invalid_argument("A part of a Vulkan buffer must be aligned and lie inside it");
@@ -87,23 +115,27 @@ public:
         ++parts_;
         return static_cast<int>(buffers_.size() - 1);
     }
-    int whole(int handle) const { return buffers_.at(size_t(handle)).whole < 0 ? handle : buffers_[size_t(handle)].whole; }   // what it is a part of
+    int whole(int handle) const { return soft ? int(soft->range(handle)[0]) : buffers_.at(size_t(handle)).whole < 0 ? handle : buffers_[size_t(handle)].whole; }   // what it is a part of
     std::array<size_t, 3> range(int handle) const {   // the whole buffer, and which of its bytes these are
+        if (soft) return soft->range(handle);
         const auto& b = buffers_.at(size_t(handle));
         return {size_t(whole(handle)), size_t(b.offset), size_t(b.offset + b.size)};
     }
-    size_t alignment() const { return size_t((std::max)(VkDeviceSize{4}, properties_.limits.minStorageBufferOffsetAlignment)); }
+    size_t alignment() const { return soft ? size_t(64) : size_t((std::max)(VkDeviceSize{4}, properties_.limits.minStorageBufferOffsetAlignment)); }
 
     void upload(int handle, const void* data, size_t n) {
+        if (soft) return soft->upload(handle, data, n);
         transfer(handle, nullptr, data, n, true);
     }
 
     void read(int handle, void* out, size_t n) {
+        if (soft) return soft->read(handle, out, n);
         transfer(handle, out, nullptr, n, false);
     }
 
     // One buffer into another of at least its size, for saved states.
     void duplicate(int from, int to) {
+        if (soft) return soft->duplicate(from, to);
         const auto& source = buffers_.at(static_cast<size_t>(from));
         const auto& target = buffers_.at(static_cast<size_t>(to));
         if (target.size < source.size) throw std::invalid_argument("The copy does not fit its buffer");
@@ -120,12 +152,19 @@ public:
 
     // most: tuples kept for good. Beyond them a set is made for every dispatch, and nothing can be recorded ahead.
     void reuse_descriptors(bool enable, size_t most = sets_per_pool) {
+        if (soft) return;
         require_idle();
         reuse_descriptors_ = enable;
         kept_sets_ = std::max(kept_sets_, most);   // several users of a device: none lowers what another needs
     }
 
     int pipeline(const std::vector<uint32_t>& code) {
+        if (soft) {
+            const int id = soft->pipeline(code);
+            if (size_t(id) >= programs.size()) { programs.resize(size_t(id) + 1, nullptr); launches.resize(size_t(id) + 1, 0); }
+            programs[size_t(id)] = &code;
+            return id;
+        }
         require_usable();
         if (code.size() < 5 || code.front() != 0x07230203u) {
             throw std::invalid_argument("Vulkan compute pipeline needs SPIR-V words");
@@ -165,6 +204,7 @@ public:
     // Request boundary only. All buffer allocations include transfer usage.
     // Never keep a recorded decode sequence across independent requests.
     void clear_request(const std::vector<int>& handles) {
+        if (soft) return soft->clear(handles);
         begin();
         constexpr auto users=VK_PIPELINE_STAGE_TRANSFER_BIT|VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
         constexpr auto writes=VK_ACCESS_TRANSFER_WRITE_BIT|VK_ACCESS_SHADER_WRITE_BIT;
@@ -179,6 +219,7 @@ public:
     }
 
     void begin(bool reusable=false) {
+        if (soft) { times_ms.clear(); soft_marks_.clear(); recording_ = true; return; }
         require_idle();
         decode_key_=pending_decode_=0;
         std::fill(sequence_.begin(),sequence_.end(),0u);
@@ -235,6 +276,12 @@ public:
     void run(int pipeline_handle, std::array<int, 6> binding, std::array<uint32_t, 16> push,
              uint32_t gx, uint32_t gy = 1, uint32_t gz = 1, bool finish_group = true) {
         require_recording();
+        if (soft) {
+            ++launches[size_t(pipeline_handle)];
+            if (ahead_) soft_recordings_[size_t(opened_)].jobs.push_back({pipeline_handle, binding, push, gx, gy, gz, -1, 0});
+            else soft->run(pipeline_handle, binding, push, gx, gy, gz);
+            return;
+        }
         const auto* max_groups = properties_.limits.maxComputeWorkGroupCount;
         if (!gx || !gy || !gz || gx > max_groups[0] || gy > max_groups[1] || gz > max_groups[2]) {
             throw std::invalid_argument("Vulkan dispatch dimensions are outside device limits");
@@ -250,6 +297,13 @@ public:
     void run_indirect(int pipeline_handle, std::array<int, 6> binding, std::array<uint32_t, 16> push,
                       int args, size_t offset, bool finish_group = true) {
         require_recording();
+        if (soft) {
+            ++launches[size_t(pipeline_handle)];
+            const SoftJob job{pipeline_handle, binding, push, 0, 0, 0, args, offset};
+            if (ahead_) soft_recordings_[size_t(opened_)].jobs.push_back(job);
+            else soft_run(job);
+            return;
+        }
         const auto& from = buffers_.at(static_cast<size_t>(args));
         if (offset % 4 || offset + 12 > from.size) throw std::invalid_argument("Vulkan dispatch arguments are outside their buffer");
         bind_program(pipeline_handle, binding, push);
@@ -258,6 +312,7 @@ public:
     }
     void args_ready() {
         require_recording();
+        if (soft) return;
         barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
                 VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                 VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
@@ -288,6 +343,7 @@ public:
     // What is recorded after this waits for the programs before it: for a caller that passes finish_group = false.
     void wait() {
         require_recording();
+        if (soft) return;
         barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                 VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
@@ -295,6 +351,7 @@ public:
 
     void mark() {
         require_recording();
+        if (soft) { soft_marks_.push_back(std::chrono::steady_clock::now()); return; }
         if (!timestamps) return;
         if (mark_count_ == query_capacity) {
             throw std::length_error("Too many Vulkan timestamp marks in one batch");
@@ -312,6 +369,10 @@ public:
     void finish() {
         require_recording();
         recording_ = false;
+        if (soft) {   // a program has run when run() returns, so the marks are the processor's own clock
+            for (size_t i = 1; i < soft_marks_.size(); ++i) times_ms.push_back(std::chrono::duration<double, std::milli>(soft_marks_[i] - soft_marks_[i - 1]).count());
+            return;
+        }
         submit_commands();
         if (mark_count_ < 2) return;
 
@@ -331,6 +392,7 @@ public:
 
     void finish_read(int handle, void* dst, size_t bytes) {
         require_recording();
+        if (soft) { finish(); if (bytes) soft->read(handle, dst, bytes); return; }
         const auto& target = buffers_.at(static_cast<size_t>(handle));
         if (bytes > target.size || (bytes && !dst)) {
             throw std::invalid_argument("Invalid Vulkan buffer transfer range or pointer");
@@ -356,6 +418,14 @@ public:
     void open(int which) {
         require_usable();
         if (recording_ || which == flying_) throw std::logic_error("This Vulkan recording is in use");
+        if (soft) {   // the jobs are noted, and run when launch() has the inputs
+            auto& r = soft_recordings_.at(size_t(which));
+            r = {};
+            if (soft_input_.empty()) soft_input_.resize(input_bytes);
+            ahead_ = recording_ = true;
+            opened_ = which;
+            return;
+        }
         auto& r = recordings_.at(size_t(which));
         if (!r.pool) {
             auto pool = info<VkCommandPoolCreateInfo>(VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO);
@@ -403,6 +473,14 @@ public:
     // The next `bytes` of the mapped input go into this buffer. Returns where in the input they are.
     size_t take_input(int handle, size_t bytes) {
         require_recording();
+        if (soft) {
+            auto& r = soft_recordings_[size_t(opened_)];
+            if (!ahead_ || r.used + bytes > input_bytes) throw std::invalid_argument("The input does not fit a recording");
+            const size_t at = r.used;
+            r.inputs.push_back({handle, bytes, at, r.parted});
+            r.used += (bytes + 15) & ~size_t{15};
+            return at;
+        }
         const auto& target = buffers_.at(size_t(handle));
         auto& r = recordings_[size_t(opened_)];
         if (!ahead_ || bytes > target.size || r.used + bytes > input_bytes) throw std::invalid_argument("The input does not fit a Vulkan recording");
@@ -415,6 +493,13 @@ public:
     // What was recorded so far may run while the caller still fetches inputs that only the rest needs: launch() starts it, follow() the rest.
     void part() {
         require_recording();
+        if (soft) {
+            auto& r = soft_recordings_[size_t(opened_)];
+            if (!ahead_ || r.parted) throw std::logic_error("A recording has two parts at most");
+            r.parted = true;
+            r.head = r.jobs.size();
+            return;
+        }
         auto& r = recordings_[size_t(opened_)];
         if (!ahead_ || r.parted) throw std::logic_error("A Vulkan recording has two parts at most");
         check(vkEndCommandBuffer(command_), "vkEndCommandBuffer");
@@ -423,10 +508,19 @@ public:
         open_commands();
     }
     void inputs_taken() {   // before the first program that reads them
+        if (soft) return;
         barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
     }
     void close(int answer, size_t bytes) {   // the answer is copied where await() finds it
         require_recording();
+        if (soft) {
+            auto& r = soft_recordings_[size_t(opened_)];
+            if (!ahead_) throw std::invalid_argument("No recording is open");
+            r.answer = answer; r.answer_bytes = bytes; r.written = true;
+            recording_ = ahead_ = false;
+            opened_ = -1;
+            return;
+        }
         const auto& target = buffers_.at(size_t(answer));
         if (!ahead_ || bytes > target.size || bytes > staging_bytes) throw std::invalid_argument("The answer does not fit a Vulkan recording");
         record_read(target.handle, target.offset, bytes);
@@ -449,6 +543,7 @@ public:
     // replay() does not count launches[] or sequence_[]: what reads those sees only the programs written job by job.
     int keep_open() {
         require_recording();
+        if (soft) throw std::logic_error("The processor keeps no stretches");
         if (!ahead_ || keeping_ >= 0) throw std::logic_error("No Vulkan recording to keep a stretch of, or one is being kept");
         if (!kept_pool_) {
             auto pool = info<VkCommandPoolCreateInfo>(VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO);
@@ -491,15 +586,27 @@ public:
     bool recording_ahead() const { return recording_ && ahead_; }
     size_t kept_era() const { return kept_era_; }   // changes when all stretches are forgotten: who remembers one must forget it too
     void forget_kept() {
+        if (soft) { ++kept_era_; return; }
         if (recording_ || flying_ >= 0 || keeping_ >= 0) throw std::logic_error("Kept stretches are in use");
         if (!kept_.empty()) vkFreeCommandBuffers(device_, kept_pool_, uint32_t(kept_.size()), kept_.data());
         kept_.clear();
         ++kept_era_;
     }
-    unsigned char* input(size_t at) { return input_ + at; }
+    unsigned char* input(size_t at) { return soft ? soft_input_.data() + at : input_ + at; }
     void launch(int which) {
         require_usable();
         if (flying_ >= 0) throw std::logic_error("A Vulkan recording is already running");
+        if (soft) {   // the processor has run the recording when this returns, or its first part
+            auto& r = soft_recordings_.at(size_t(which));
+            if (!r.written || which == opened_) throw std::logic_error("This recording is not finished, or has run already");
+            r.written = false;
+            soft_began_ = std::chrono::steady_clock::now();
+            flying_ = which;
+            half_ = r.parted;
+            soft_part(r, false);
+            if (!half_) soft_part(r, true);
+            return;
+        }
         auto& r = recordings_.at(size_t(which));
         if (!r.written || which == opened_) throw std::logic_error("This Vulkan recording is not finished, or has run already");
         r.written = false;
@@ -511,6 +618,7 @@ public:
     }
     void follow() {   // the second part, when its inputs are in place
         if (!half_) throw std::logic_error("No second part of a Vulkan recording waits");
+        if (soft) { half_ = false; soft_part(soft_recordings_[size_t(flying_)], true); return; }
         submit_recorded(recordings_[size_t(flying_)].commands, fence_);
         half_ = false;
     }
@@ -529,6 +637,7 @@ public:
     // After an error: what was being recorded is dropped, what runs is waited for, and the device takes work again. What the programs
     // had written by then stays, so the caller starts over from data it knows.
     void abandon() noexcept {
+        if (soft) { flying_ = opened_ = -1; half_ = recording_ = ahead_ = false; return; }
         if (flying_ >= 0) {
             if ((half_ ? vkQueueWaitIdle(queue_) : vkWaitForFences(device_, 1, &fence_, VK_TRUE, (std::numeric_limits<uint64_t>::max)())) != VK_SUCCESS) broken_ = true;
             half_ = false;
@@ -543,6 +652,13 @@ public:
     bool usable() const { return !broken_; }
     void await(void* out, size_t bytes) {
         if (flying_ < 0 || half_ || recording_) throw std::logic_error("No Vulkan recording is running");
+        if (soft) {
+            const auto& r = soft_recordings_[size_t(flying_)];
+            flying_ = -1;
+            if (bytes > r.said.size()) throw std::invalid_argument("More is awaited than the recording's answer holds");
+            std::memcpy(out, r.said.data(), bytes);
+            return;
+        }
         try { check(vkWaitForFences(device_, 1, &fence_, VK_TRUE, (std::numeric_limits<uint64_t>::max)()), "vkWaitForFences"); } catch (...) { broken_ = true; throw; }
         const int which = flying_;
         flying_ = -1;
@@ -556,6 +672,34 @@ public:
         copy_from_staging(out, bytes);
     }
     double flown_ms = 0;   // how long the card worked on the recording that was awaited last
+    std::vector<std::chrono::steady_clock::time_point> soft_marks_;
+
+private:
+    // A recording of the processor's: the jobs as given, what the caller will have put into the input before launch(), and the
+    // answer as it was when the jobs had run.
+    struct SoftJob { int id; std::array<int, 6> b; std::array<uint32_t, 16> push; uint32_t gx, gy, gz; int args; size_t offset; };
+    struct SoftInput { int handle; size_t bytes, at; bool second; };
+    struct SoftRecording { std::vector<SoftJob> jobs; std::vector<SoftInput> inputs; size_t used = 0, head = 0, answer_bytes = 0; int answer = -1; bool written = false, parted = false; std::vector<unsigned char> said; };
+    std::array<SoftRecording, 3> soft_recordings_{};
+    std::vector<unsigned char> soft_input_;
+    std::chrono::steady_clock::time_point soft_began_{};
+    void soft_run(const SoftJob& job) {
+        if (job.args < 0) { soft->run(job.id, job.b, job.push, job.gx, job.gy, job.gz); return; }
+        uint32_t groups[3];   // as a card reads them when it gets there: a program before this one may have set them to nothing
+        soft->read_at(job.args, job.offset, groups, sizeof groups);
+        if (groups[0] && groups[1] && groups[2]) soft->run(job.id, job.b, job.push, groups[0], groups[1], groups[2]);
+    }
+    void soft_part(SoftRecording& r, bool second) {
+        for (const auto& in : r.inputs) if (in.second == (second && r.parted)) soft->upload(in.handle, soft_input_.data() + in.at, in.bytes);
+        const size_t from = second && r.parted ? r.head : 0, to = !second && r.parted ? r.head : r.jobs.size();
+        if (second || !r.parted) {
+            for (size_t i = from; i < to; ++i) soft_run(r.jobs[i]);
+            r.said.resize(r.answer_bytes);
+            if (r.answer_bytes) soft->read(r.answer, r.said.data(), r.answer_bytes);
+            flown_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - soft_began_).count();
+        } else for (size_t i = from; i < to; ++i) soft_run(r.jobs[i]);
+    }
+public:
 
 private:
     static constexpr size_t input_bytes = 4 * 1024 * 1024;
@@ -675,10 +819,10 @@ private:
             vkGetInstanceProcAddr(VK_NULL_HANDLE, "vkEnumerateInstanceVersion"));
         if (get_instance_version) check(get_instance_version(&loader_version), "vkEnumerateInstanceVersion");
         if (loader_version < VK_API_VERSION_1_1) {
-            throw std::runtime_error("Forge requires a Vulkan 1.1 or newer loader");
+            throw std::runtime_error("Istos requires a Vulkan 1.1 or newer loader");
         }
         auto application = info<VkApplicationInfo>(VK_STRUCTURE_TYPE_APPLICATION_INFO);
-        application.pApplicationName = "Forge direct compute";
+        application.pApplicationName = "Istos compute";
         application.apiVersion = loader_version >= VK_API_VERSION_1_2 ? VK_API_VERSION_1_2 : VK_API_VERSION_1_1;
         auto create = info<VkInstanceCreateInfo>(VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO);
         create.pApplicationInfo = &application;

@@ -11,7 +11,9 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
 #include <string>
+#include <system_error>
 #include <vector>
 
 namespace qe::hooks {
@@ -41,6 +43,13 @@ inline bool plan_image_prompt(const std::vector<int64_t>& ids, const std::string
             return false;
         }
         const size_t off = out.rows.size(), cnt = (size_t) hdr[1] * (size_t) hdr[4];
+        std::error_code unread;   // room is only made for rows that the file can hold
+        const auto held = std::filesystem::file_size(path, unread);
+        if (unread || cnt > held / sizeof(float)) {
+            std::fclose(f);
+            err = "short embeddings file";
+            return false;
+        }
         out.rows.resize(off + cnt);
         if (std::fread(out.rows.data() + off, sizeof(float), cnt, f) != cnt) {
             std::fclose(f);

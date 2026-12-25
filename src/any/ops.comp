@@ -471,17 +471,26 @@ shared float score[8][64], share[8][64];
 // A lane asks for all 16 of its reads of the keys (a cell and a group of four numbers each) before it uses the first, and later for its
 // 16 values the same way: one read waited for at a time took half as long again. A read past the last cell or column is of the first
 // and is left out of the sums.
+#ifdef MANY   // many tokens in one dispatch, one a layer of workgroups: f[2] the cells a token lists, f[3] what a token writes, as bits
+#define CELL(at) cell[(p.u[7] + gl_WorkGroupID.z) * floatBitsToUint(p.f[2]) + (at)]
+#else
+#define CELL(at) cell[at]
+#endif
 void main() {
     uint n = p.u[0], d = p.u[1], group = p.u[3], wide = d >> 2, T = p.u[6], t = p.u[7];
     uint S = gl_SubgroupSize, me = gl_SubgroupID * S + gl_SubgroupInvocationID, mine = gl_SubgroupInvocationID;
     uint kvh = gl_WorkGroupID.y, c0 = gl_WorkGroupID.x * 64, one = wide + 1;
     uint base = (gl_WorkGroupID.x * gl_NumWorkGroups.y + kvh) * group * one, keys = kvh * p.u[2];
+#ifdef MANY
+    t += gl_WorkGroupID.z;
+    base += gl_WorkGroupID.z * floatBitsToUint(p.f[3]);
+#endif
     vec4 key[16];
     [[unroll]] for (uint j = 0; j < 16; ++j) {
         uint at = c0 + gl_SubgroupID + j * S / 64 * gl_NumSubgroups, i = (mine + j * S) % 64;
         bool there = at < n && i < wide;
 #ifdef LIST
-        uint from = there ? cell[at] : 0;
+        uint from = there ? CELL(at) : 0;
 #else
         uint from = there ? at : 0;
 #endif
@@ -492,6 +501,9 @@ void main() {
     for (uint i = me; i < 8 * wide; i += 256) query[i / wide][i % wide] = q[((kvh * group + min(i / wide, group - 1)) * T + t) * wide + i % wide];
     barrier();
     uint ring = floatBitsToUint(p.f[1]), now = p.u[4];
+#ifdef MANY
+    now += gl_WorkGroupID.z;
+#endif
     vec4 low = vec4(0), high = vec4(0);
     [[unroll]] for (uint j = 0; j < 16; ++j) {
         uint c = gl_SubgroupID + j * S / 64 * gl_NumSubgroups, i = (mine + j * S) % 64, at = c0 + c;
@@ -507,7 +519,7 @@ void main() {
             float s = -1e30;
             if (at < n) {
 #ifdef LIST
-                uint from = cell[at];
+                uint from = CELL(at);
 #else
                 uint from = at;
 #endif
@@ -537,7 +549,7 @@ void main() {
         uint at = c0 + (me & 3) + j * 4;
         bool there = at < n && col < wide;
 #ifdef LIST
-        uint from = there ? cell[at] : 0;
+        uint from = there ? CELL(at) : 0;
 #else
         uint from = there ? at : 0;
 #endif
@@ -565,6 +577,12 @@ void main() {
     if (i >= heads * wide) return;
     uint head = i / wide, one = wide + 1, group = heads / p.u[3];
     uint at = (head / group * group + head % group) * one, step = heads * one;
+#ifdef MANY   // a token a row of workgroups. u[6]: what CHUNK wrote for a token, u[7]: where the first token's answer goes
+    uint word = gl_WorkGroupID.y, to = p.u[7] + word * heads * wide, gates = p.u[4] + word * heads * wide;
+    at += word * p.u[6];
+#else
+    uint to = 0, gates = p.u[4];
+#endif
     float top = -1e30, sum = 0;
     for (uint r = 0; r < runs; ++r) top = max(top, a[r * step + at + wide].x);
     vec4 total = vec4(0);
@@ -575,8 +593,8 @@ void main() {
         sum += share * m.y;
     }
     total /= sum;
-    if (p.u[5] != 0) for (uint k = 0; k < 4; ++k) total[k] = curve(4u, gate[p.u[4] + i][k]) * total[k];
-    o[i] = total;
+    if (p.u[5] != 0) for (uint k = 0; k < 4; ++k) total[k] = curve(4u, gate[gates + i][k]) * total[k];
+    o[to + i] = total;
 }
 
 #elif defined(CELLS)   // the cells a token takes, in rising order: of each finished block all, some or none (CHOOSE), then the
@@ -586,6 +604,29 @@ layout(std430, binding = 0) readonly buffer A { float score[]; };
 layout(std430, binding = 1) readonly buffer B { uvec4 pick[]; };
 layout(std430, binding = 2) writeonly buffer C { uint cell[]; };
 shared uint held[64];
+#ifdef MANY   // a token a workgroup. u: position of the first token, words a block, blocks a token has scores for, the first token
+// within its window, cells a token lists
+uint first_score;
+uint taken(uint j, uvec4 k) {   // how many cells of block j
+    uint mine = floatBitsToUint(score[first_score + j]) & 0x7fffffffu;
+    return mine > k.x || (mine == k.x && j < k.y) ? p.u[1] : j == k.y ? k.z : 0;
+}
+void main() {
+    uint token = p.u[3] + gl_WorkGroupID.y, cells_ = p.u[0] + token + 1, b = p.u[1];
+    uint me = gl_LocalInvocationIndex, full = cells_ / b, open = cells_ - full * b, each = (full + 63) / 64, out_ = token * p.u[4];
+    first_score = token * p.u[2];
+    uint from = min(full, me * each), to = min(full, from + each), count = 0;
+    uvec4 k = pick[token];
+    for (uint j = from; j < to; ++j) count += taken(j, k);
+    held[me] = count;
+    barrier();
+    uint at = 0, all_ = 0;
+    for (uint i = 0; i < 64; ++i) { if (i < me) at += held[i]; all_ += held[i]; }
+    for (uint j = from; j < to; ++j)
+        for (uint c = 0, some = taken(j, k); c < some; ++c) cell[out_ + at++] = j * b + c;
+    if (me < open) cell[out_ + all_ + me] = full * b + me;
+}
+#else
 uint taken(uint j, uvec4 k) {   // how many cells of block j
     uint mine = floatBitsToUint(score[p.u[3] + j]) & 0x7fffffffu;
     return mine > k.x || (mine == k.x && j < k.y) ? p.u[1] : j == k.y ? k.z : 0;
@@ -603,6 +644,7 @@ void main() {
         for (uint c = 0, some = taken(j, k); c < some; ++c) cell[at++] = j * b + c;
     if (me < p.u[2]) cell[all_ + me] = full * b + me;
 }
+#endif
 
 #elif defined(CONV)   // each channel mixed over its last few tokens, then SiLU. u: tokens, channels, taps, bias?
 // x starts with the taps - 1 rows before the first token.

@@ -2,6 +2,17 @@
 
 This update expands Qwen4 decoding and adds a standalone vision encoder, CPU model inspection tools and recovery tests. It includes source and synthetic fixtures. Bring your own compatible checkpoints, tokenizer, packs and profiles.
 
+## Windows Desktop Preview 3.6
+
+[Download the Windows ZIP and checksum](https://github.com/jonman122-a11y/Istos-engine/releases/tag/v0.1.0-preview.3.6). Extract the entire ZIP into a new folder and open **Istos.exe**. Models and settings from 3.5 stay where they are.
+
+- **Faster Qwen4 on smaller NVIDIA cards.** With IQ3_XXS and Automatic, the experts in use move to the card while Qwen writes. An RTX 3090 filled until an 8 GB card's free memory was left wrote 102 tokens/s instead of 57. No 8 or 12 GB card was tested. It does not apply with MTP files added.
+- **System memory.** Below 6 GiB free, Istos gives memory back. This now also covers the general Vulkan engine's model file pages, and the new small-card setting.
+- **More models load.** Gemma 3 27B stopped at the start in 3.5. A fault that could spoil GLM-4.7-Flash answers is repaired.
+- **Long prompts on the general engine** are read about twice as fast: 57,316 tokens in 25.1 s instead of 59.5 s (Qwen4 IQ3_XXS, RTX 3090). The CUDA engine is still faster.
+- **Built-in Qwen4 on the general engine.** You can choose **Istos engine (any GPU)** by hand. Automatic does not choose it. It has no drafting in the app yet, and loads and reads long documents more slowly.
+- `istos-any --cpu` computes without a graphics card. It is experimental and the app does not use it.
+
 ## Windows Desktop Preview 3.5
 
 [Download the Windows ZIP and checksum](https://github.com/jonman122-a11y/Istos-engine/releases/tag/v0.1.0-preview.3.5). Extract the entire ZIP into a new folder and open **Istos.exe**. Models and settings from 3.4 stay where they are.

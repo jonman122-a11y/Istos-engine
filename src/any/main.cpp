@@ -8,6 +8,7 @@
 //   istos-any --model FILE --cut NEW --layers N [--unpack f16|f32]   the first layers as a file of their own
 //   istos-any --speed                                  time every matrix program on this card
 //   istos-any --families                               the model families it can run
+//   istos-any --cpu-test                               check the processor's kernels against their plain reference, without a card or a model
 //   istos-any --self-test                              check every program on this card, without a model
 //   options: --max-context N  --gpu N  --keep-mib N  --stop IDS  --profile (time by program)  --slow (only programs that every card has)  --few 0|1 (tests: how a few words are multiplied)
 //            --experts-by OUT.experts (when the model does not fit, keep the experts chosen most often on the card)
@@ -17,6 +18,9 @@
 //            --baseline (the preset that changes no words: whole inputs, and nothing timed at load, so that two loads give the same bits)
 //            --stand-in DIR (tests: the programs in DIR, made by tools/any/variant.py, stand in for the built-in ones in this run)
 //            --all-scores (with --time: every score leaves the card, not only the best)
+//            --cpu (no card: the processor computes; ISTOS_CPU_THREADS=N sets its threads, one a core otherwise)
+//            --all-cells (a read of many words scores every cell of the context and drops those not chosen, as before: slower on long texts)
+//            --window-together (tests, not measured yet: the words of a window attend in one launch of each program, not a launch each)
 //            --no-kept (tests: a step's commands are all written anew, none taken from the stretches kept of earlier steps)
 //            --kept-most N (tests: so many kept stretches before all are dropped, 4096)
 //            --kv8 (store the context in 8 bits: half the memory)  --chunk N (words read in one go, up to 2048)
@@ -31,6 +35,7 @@
 //   istos-any --model FILE --time N,N --variants DIR,DIR [--rounds 2] [--profile]   compiled programs (tools/any/variant.py)
 //                                                      against the built-in ones, with one load: the same words, speed and scores
 #include "engine/protocol.hpp"
+#include "engine/ws_trim.hpp"
 #include "hooks/image_rows.hpp"
 #include "best.hpp"
 #include "cut.hpp"
@@ -489,10 +494,15 @@ int score(any::Model& m, const std::string& path, U by, bool held) {
     if (held) any::need(by > 1 && m.set_cuttable(by), "--held needs --by of 2 or more and a model whose words can be taken back");
     std::fflush(stderr);
     std::ifstream file(path);
+    any::need(file.good(), "cannot read " + path);
     std::string line, why;
     for (int seq = 0; std::getline(file, line);) {
         std::vector<int64_t> ids;
-        if (line.empty() || !qe::protocol::parse_id_list(line, ids, why)) continue;
+        if (line.empty()) continue;
+        // A line that is no list of tokens was passed over in silence, and the texts after it were numbered one too low. A token is
+        // looked up in the scores of the word before it, so it is held to the vocabulary before that and not only when it is read.
+        any::need(qe::protocol::parse_id_list(line, ids, why), "a line of " + path + " is not a list of tokens: " + why);
+        for (const int64_t id : ids) any::need(id >= 0 && id < int64_t(m.vocab), "token outside the vocabulary in " + path);
         const std::vector<U> text(ids.begin(), ids.end());
         std::printf("SEQ %d %zu\n", seq++, text.size());
         m.go_back(-1);
@@ -534,9 +544,11 @@ uint64_t mark(const qe::hooks::ImagePlan& pictures, size_t cell, size_t width) {
 
 // The pictures of one text, handed to the model. False, with why, when they cannot be.
 bool show(any::Model& m, const std::vector<int64_t>& ids, const std::string& path, int64_t pad, qe::hooks::ImagePlan& pictures, std::string& why) {
-    if (!qe::hooks::plan_image_prompt(ids, path, m.width, m.context, pad, pictures, why)) return false;
-    if (m.see(&pictures)) return true;
-    why = "this model does not read pictures";
+    try {   // a file that asks for more than there is must cost its own request, not the engine
+        if (!qe::hooks::plan_image_prompt(ids, path, m.width, m.context, pad, pictures, why)) return false;
+        if (m.see(&pictures)) return true;
+        why = "this model does not read pictures";
+    } catch (const std::exception& e) { why = std::string("the picture cannot be read: ") + e.what(); }
     return false;
 }
 
@@ -703,7 +715,7 @@ int main(int argc, char** argv) {
     std::set<U> stops;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
-        if (a == "--serve" || a == "--slow" || a == "--kv8" || a == "--self-test" || a == "--speed" || a == "--profile" || a == "--families" || a == "--whole-inputs" || a == "--no-int-inputs" || a == "--all-scores" || a == "--baseline" || a == "--no-kept") o[a] = "1";
+        if (a == "--serve" || a == "--slow" || a == "--kv8" || a == "--self-test" || a == "--speed" || a == "--profile" || a == "--families" || a == "--whole-inputs" || a == "--no-int-inputs" || a == "--all-scores" || a == "--baseline" || a == "--no-kept" || a == "--all-cells" || a == "--window-together" || a == "--cpu" || a == "--cpu-test") o[a] = "1";
         else if (i + 1 < argc && (a == "--model" || a == "--check" || a == "--score" || a == "--steps" || a == "--max-context" || a == "--gpu" || a == "--few" || a == "--keep-mib" || a == "--stop" ||
                                  a == "--watch" || a == "--to" || a == "--kept-most" || a == "--cut" || a == "--layers" || a == "--unpack" || a == "--tables" || a == "--stand-in" || a == "--chunk" || a == "--by" || a == "--held" || a == "--time" || a == "--variants" || a == "--rounds" || a == "--ids" || a == "--pictures" || a == "--draft" || a == "--drafts" || a == "--sure" || a == "--experts-by" || a == "--experts-kib" || a == "--count-experts")) o[a] = argv[++i];
             else if (a == "--paths") o[a] = "1";
@@ -712,6 +724,7 @@ int main(int argc, char** argv) {
     try {
         const auto number = [&](const char* k, int other) { return o.count(k) ? std::stoi(o[k]) : other; };
         if (o.count("--families")) { for (const auto& f : any::families()) std::printf("%s\n", f.first.c_str()); return 0; }
+        if (o.count("--cpu-test")) return any::cpu::check_kernels() ? 1 : 0;
         if (o.count("--self-test")) return any::self_test(number("--gpu", 0));
         if (o.count("--speed")) return any::speed_test(number("--gpu", 0));
         any::need(o.count("--model") != 0, "--model FILE is needed");
@@ -727,13 +740,15 @@ int main(int argc, char** argv) {
         if (o.count("--experts-by")) any::Model::place_by = o["--experts-by"];
         if (o.count("--experts-kib")) any::Model::experts_cap = size_t(number("--experts-kib", 0)) << 10;
         any::Model::baseline = o.count("--baseline") != 0;
-        any::Keeping::on = !o.count("--no-kept");
+        any::Keeping::on = !o.count("--no-kept") && !o.count("--cpu");   // the processor keeps no stretches
+        any::Model::listed_reads = !o.count("--all-cells");
+        any::Model::window_together = o.count("--window-together") != 0;
         if (o.count("--kept-most")) any::Keeping::most = size_t((std::max)(1, number("--kept-most", 4096)));
         any::Model::half_inputs = !o.count("--whole-inputs") && !any::Model::baseline;
         any::Model::int_inputs = any::Model::half_inputs && !o.count("--no-int-inputs");   // whole inputs are not rounded to bytes either
         const size_t keep = size_t(number("--keep-mib", 1024)) + (o.count("--draft") ? 1024 : 0);     // the drafter's room
         any::variants::Variant standing;   // --stand-in: its programs must outlive the model
-        any::Model m(o["--model"], number("--gpu", 0), U(number("--max-context", 8192)), keep << 20, o.count("--slow") != 0, o.count("--kv8") != 0,
+        any::Model m(o["--model"], o.count("--cpu") ? -1 : number("--gpu", 0), U(number("--max-context", 8192)), keep << 20, o.count("--slow") != 0, o.count("--kv8") != 0,
                      o.count("--tables") ? o["--tables"] : "", U((std::max)(0, number("--chunk", 0))));
         m.profile = o.count("--profile") != 0;
         // The token that stands for a picture's cells.
@@ -784,7 +799,12 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "drafter: %zu MiB on the card, %zu words, at most %u drafts, sure %.2f\n", draft->drafter.on_card() >> 20,
                          draft->drafter.words.size(), draft->how.most, double(draft->how.sure));
         }
-        if (o.count("--serve")) return serve(m, stops, pad, draft.get());
+        if (o.count("--serve")) {
+            // Holds 6 GiB of the PC's memory free (QE_WS_TRIM_BELOW_GIB) by letting go of the files' pages: the word table's gather with use.
+            // What give_back_pages() returns after a load it returns whatever is free. Not with --cpu, which computes from those pages.
+            if (!o.count("--cpu")) qe::ws_trim::start();
+            return serve(m, stops, pad, draft.get());
+        }
         if (!draft && !o.count("--paths")) return check(m, o.count("--check") ? o["--check"] : "1", number("--steps", 1));
         std::vector<int64_t> found;
         std::string why;

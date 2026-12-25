@@ -33,6 +33,8 @@ public:
         const auto number = [&](const char* key) { return model_.number(arch + "." + key, 0); };
         embed_ = &model_.get("token_embd.weight");
         width_ = U(number("embedding_length")); streams_ = U(number("hyper_connection.count"));
+        need(embed_->format && embed_->shape.size() == 2 && embed_->row() == width_ && width_ % embed_->format->block == 0,
+             "token_embd.weight does not have the width the file states");
         heads_ = U(model_.layer(arch + ".attention.head_count", 0, 0)); stored_ = U(model_.layer(arch + ".attention.head_count_kv", 0, 0));
         size_ = U(number("attention.key_length"));
         experts_ = U(number("expert_count")); used_ = U(number("expert_used_count"));
@@ -236,6 +238,12 @@ private:
         m.n1 = which.empty() ? U(t.shape.size() > 1 ? t.shape[1] : 1) : U(which.size());
         m.row = row_words(*m.f, m.n0);
         m.step = m.row * m.n1;
+        if (dev_.soft) {   // the processor reads the rows where the file holds them: a row of the list is a matrix of one row
+            for (const U from : which) need(from < t.rows(), "a word of the short list is outside the model's vocabulary");
+            m.buf = dev_.alloc((std::max)(size_t(64), size_t(rows) * m.row * 4));
+            dev_.soft->weights(m.buf, int(m.f->id), t.data, size_t(t.row_bytes()), rows, m.n0, which.empty() ? m.n1 : 1, which.empty() ? nullptr : which.data(), which.size());
+            return m;
+        }
         std::vector<U> packed(size_t(rows) * m.row);
         for (uint64_t r = 0; r < rows; ++r) {
             const uint64_t from = which.empty() ? r : which[size_t(r)];

@@ -33,7 +33,7 @@ Measured in separate development runs on **one 24 GB RTX 3090**, a Ryzen 7 9800X
 
 ## Get started
 
-**[Download Istos Desktop 3.5 for Windows x64](https://github.com/jonman122-a11y/Istos-engine/releases/download/v0.1.0-preview.3.5/Istos-Desktop-0.1.0-preview.3.5-windows-x64.zip)** · [Release notes and checksum](https://github.com/jonman122-a11y/Istos-engine/releases/tag/v0.1.0-preview.3.5)
+**[Download Istos Desktop 3.6 for Windows x64](https://github.com/jonman122-a11y/Istos-engine/releases/download/v0.1.0-preview.3.6/Istos-Desktop-0.1.0-preview.3.6-windows-x64.zip)** · [Release notes and checksum](https://github.com/jonman122-a11y/Istos-engine/releases/tag/v0.1.0-preview.3.6)
 
 Extract the entire ZIP into a new folder, open **Istos.exe** and run **System tests → Run quick checks**. This unsigned Windows x64 preview needs an AVX2 CPU and [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/). Istos opens in its own window. Test sharing starts off.
 

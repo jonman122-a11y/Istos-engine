@@ -7,6 +7,7 @@
 #include "../vulkan_direct/vk_device.hpp"
 #include "gguf.hpp"
 #include "programs.hpp"
+#include "cpu_ops.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -195,7 +196,8 @@ public:
     // tables: a second file whose tensors count as if they were in the first. What the card does not need is only mapped.
     // words: how many are read in one go, 0 for the usual number.
     Model(const std::string& path, int gpu, U want_context, size_t keep, bool slow, bool small_context = false, const std::string& tables = "", U words = 0)
-        : small(small_context), file_(path), dev_(gpu), asked_(words) {
+        : small(small_context), file_(path), dev_(gpu, gpu < 0 ? std::make_unique<cpu::CpuDevice>() : nullptr), asked_(words) {
+        if (dev_.soft) { slow = true; Keeping::on = false; }   // the processor has the programs that every card has, and keeps no stretches
         if (!tables.empty()) {
             more_ = std::make_unique<File>(tables);
             file_.tensors.insert(more_->tensors.begin(), more_->tensors.end());
@@ -301,6 +303,10 @@ public:
     // The dense 4 to 6-bit matrices of a few words are multiplied with their inputs as signed bytes, by the card's integer dot product,
     // where the card does that fast, and so are the experts of IQ1 to IQ3. Faster, most for windows; changes words. Off with --no-int-inputs, --whole-inputs and --baseline.
     static inline bool int_inputs = true;
+    // A read of many words takes only the cells each word chose, not every cell (attend_listed). Off with --all-cells and --baseline.
+    static inline bool listed_reads = true;
+    // A window's words attend in one launch of each program, not a launch a word. Not measured yet, so only with --window-together.
+    static inline bool window_together = false;
     // How often a step found its commands written down already, by its number of words, and what writing them then cost while the card
     // had nothing to do; where the time of writing goes; and how many kept stretches went into steps. Printed at the end when
     // ISTOS_AHEAD is set.
@@ -427,6 +433,7 @@ private:
     bool coop_ = false, lanes_ = false;
     int shape_ = 0;        // of the matrix unit program: coop_, wide_, half_ or halfwide_
     int xh_ = -1;          // inputs in half precision, for the last two
+    U most_in_ = 0, widest_ = 0;                        // the widest input of a matrix; the numbers a word has in g_, u_ and h_
     std::map<int, int> bytes_of_;                        // int inputs: an input as signed bytes, in a buffer of its own
     std::map<int, std::array<U, 4>> bytes_hold_;         // which part of the input it holds, until that input is written again
     std::map<size_t, U> short_;   // buffers whose contents also lie behind them in half precision, and from which uvec4: only as long as nothing else is written there
@@ -482,6 +489,7 @@ private:
     U top_ = 0, pick_heads_ = 0, pick_dim_ = 0;
     int ik_ = -1, iw_ = -1, iq_ = -1, iqn_ = -1, bs_ = -1, pick_ = -1;
     static constexpr U most_runs = 64;   // one token's blend is split into runs of cells whose sums are added after
+    int lists_ = -1;
     std::array<int, 8> list_{}, runs_{}, s_each_{};   // one for every word of a small window
     size_t s_each_floats_ = 0;
     std::map<std::pair<size_t, U>, int> a_parts_;
@@ -589,6 +597,7 @@ private:
         m.n1 = U(t->shape.size() > 1 ? t->shape[1] : 1);
         m.row = row_words(*m.f, m.n0);
         m.step = m.row * m.n1;
+        most_in_ = (std::max)(most_in_, m.n0);
         return m;
     }
     // Two matrices of a gated feed-forward. Of one kind and size they share a buffer, so that one program can read both.
@@ -621,6 +630,10 @@ private:
     void fill(const Mat& m, const Tensor& tensor, const std::vector<U>* only = nullptr) {
         const auto* t = &tensor;
         const uint64_t rows = only ? uint64_t(only->size()) * m.n1 : t->rows();
+        if (dev_.soft) {   // the processor reads the matrix where the file holds it: nothing is repacked for a card
+            dev_.soft->weights(m.buf, int(m.f->id), t->data, size_t(t->row_bytes()), rows, m.n0, m.n1, only ? only->data() : nullptr, only ? only->size() : 0);
+            return;
+        }
         const size_t bytes = size_t(rows) * m.row * 4;
         std::vector<U> packed(size_t(rows) * m.row);
         for (uint64_t r = 0; r < rows; ++r) {
@@ -670,6 +683,8 @@ private:
         need(dev_.free_bytes > keep, "the card has no free memory");
         budget_ = size_t(dev_.free_bytes) - keep;
         embed_ = &file_.get("token_embd.weight");
+        // A row is decoded block by block, so the width must also be whole blocks of the table's format.
+        need(embed_->row() == width && embed_->format && width % embed_->format->block == 0, "token_embd.weight does not have the width the file states");
         vocab = U(embed_->rows());
         const size_t whole = size_t(embed_->rows() * embed_->row_bytes());   // a few hundred MB: asked for at once, not a row at a time
         if (whole <= size_t(1) << 30) ahead_ = std::async(std::launch::async, [this, whole] { ask({embed_->data}, whole); });
@@ -698,6 +713,7 @@ private:
         dev_.upload(grids_, books.data(), books.size() * 4);
         std::map<std::pair<double, U>, int> rates;
         for (U d = 0; d < 3; ++d) sections_[d] = U(file_.layer(key("rope.dimension_sections"), d, 0));
+        if (const auto* factors = file_.find("rope_freqs.weight")) need(factors->format && factors->format->id == Q::F32, "rope_freqs.weight is not of 32 bits");
         const auto rate = [&](double base, double scale, U turned) {
             const auto id = std::make_pair(base * 1024 + scale, turned);
             if (rates.count(id)) return rates[id];
@@ -790,7 +806,7 @@ private:
                              U(file_.number(key("expert_shared_feed_forward_length"), 0)), channels_ + 2 * rwide_ * rheads_});
         if (compressed) widest_att = (std::max)(widest_att, most_heads * U(file_.number(key("attention.key_length_mla"), 0)));
         widest_att = (std::max)({widest_att, width * streams, pick_heads_ * pick_dim_});
-        widest = (std::max)(widest, widest_att);
+        widest_ = widest = (std::max)(widest, widest_att);
         if (experts_ && !asked_) {   // The working memory grows with the chunk: a model that would then spill off the card reads 256.
             size_t needs = on_card + size_t(chunk) * 4 * (2 * width * streams + width + 6 * widest_att + 3 * widest) + (size_t(48) << 22);
             for (const auto& [name, t] : file_.tensors) if (name != "per_layer_token_embd.weight" && t.format) needs += size_t(t.rows() * t.row_bytes());
@@ -802,6 +818,7 @@ private:
         if (largest) {
             ik_ = room(T * pick_dim_); iw_ = room((T + largest) * pick_dim_); iq_ = room(T * pick_heads_ * pick_dim_); iqn_ = room(T * pick_heads_ * pick_dim_);
             bs_ = room(T * up(context, smallest)); pick_ = room(T * 4); list_ = rooms(top_ + largest);
+            lists_ = room(T * size_t(top_ + largest));   // the cells of every word of a read
         }
         q_ = room(T * widest_att); y_big_ = room(T * widest_att); k_ = room(T * widest_att); v_ = room(T * widest_att); qh_ = room(T * widest_att); a_ = room(T * widest_att);
         g_ = room(T * widest); u_ = room(T * widest); h_ = room(T * widest);
@@ -853,6 +870,11 @@ private:
                 need(l.q && l.k && l.v, "layer " + std::to_string(il) + " is not an attention layer this engine knows");
             }
             need(bool(l.o), "layer without an attention output");
+            const auto is = [&](const Mat& m, size_t n0, size_t n1) { return !m || (m.n0 == n0 && m.n1 == n1); };
+            const bool sized = compressed ? is(l.o, l.o.n0, width) && l.o.n0 == size_t(l.heads) * l.vbm.n1 && l.kva.n0 == width && l.kva.n1 <= widest_att
+                    && size_t(l.heads) * l.kbm.n1 <= widest_att && l.o.n0 <= widest_ && (l.q ? l.q.n0 == width && l.q.n1 <= widest_att : l.qa.n0 == width && l.qa.n1 <= widest_ && l.qbm.n0 == l.qa.n1 && l.qbm.n1 <= widest_att)
+                : is(l.q, width, size_t(l.heads) * l.dk * (l.gated ? 2 : 1)) && is(l.k, width, size_t(l.kv_heads) * l.dk) && is(l.v, width, size_t(l.kv_heads) * l.dv) && is(l.o, size_t(l.heads) * l.dv, width);
+            need(sized, "the attention of layer " + std::to_string(il) + " does not have the sizes the file states");
             if (l.blocks >= 0) {
                 l.pick_k = mat(name("indexer.k_proj.weight")); l.pick_q = mat(name("indexer.q_proj.weight"));
                 l.pick_knorm = vec(name("indexer.k_norm.weight")); l.pick_qnorm = vec(name("indexer.q_norm.weight"));
@@ -928,6 +950,7 @@ public:
     // The weights are on the card, so the file's pages can leave the working set. The embedding and the word table are read for
     // every word and stay. Takes a second for a large model.
     void give_back_pages() const {
+        if (dev_.soft) return;   // the pages are the weights the processor reads
         for (const auto& [name, t] : file_.tensors) if (t.format && &t != embed_ && &t != ple_.table) give_back(t);
     }
     // For timing long contexts without reading them: every stored key, value and block key becomes noise. Answers are nonsense after.
@@ -1091,6 +1114,10 @@ private:
         if (!coop_) better(alone_, 16);
         work_ = 0;
     }
+    // A feed-forward against the working memory: from the model's width to a width of its own, for so many experts at once, and back.
+    bool feeds_fit(const Mat& gate, const Mat& upm, const Mat& down, size_t at_once) const {
+        return upm.n0 == width && upm.n1 * at_once <= widest_ && (!gate || (gate.n0 == width && gate.n1 == upm.n1)) && down.n0 == upm.n1 && down.n1 == width;
+    }
     template <class Name> void feed_parts(Layer& l, const Name& name) {
         l.router = mat(name("ffn_gate_inp.weight"));
         if (l.router) {
@@ -1104,9 +1131,11 @@ private:
             for (const char* part : {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"})
                 if (const auto* t = file_.find(name(part))) need(t->shape.size() == 3 && t->shape[2] == experts_, name(part) + " does not hold the experts the file speaks of");
             need(l.xup && l.xdown && (l.xgate || fam_.single) && !file_.find(name("ffn_latent_down.weight")), "experts of a kind this engine does not know");
+            need(l.router.n0 == width && feeds_fit(l.xgate, l.xup, l.xdown, used_) && (!l.sup || feeds_fit(l.sgate, l.sup, l.sdown, 1)), "the experts do not have the sizes the file states");
         } else {
             l.twin = mats(name("ffn_gate.weight"), name("ffn_up.weight"), l.gate, l.upm); l.down = mat(name("ffn_down.weight"));
             need(l.upm && l.down && (l.gate || fam_.single) && !file_.find(name("ffn_up.bias")), "feed-forward of a kind this engine does not know");
+            need(feeds_fit(l.gate, l.upm, l.down, 1), "the feed-forward does not have the sizes the file states");
         }
     }
     template <class Name> void expert_parts(Layer& l, const Name& name) {
@@ -1244,7 +1273,20 @@ private:
         settled_ = 0;
         for (auto& all : used_bytes_) all.clear();
     }
+    size_t floats_in(int b) const { const auto r = dev_.range(b); return (r[2] - r[1]) / 4; }
     void go(const std::string& name, std::array<int, 4> b, const Push& p, U gx, U gy = 1, U gz = 1, bool wait = true) {
+        // The file gives the lengths of its norms and biases; the programs take them from the model's sizes. A file whose vectors are
+        // shorter than its sizes say is refused here, where both are known (ops.comp: NORM and MIX).
+        if (name == "norm" && b[0] >= 0 && b[2] >= 0) {
+            const size_t n = p[0], rows = p[6];
+            need(size_t(p[1]) + rows * n <= floats_in(b[0]) && size_t(p[2]) + rows * n <= floats_in(b[2]), "a norm past the end of its rows");
+            if (p[3] && b[1] >= 0) need(size_t(p[5]) + ((p[7] ? size_t(p[7]) - 1 : 0) + 1) * n <= floats_in(b[1]), "a norm in the file is shorter than the model's sizes say");
+        }
+        else if (name == "mix" && b[0] >= 0 && b[2] >= 0) {
+            const size_t n = p[0];
+            need(size_t(p[1]) + n <= floats_in(b[0]) && size_t(p[3]) + n <= floats_in(b[2]), "a sum past the end of its rows");
+            if (p[4] >> 8 && b[1] >= 0) need(size_t(p[2]) + (p[5] ? (std::min)(size_t(p[5]), n) : n) <= floats_in(b[1]), "a vector in the file is shorter than the model's sizes say");
+        }
         send(name, {b[0], b[1] < 0 ? none_ : b[1], b[2] < 0 ? none_ : b[2], b[3] < 0 ? none_ : b[3], grids_, none_}, p, gx, gy, gz, wait);
     }
     void go6(const std::string& name, std::array<int, 6> b, const Push& p, U gx, U gy, bool wait = true) {
@@ -1257,6 +1299,11 @@ private:
         const U xs = a.xstep ? a.xstep : m.n0, ys = a.ystep ? a.ystep : m.n1;
         const bool each = a.ids >= 0 || a.cycle;
         const Push p{m.n0, m.n1, T, a.x0 / 4, a.y0, xs / 4, ys, m.row, each ? m.step : 0, a.share, a.cycle};
+        // The matrices checked at load are those of attention and feed-forward. Every product is held to its buffers here as well, so
+        // that a matrix nobody listed (the recurrent layers', the word tables') cannot read or write past one either.
+        need(!T || (size_t(a.x0) + size_t((T - 1) / (std::max)(a.share, 1u)) * xs + m.n0 <= floats_in(x)
+                    && size_t(a.y0) + size_t(T - 1) * ys + m.n1 <= floats_in(y)),
+             std::string("a matrix of the file (") + m.f->name + ", " + std::to_string(m.n0) + " by " + std::to_string(m.n1) + ") does not fit the sizes the file states");
         const std::string q = m.f->name;
         work_ += double(m.n0) * m.n1 * T;
         const U groups = 128 / (std::max)(dev_.subgroup_size, 1u);
@@ -1274,7 +1321,9 @@ private:
         // It takes 4 rows a group where the input is wide, and a card starts at most 65,535 groups a side: 262,208 words (Gemma 3 from 4B) are too many.
         const bool byte_way = int_inputs && coded && !each && a.ids < 0 && dev_.intDot && dev_.intDotPackedSignedAccelerated
                               && few_groups(m.n0 / 32, m.n1, 4, false, 128) <= 65535;
-        if (few_ && !a.split && (each ? narrow : T < 16) && !(large && T == 1 && strip_ && !byte_way)) {
+        // The same limit for the other ways that take 4 rows a group: such a head goes by lanes, or 8 rows at a time where a card has none.
+        const bool vast = m.n1 > 4 * 65535, strip = strip_ || (vast && lanes_), eight = vast && !lanes_;
+        if (few_ && !a.split && (each ? narrow : T < 16) && !(large && T == 1 && strip && !byte_way) && (!eight || byte_way)) {
             // The shapes that were fastest on an RTX 3090. More rows a lane read an input less often, but leave a small matrix too
             // few lanes, though from 3 words on 8 rows paid for small matrices too. Weights of 16 or 32 bits are too much to read
             // for more than one row.
@@ -1283,7 +1332,7 @@ private:
             // Halves of the answers only where one word and several come through here: the other ways leave none, and the next product must
             // read the same for both.
             Push u = shorts(few_push(p), x, a.x0, xs, m.n0, each || large ? -1 : y, a.y0, ys, m.n1, T);
-            if (two && large && strip_) u[10] = 1;
+            if (two && large && strip) u[10] = 1;
             if (byte_way) {   // 4 rows and 128 lanes: a lane holds little, and four words share a read of the weights
                 // The head's pass of four costs as much as 1.6 passes of two: 5 and 6 words take three of those, not two of four.
                 const U tt = T > 2 && !(&m == &out_ && (T == 5 || T == 6)) ? 4 : two ? 2 : 1;
@@ -1295,7 +1344,7 @@ private:
                     go("intx" + std::to_string(tt) + "_" + q, {m.buf, bytes_of_[x], y, -1}, u, up(T, tt), down, 1, wait);
                 }
             }
-            else go("few" + std::to_string(rows) + (two ? "x2_" : "_") + q, {m.buf, x, y, a.ids}, u, two ? up(T, 2) : T, few_groups(m.n0 / 32, m.n1, rows, two && large && strip_), 1, wait);
+            else go("few" + std::to_string(rows) + (two ? "x2_" : "_") + q, {m.buf, x, y, a.ids}, u, two ? up(T, 2) : T, few_groups(m.n0 / 32, m.n1, rows, two && large && strip), 1, wait);
             leaves(y, u);
         }
         // Experts' rows of a window of up to 8 words go as one word's do, below: the grouped programs round in another way.
@@ -1304,8 +1353,8 @@ private:
             go("halfgroup_" + q, {m.buf, xh_, y, a.ids}, u, up(m.n1, 64), experts, 1, wait);
         }
         else if (a.ids >= 0 && T >= 32 && T > brief * used_ && !alone_) go((lanes_ ? "sidegroup_" : "group_") + q, {m.buf, x, y, a.ids}, p, up(m.n1, lanes_ ? 2 * groups : 4), experts, 1, wait);
-        else if ((each || singly) && strip_) go("lane_" + q, {m.buf, x, y, a.ids}, shorts(p, x, a.x0, xs, m.n0), up(m.n1, 4 * groups), T, 1, wait);
-        else if (each || singly) go("step_" + q, {m.buf, x, y, a.ids}, p, up(m.n1, 8), T, 1, wait);
+        else if ((each || singly) && strip) go("lane_" + q, {m.buf, x, y, a.ids}, shorts(p, x, a.x0, xs, m.n0), up(m.n1, 4 * groups), T, 1, wait);
+        else if (each || singly || eight) go("step_" + q, {m.buf, x, y, a.ids}, p, up(m.n1, 8), T, 1, wait);
         else if (coop_ && T >= 16) {
             static constexpr const char* shapes[] = {"coop_", "wide_", "half_", "halfwide_"};
             const Push u = shape_ >= 2 ? shorten(x, p, a.x0, xs, m.n0, T) : p;
@@ -1318,7 +1367,10 @@ private:
     // The inputs as signed bytes for the integer dot product (int inputs), made once by a program of their own for all who read them.
     Push made_bytes(int x, Push p, U x0, U xs, U n0, U rows) {
         int& to = bytes_of_[x];
-        if (!to) to = store(16 * size_t(n0) * 2, true);   // 16 rows of 48 bytes to 32 numbers, with room to spare
+        // 16 rows of 48 bytes to 32 numbers, with room to spare, for the widest matrix of the file: one buffer may be read by several
+        // (GLM's h_ by an attention output of 5,120 numbers and by a feed-forward of 10,240).
+        need(size_t(rows) * (n0 / 32) * 48 <= 32 * size_t(most_in_), "more inputs than their bytes have room for");
+        if (!to) to = store(32 * size_t(most_in_), true);
         const std::array<U, 4> these{x0, xs, n0, rows};
         const auto at = bytes_hold_.find(x);
         if (at == bytes_hold_.end() || at->second != these) {
@@ -1413,6 +1465,7 @@ private:
     void attend(const Layer& l, U T, U pos) {   // qh_, kc, vc -> a_
         const U last = pos + T, n = l.ring ? (std::min)(last, l.ring) : last, line = (n + 3) & ~3u, group = l.heads / l.kv_heads;
         if (T <= s_each_.size() && size_t(l.heads) * line <= s_each_floats_) { attend_few(l, T, pos); return; }
+        if (lists(l, pos)) { attend_listed(l, T, pos); return; }
         const bool units = coop_ && T >= 16;
         // So many heads at a time as their scores have room for, and as one submission may work on.
         const double each = double(n) * T * (l.dk + l.dv);
@@ -1429,6 +1482,33 @@ private:
             breathe();
         }
     }
+    // Many words whose cells are chosen: each scores, weighs and blends its own list of cells and no others, with the program that a
+    // written word uses, a word a layer of workgroups. Scoring every cell and dropping all but 2,051 afterwards made a document of
+    // 64,862 words take 75 s to read where istos-qwen4 takes 13: the work grew with the square of the length.
+    bool lists(const Layer& l, U pos) const {
+        const U group = l.heads / l.kv_heads;
+        // One word's runs must fit the scores' room, as attend_few asks of its own: else the old way.
+        const size_t per = size_t(up(top_ + l.ratio - 1, 64)) * l.heads * (l.dv / 4 + 1) * 4;
+        return listed_reads && !baseline && lanes_ && lists_ >= 0 && chooses(l, 1, pos) && l.gated && l.dk == l.dv && l.dk % 32 == 0 && l.dk <= 256 && group <= 8
+            && per <= s_floats_;
+    }
+    void attend_listed(const Layer& l, U T, U pos) {
+        const U n = top_ + l.ratio - 1, group = l.heads / l.kv_heads, wide = l.dv / 4, runs = up(n, 64), per = runs * l.heads * (wide + 1);
+        const U line = top_ + l.ratio;
+        go("cellsm", {bs_, pick_, lists_, -1}, ops({pos, l.ratio, (pos + T) / l.ratio, 0, line}), 1, T);
+        const double each = double(n) * l.heads * (l.dk + l.dv);
+        const U fit = U((std::max)(size_t(1), (std::min)({size_t(T), s_floats_ / (size_t(per) * 4), size_t(slice_ / each)})));
+        const std::string chunk = small ? "chunkm18l" : "chunkm1l";
+        for (U t = 0; t < T; t += fit) {
+            const U some = (std::min)(fit, T - t);
+            work_ += each * some;
+            send(chunk, {qh_, l.kc, s_, l.vc, lists_, none_},
+                 ops({n, l.dk, l.rows, group, pos + t, l.window, T, t}, {att_scale_, as_float(l.ring), as_float(line), as_float(per)}), runs, l.kv_heads, some, true);
+            go("joinchunksm", {s_, y_big_, a_, -1}, ops({l.heads, wide, runs, l.kv_heads, t * l.heads * wide, 1, per, t * l.heads * wide}), up(l.heads * wide, 64), some);
+            breathe();
+        }
+        gate_done_ = true;
+    }
     // One token: every stored row is read once for all the query heads that share it. Where cells are chosen, only those are read.
     // The shapes are what was fastest on an AMD chip from 100 to 30,000 cells.
     // A small window's words go side by side, each with buffers of its own.
@@ -1439,7 +1519,11 @@ private:
         const auto cells = [&](U t) { return listed(t) ? top_ + l.ratio - 1 : l.ring ? (std::min)(pos + t + 1, l.ring) : pos + t + 1; };
         const auto runs = [&](U t) { return std::pair<U, U>{(std::max)(64u, up(cells(t), most_runs)), up(cells(t), (std::max)(64u, up(cells(t), most_runs)))}; };
         const std::string small_ = small ? "18" : "1";
-        if (T > 1 && listed(T - 1)) each([&](U t, bool wait) {   // one word's list is made where its blocks are chosen
+        // Whether the window's words go in one launch of each program (below): then their lists are made in one too.
+        const bool chunked = !baseline && lanes_ && l.gated && l.dk == l.dv && l.dk % 32 == 0 && l.dk <= 256 && group <= 8
+            && size_t(up(l.blocks >= 0 ? (std::min)(l.rows, top_ + l.ratio - 1) : l.rows, 64)) * l.heads * (l.dv + 4) <= s_each_floats_;
+        const bool together = chunked && window_together && T > 1 && !l.ring && (listed(0) ? lists_ >= 0 : !listed(T - 1));
+        if (!together && T > 1 && listed(T - 1)) each([&](U t, bool wait) {   // one word's list is made where its blocks are chosen
             const U now = pos + t + 1;
             if (listed(t)) go("cells", {bs_, pick_, list_[t], -1}, ops({now / l.ratio, l.ratio, now % l.ratio, t * (top / l.ratio), t}), 1, 1, 1, wait);
             else if (wait) fence();
@@ -1450,6 +1534,21 @@ private:
         const U most = l.blocks >= 0 ? (std::min)(l.rows, top_ + l.ratio - 1) : l.rows;
         if (!baseline && lanes_ && l.gated && l.dk == l.dv && l.dk % 32 == 0 && l.dk <= 256 && group <= 8
             && size_t(up(most, 64)) * l.heads * (l.dv + 4) <= s_each_floats_) {
+            // A window's words in one launch of each program, a word a layer of workgroups, where every word lists its cells or
+            // none does: a launch a word made 120 small launches of a window of four, of which each filled little of the card.
+            // A word's sums are those of its own launch: a run of cells past a word's own counts for nothing in it.
+            if (together) {
+                const bool all = listed(0);
+                const U n = cells(T - 1), runs = up(n, 64), each_word = U(s_each_floats_ / 4), line = top_ + l.ratio;
+                work_ += double(n) * l.heads * (l.dk + l.dv) * T;
+                if (all) go("cellsm", {bs_, pick_, lists_, -1}, ops({pos, l.ratio, top / l.ratio, 0, line}), 1, T);
+                send(std::string("chunkm") + small_ + (all ? "l" : ""), {qh_, l.kc, s_, l.vc, all ? lists_ : none_, none_},
+                     ops({n, l.dk, l.rows, group, pos, l.window, T, 0}, {att_scale_, as_float(l.ring), as_float(line), as_float(each_word)}), runs, l.kv_heads, T, true);
+                go("joinchunksm", {s_, y_big_, a_, -1}, ops({l.heads, wide, runs, l.kv_heads, 0, 1, each_word, 0}), up(l.heads * wide, 64), T);
+                gate_done_ = true;
+                breathe();
+                return;
+            }
             each([&](U t, bool wait) {
                 const U n = cells(t);
                 work_ += double(n) * l.heads * (l.dk + l.dv);
@@ -1861,7 +1960,7 @@ private:
         breathe();
     }
 
-    bool quick(U T) const { return T <= window && !watcher && !profile && !tally && word_ > 0 && word_ * T < slice_; }   // written down as one piece
+    bool quick(U T) const { return !dev_.soft && T <= window && !watcher && !profile && !tally && word_ > 0 && word_ * T < slice_; }   // written down as one piece
     void step(const U* ids, U T, U pos, bool want, U rows = 1) {   // rows: the scores of so many last words
         try {
             go(ids, T, pos, want, rows);

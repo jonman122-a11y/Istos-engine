@@ -15,7 +15,19 @@ endif()
 add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/programs.hpp"
     COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/embed.py" "${Vulkan_GLSLC_EXECUTABLE}" "${CMAKE_CURRENT_BINARY_DIR}/programs.hpp"
     DEPENDS embed.py mulfew.comp weights.glsl short.glsl grids.h context.glsl attend.comp mul.comp mulstep.comp mulmany.comp mulcoop.comp ops.comp recur.comp draft.comp nearest.comp VERBATIM)
-add_executable(istos-any main.cpp ../engine/protocol.cpp "${CMAKE_CURRENT_BINARY_DIR}/programs.hpp")
+# The processor's kernels: the plain reference, and two files for instructions this computer may lack, which share no
+# inline code with the rest and are chosen when the program runs.
+set(cpu_kernels cpu_scalar.cpp cpu_avx2.cpp cpu_avx512.cpp)
+if(MSVC)
+    set_source_files_properties(cpu_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+    set_source_files_properties(cpu_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
+else()
+    set_source_files_properties(cpu_scalar.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+    set_source_files_properties(cpu_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-ffp-contract=off")
+    set_source_files_properties(cpu_avx512.cpp PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512dq;-mavx512vl;-mfma;-mf16c;-ffp-contract=off")
+endif()
+# ws_trim: the working-set trim that every engine here shares. It writes to the journal, which is off unless asked for.
+add_executable(istos-any main.cpp ../engine/protocol.cpp ../engine/ws_trim.cpp ../engine/journal.cpp ../engine/hang_watch.cpp ../util/json.cpp ${cpu_kernels} "${CMAKE_CURRENT_BINARY_DIR}/programs.hpp")
 target_include_directories(istos-any PRIVATE "${CMAKE_CURRENT_BINARY_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/..")
 target_compile_features(istos-any PRIVATE cxx_std_20)
 target_compile_definitions(istos-any PRIVATE NOMINMAX _CRT_SECURE_NO_WARNINGS)
@@ -23,7 +35,7 @@ target_link_libraries(istos-any PRIVATE Vulkan::Vulkan)
 install(TARGETS istos-any RUNTIME DESTINATION bin)
 
 # The drafter's check on a real card: draft.hpp against plain decoding (src/any/DRAFT.md).
-add_executable(istos-any-draft-test draft_test.cpp ../engine/protocol.cpp "${CMAKE_CURRENT_BINARY_DIR}/programs.hpp")
+add_executable(istos-any-draft-test draft_test.cpp ../engine/protocol.cpp ${cpu_kernels} "${CMAKE_CURRENT_BINARY_DIR}/programs.hpp")
 target_include_directories(istos-any-draft-test PRIVATE "${CMAKE_CURRENT_BINARY_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/..")
 target_compile_features(istos-any-draft-test PRIVATE cxx_std_20)
 target_compile_definitions(istos-any-draft-test PRIVATE NOMINMAX _CRT_SECURE_NO_WARNINGS)
