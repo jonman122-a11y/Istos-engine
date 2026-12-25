@@ -9,7 +9,7 @@ import uuid
 
 from istos_serve import structured
 from istos_serve.output import StreamParser, parse_call
-from istos_serve.prompt import ChatTemplate, literal_marks, mark_literals, text_of, unmark
+from istos_serve.prompt import ChatTemplate, history_arguments, literal_marks, mark_literals, text_of, unmark
 
 from .words import QUOTED
 
@@ -28,34 +28,14 @@ The result comes back as a message that starts with "Tool result". The tools, as
 """
 
 
-class _Text(ChatTemplate):
-    """The template engine of Istos serve, for a template that is held in the model file."""
-
-    def __init__(self, text: str):
-        class Held:
-            def __init__(self, *_):
-                pass
-
-            def read_text(self, **_):
-                return text
-
-        import istos_serve.prompt as prompt
-
-        real, prompt.Path = prompt.Path, Held
-        try:
-            super().__init__("")
-        finally:
-            prompt.Path = real
-        self.template.globals["strftime_now"] = time.strftime
-
-
 class Chat:
     def __init__(self, meta: dict, words):
         text = meta.get("tokenizer.chat_template")
         if not text:
             raise ValueError("the file has no chat template")
         self.words = words
-        self.template = _Text(_GENERATION.sub(lambda m: f"{{%{m[1]} {'endif' if m[2] else 'if true'} {m[3]}%}}", text))
+        self.template = ChatTemplate(text=_GENERATION.sub(lambda m: f"{{%{m[1]} {'endif' if m[2] else 'if true'} {m[3]}%}}", text))
+        self.template.template.globals["strftime_now"] = time.strftime
         self.qwen4 = words.pre == "qwen4"
         self._marks = literal_marks(words.controls) if self.qwen4 else None
         self.has_tools = "tools" in text
@@ -84,9 +64,7 @@ class Chat:
             calls = []
             for call in m.get("tool_calls") or ():
                 function = call.get("function") or {}
-                arguments = function.get("arguments") or {}
-                if isinstance(arguments, str):
-                    arguments = json.loads(arguments or "{}")
+                arguments = history_arguments(function.get("arguments"))   # A call that broke once must not break the chat.
                 calls.append({"id": call.get("id") or "", "type": "function", "function": {"name": function.get("name"), "arguments": arguments}})
             if calls:
                 m["tool_calls"] = calls
@@ -146,17 +124,19 @@ class Chat:
 
 
 # ---------------------------------------------------------------- out
-def _json_calls(text):
-    """Every tool call in a run of JSON: objects or lists of them, whatever stands between."""
+def _json_calls(text, known):
+    """Every tool call in a run of JSON: objects or lists of them, whatever stands between. Inside JSON that is broken or
+    cut off, any object with a name looks like a call, so there it must be the name of a tool."""
+    broken = False
     decoder, at, found = json.JSONDecoder(strict=False), 0, []
     while (start := min((i for i in (text.find("{", at), text.find("[", at)) if i >= 0), default=-1)) >= 0:
         try:
             value, at = decoder.raw_decode(text, start)
         except ValueError:
-            at = start + 1
+            at, broken = start + 1, True
             continue
         for item in value if isinstance(value, list) else [value]:
-            if isinstance(item, dict) and isinstance(item.get("name"), str):
+            if isinstance(item, dict) and isinstance(item.get("name"), str) and (not broken or item["name"] in known):
                 arguments = item.get("arguments", item.get("parameters", {}))
                 found.append((item["name"], arguments if isinstance(arguments, str) else json.dumps(arguments, ensure_ascii=False)))
     return found
@@ -191,7 +171,7 @@ def calls_in(text: str, tools) -> list[tuple[str, str]]:
                     arguments[key] = value
             found.append((name, json.dumps(arguments, ensure_ascii=False)))
         else:
-            found += _json_calls(body)
+            found += _json_calls(body, schemas)
     return [call for call in found if call[0]]
 
 

@@ -160,7 +160,10 @@ int main(int argc, char** argv) {
                     past.push_back(id);
                 }
             }
-            for (const bool known : {false, true}) {
+            // 0: the drafter. 1: known words with mistakes. 2: guesses copied from the text, a match of one word, so that the
+            // drafter's chain is skipped in most passes and its cells are all it makes.
+            for (const int way : {0, 1, 2}) {
+                const bool known = way == 1;
                 if (known && !spoil) continue;
                 std::mt19937_64 dice(7), wrong(8);
                 read_prompt();
@@ -168,6 +171,7 @@ int main(int argc, char** argv) {
                 any::Drafting how;
                 how.sure = 0;
                 how.most = 5;
+                if (way == 2) how.copy = 7, how.match = 1;
                 if (known) how.change = [&](std::vector<U>& window, size_t at) {
                     // window[0] is word `at`; the drafts are what plain decoding wrote after it, some of them spoiled.
                     window.resize(1);
@@ -178,7 +182,7 @@ int main(int argc, char** argv) {
                 const bool same = words == plain;
                 good = good && same;
                 std::printf("%s, %s: %zu words in %zu passes, %zu drafts, %zu kept, words %s\n", sampled ? "sampled" : "greedy",
-                            known ? "known words with mistakes" : "the drafter", done.words, done.passes, done.offered, done.kept, same ? "the same" : "DIFFERENT");
+                            known ? "known words with mistakes" : way ? "copied guesses" : "the drafter", done.words, done.passes, done.offered, done.kept, same ? "the same" : "DIFFERENT");
                 // The cells the walk left must be those of the words it wrote: a guess that attends them, against the same after
                 // the words are read afresh, one at a time. A cell made of the wrong state or word shows here, never in the words.
                 // A card does not add up a long read the way it adds up single words, so reading all at once is measured too.

@@ -175,6 +175,7 @@ inline int self_test(int gpu) {
         const float usual = x[5];
         const bool spreads = dev.subgroup_size >= 8 && dev.max_lanes >= 256 && dev.storage16;
         // Rows spread over lanes: one matrix, the two of a gated feed-forward, and the sum over a token's experts.
+        U split = 0;   // how many programs with split sums were compared
         std::map<std::string, std::vector<float>> asked;   // what the program said that asks whether its inputs are in half precision
         const bool whole = dev.intDot && dev.intDotPackedSignedAccelerated;
         if (spreads) for (const int kind : {0, 1, 2, 3, 4, 5}) for (const std::string way : {"few1_", "few2_", "few4_", "few1x2_", "few4x2_", "few8x2_", "pair2_", "pair8_", "pairx2_", "down_", "gate4_", "gate4x2_"}) {
@@ -196,12 +197,23 @@ inline int self_test(int gpu) {
             U wide = S;
             const U groups = n0 / 32 * (way == "down_" ? used : 1), span = (std::min)(up(groups, S), 256 / S);
             while (wide > 4 && wide / 2 >= groups) wide /= 2;
-            dev.run(dev.pipeline(*programs::all().at(name)), {wb, xb, yb, ib, books, xb},
+            const auto call = [&](const std::string& program) { dev.run(dev.pipeline(*programs::all().at(program)), {wb, xb, yb, ib, books, xb},
                     {n0, out, tokens, 0, 0, n0 / 4, out, words, at_once > 1 ? 0 : words * n1, way == "down_" ? used : 1, 0, pair ? 1u : 0u, words * n1, bits(1), brief ? U(x.size() / 4) + 1 : 0u, brief ? n1 * T * 2 + 1 : 0u},
-                    up(tokens, at_once), up(out, 256 / S / span * (S / wide) * (gate ? 1u : way[0] == 'f' ? U(way[3] - '0') : pair && at_once == 1 ? U(way[4] - '0') : 4u)));
+                    up(tokens, at_once), up(out, 256 / S / span * (S / wide) * (gate ? 1u : way[0] == 'f' ? U(way[3] - '0') : pair && at_once == 1 ? U(way[4] - '0') : 4u))); };
+            call(name);
             std::vector<float> all(size_t(n1) * T * 3 / 2), y(all.begin(), all.begin() + size_t(n1) * tokens);
             dev.finish_read(yb, all.data(), all.size() * 4);
             std::copy_n(all.begin(), y.size(), y.begin());
+            if (dev.shuffle && groups > 8 && programs::all().count("t" + name)) {   // neighbours split the sums: the same bits
+                std::vector<float> again(y.size());
+                dev.clear_request({yb});
+                dev.begin();
+                call("t" + name);
+                dev.finish_read(yb, again.data(), again.size() * 4);
+                const bool equal = std::memcmp(y.data(), again.data(), y.size() * 4) == 0;
+                bad += !equal; ++split;
+                if (!equal) std::printf("  %-7s t%s other bits than with whole sums  WRONG\n", f.name, name.c_str());
+            }
             const auto* left = reinterpret_cast<const uint16_t*>(all.data() + size_t(n1) * T);
             size_t other = 0;   // answers whose half is further off than its last digit allows. Cards cut numbers near 0 off, which costs 32 * 2^-24.
             if (brief) for (size_t i = 0; i < size_t(out) * tokens; ++i) {
@@ -245,7 +257,7 @@ inline int self_test(int gpu) {
             bad += !ok;
             std::printf("  %-7s spread, %s  %s%slargest error %.1e  %s\n", f.name, pair ? "gate and up" : way == "down_" ? "summed     " : gate ? "gated      " : "one matrix ", only ? "short alone, " : brief ? "short inputs, " : "", coarse ? "as bytes, " : "", worst, ok ? "ok" : "WRONG");
         }
-        // Inputs as signed bytes (int inputs): each word alone, then the same words in steps of 2, 3, 4 and 6, with the programs the engine
+        // Inputs as signed bytes (int inputs): each word alone, then the same words in steps of 2 to 6, with the programs the engine
         // takes for them. A byte to a number is coarse, so the sums are off by up to a few hundredths, but every word must get the same bits.
         // A word alone makes its bytes itself, a step has them made. All from full inputs, then from inputs in half precision.
         if (spreads && dev.intDot && dev.intDotPackedSignedAccelerated && programs::all().count(std::string("int_") + f.name)) {
@@ -256,14 +268,15 @@ inline int self_test(int gpu) {
             const int made = dev.alloc(size_t(most) * groups * 48);
             for (const bool brief : {false, true}) {
             const U behind = brief ? U(x.size() / 4) + 1 : 0u;
+            bool tree = false;   // the programs whose lanes split their sums
             const auto step = [&](U from, U words_, bool only = false) {   // the scores of words_ words from word `from`. only: the program for halves
-                const U tt = words_ > 2 ? 4 : words_;
+                const U tt = words_ > 2 ? up(words_, 3) <= up(words_, 4) ? 3 : 4 : words_;
                 std::array<uint32_t, 16> u{};
                 u[0] = words_; u[1] = n0; u[2] = from * n0; u[3] = n0; u[4] = behind;
                 dev.clear_request({yb});
                 dev.begin();
                 if (tt > 1) dev.run(dev.pipeline(programs::bytes), {xb, made, none, none, none, none}, u, up(groups, 64), words_);
-                dev.run(dev.pipeline(*programs::all().at((only ? "h" : "") + (tt > 1 ? "intx" + std::to_string(tt) : std::string("int")) + "_" + f.name)), {wb, tt > 1 ? made : xb, yb, ib, books, xb},
+                dev.run(dev.pipeline(*programs::all().at((tree && tt > 1 ? "t" : only ? "h" : "") + (tt > 1 ? "intx" + std::to_string(tt) : std::string("int")) + "_" + f.name)), {wb, tt > 1 ? made : xb, yb, ib, books, xb},
                         {n0, n1, words_, tt > 1 ? 0 : from * n0 / 4, 0, n0 / 4, n1, words, 0, 1, 0, 0, 0, bits(1), tt > 1 ? 0 : behind, 0}, up(words_, tt), up(n1, all / span * (S / wide) * 4));
                 std::vector<float> y(size_t(n1) * words_);
                 dev.finish_read(yb, y.data(), y.size() * 4);
@@ -285,16 +298,19 @@ inline int self_test(int gpu) {
             }
             std::string parts;   // the steps whose words differ from the same words alone
             if (brief) for (U k = 0; k < most; ++k) if (const auto y = step(k, 1, true); std::memcmp(alone.data() + size_t(k) * n1, y.data(), y.size() * 4) != 0) { parts += " 1"; break; }
-            for (const U words_ : {2u, 3u, 4u, 6u}) {
+            for (const bool now : {false, true}) for (const U words_ : {2u, 3u, 4u, 5u, 6u}) {
+                if (now && !(dev.shuffle && groups > 8)) continue;
+                tree = now; split += now;
                 const auto y = step(0, words_);
                 if (std::memcmp(alone.data(), y.data(), y.size() * 4) != 0) parts += " " + std::to_string(words_);
             }
             const bool ok = worst < 0.06 && parts.empty();
             bad += !ok;
-            std::printf("  %-7s bytes  %slargest error %.1e  %s%s  %s\n", f.name, brief ? "short inputs, " : "", worst, parts.empty() ? "steps of 2 3 4 6 as one word" : "other bits than one word in steps of",
+            std::printf("  %-7s bytes  %slargest error %.1e  %s%s  %s\n", f.name, brief ? "short inputs, " : "", worst, parts.empty() ? "steps of 2 3 4 5 6 as one word" : "other bits than one word in steps of",
                         parts.c_str(), ok ? "ok" : "WRONG");
             }
         }
+        if (split) std::printf("  %-7s split sums  %u programs and steps compared with whole sums\n", f.name, split);
         // A state that is broken must look broken in half precision too: the next product may read nothing else.
         if (spreads && std::string(f.name) == "F32") for (const float broken : {std::nanf(""), INFINITY, -INFINITY}) for (const std::string way : {"few1_F32", "norm"}) {
             std::vector<float> in = x;

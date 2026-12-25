@@ -64,20 +64,16 @@ class Service(service.Service):
         tok = SimpleNamespace(vocab_size=len(words.pieces), token_bytes=words.raw,
                               encode=lambda text, parse_special=False: words.encode(text, special=parse_special),
                               decode=lambda ids: b"".join(map(words.raw, ids)).decode("utf-8", "replace"))
-        # Istos serve reads a template and a tokenizer folder here. Both come from the model file instead.
-        real = service.ChatTemplate, service.PromptBuilder
-        service.ChatTemplate = service.PromptBuilder = lambda *_: None
-        try:
-            super().__init__(cfg, tok, engine, vision=vision, model_name=name)
-        finally:
-            service.ChatTemplate, service.PromptBuilder = real
+        super().__init__(cfg, tok, engine, vision=vision, model_name=name)
         self.chat, self._now = chat, threading.local()
-        self.builder = SimpleNamespace(encode=self._ids)
         if vision is not None:   # Qwen4's pictures: Istos serve repeats the pad of each by its own steps.
             pad, start = words.special[IMAGE_PAD], words.special[VISION_START]
             builder = SimpleNamespace(tok=tok, pad=pad, vision_start=start)
             self.builder.expand_images = lambda ids, counts: PromptBuilder.expand_images(builder, ids, counts)
         self.stop_ids, engine.end = set(chat.stops), chat.stops[0]
+
+    def _prompts(self):
+        return SimpleNamespace(encode=self._ids)   # Template and words come from the model file.
 
     def _ids(self, messages, tools, settings):
         # Qwen4 is prompted from what Istos serve made of the request; other families from the request itself.
@@ -110,21 +106,14 @@ class Service(service.Service):
             yield from super()._generate(prep, cancel)
             return
         self.engine.reader = reply
-        written = None
         try:
-            # Istos serve makes its parser by name before the first thing it yields: for that moment the name is this reply's.
-            real, service.StreamParser = service.StreamParser, lambda **_: _Parser(reply)
-            try:
-                written = super()._generate(prep, cancel)
-                first = next(written)
-            finally:
-                service.StreamParser = real
-            yield first
-            yield from written
+            yield from super()._generate(prep, cancel)
         finally:
             self.engine.reader = None
-            if written is not None:
-                written.close()
+
+    def _parser(self, prep):
+        reply = prep.extra.get("reply")
+        return super()._parser(prep) if reply is None else _Parser(reply)
 
 
 def serve(svc: Service, port: int):

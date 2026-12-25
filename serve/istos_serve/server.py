@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import select
 import socket
 import threading
@@ -28,6 +29,23 @@ BODY_MAX = 256 << 20
 STREAM_WRITE_TIMEOUT_S = 60.0
 
 
+# A client that cuts a text in the middle of an emoji sends half a letter, which no tokenizer takes. One in the history
+# would refuse every later message of that chat, so it is read as an unknown letter.
+_HALF, _HALF_BYTES = re.compile("[\ud800-\udfff]"), re.compile(rb"\\u[dD][89a-fA-F]|\xed[\xa0-\xbf]")
+
+
+def _whole_letters(value):
+    if isinstance(value, str):
+        return _HALF.sub("\ufffd", value)
+    if isinstance(value, dict):
+        return {_whole_letters(k): _whole_letters(v) for k, v in value.items()}
+    return [_whole_letters(v) for v in value] if isinstance(value, list) else value
+
+
+def _bytes(value) -> bytes:
+    return json.dumps(value, ensure_ascii=False).encode("utf-8", "replace")
+
+
 def make_handler(svc: Service):
     hardware = Hardware()
 
@@ -40,7 +58,7 @@ def make_handler(svc: Service):
 
         # ------------------------------------------------------------ plumbing
         def _json(self, code: int, body: dict, headers: dict | None = None):
-            data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            data = _bytes(body)
             try:
                 self.send_response(code)
                 self.send_header("Content-Type", "application/json")
@@ -71,7 +89,7 @@ def make_handler(svc: Service):
                 raise ValueError("the body is not JSON") from None
             if not isinstance(body, dict):
                 raise ValueError("send a JSON object")
-            return body
+            return _whole_letters(body) if _HALF_BYTES.search(raw) else body
 
         def _watch(self, cancel: threading.Event) -> threading.Event:
             """Set `cancel` when the client hangs up (the socket reads EOF)."""
@@ -142,7 +160,6 @@ def make_handler(svc: Service):
         # ------------------------------------------------------------ POST
         def do_POST(self):
             path = self.path.split("?", 1)[0]
-            started = False
             try:
                 req = self._body()
                 if path == "/v1/chat/completions":
@@ -170,8 +187,6 @@ def make_handler(svc: Service):
             except ClientGone:
                 pass
             except (ValueError, TypeError, KeyError, AttributeError, IndexError, UnicodeError) as e:
-                if started:
-                    raise
                 self._error(400, "invalid_request_error", str(e) if isinstance(e, ValueError) else
                             f"the request is malformed ({type(e).__name__}: {e})")
             except (ConnectionError, TimeoutError):
@@ -217,8 +232,7 @@ def make_handler(svc: Service):
 
             def fail(err: dict):
                 try:
-                    self.wfile.write(b"data: " + json.dumps({"error": err}, ensure_ascii=False).encode("utf-8")
-                                     + b"\n\ndata: [DONE]\n\n")
+                    self.wfile.write(b"data: " + _bytes({"error": err}) + b"\n\ndata: [DONE]\n\n")
                     self.wfile.flush()
                 except OSError:
                     pass
@@ -228,7 +242,7 @@ def make_handler(svc: Service):
                     if c is None:
                         self.wfile.write(b": keep-alive\n\n")
                     else:
-                        self.wfile.write(b"data: " + json.dumps(c, ensure_ascii=False).encode("utf-8") + b"\n\n")
+                        self.wfile.write(b"data: " + _bytes(c) + b"\n\n")
                     self.wfile.flush()
                 self.wfile.write(b"data: [DONE]\n\n")
                 self.wfile.flush()

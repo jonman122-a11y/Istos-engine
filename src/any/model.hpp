@@ -189,6 +189,7 @@ public:
     std::string arch;
     U width = 0, layers = 0, vocab = 0, context = 0, chunk = 512;
     size_t on_card = 0, off_card = 0;
+    size_t spare() const { return budget_ > on_card ? budget_ - on_card : 0; }     // left of what the model may take
     const bool small;   // the context is stored in 8 bits, not 16
     std::string device;
 
@@ -206,6 +207,7 @@ public:
         need(dev_.arithmetic, "this GPU lacks subgroup arithmetic");
         coop_ = dev_.coop16 && dev_.subgroup_size == 32 && dev_.max_lanes >= 256 && dev_.shared_bytes >= 47104 && !slow;
         lanes_ = !slow && (dev_.subgroup_size == 32 || dev_.subgroup_size == 64);
+        split_sums_ = lanes_ && dev_.shuffle && !std::getenv("ISTOS_WHOLE_SUMS");
         dev_.reuse_descriptors(true, 16384);
         arch = file_.word("general.architecture");
         const auto f = families().find(arch);
@@ -219,6 +221,8 @@ public:
         need(count && pos + count <= context, "the text does not fit the context");
         for (U at = 0; at < count; at += chunk) {
             const U T = (std::min)(chunk, count - at);
+            following_ = watcher || dev_.soft ? 0 : (std::min)(chunk, count - at - T);
+            if (following_) std::copy_n(ids + at + T, following_, words_.begin() + pos + at + T);
             step(ids + at, T, pos + at, at + T == count);
             if (progress) progress(at + T, count);
         }
@@ -240,7 +244,7 @@ public:
         yes = yes && lanes_ && Nearest::suits(vocab);
         if (yes == few_scores_) return;
         few_scores_ = yes;
-        ready_.which = -1;
+        forget_ready();
         if (yes && near_ < 0) { near_high_ = store(size_t(window) * Nearest::blocks(vocab) * 4, true); near_ = store(size_t(window) * Nearest::uints * 4, true); }
     }
     Nearest& nearest(U row) { need(row < best_.size(), "no such row"); return best_[row]; }
@@ -258,7 +262,7 @@ public:
     // For the time in which a drafter works: what was kept of the last guesses says pos.
     void prepare(U count, U pos) {
         if (!count || count > window || pos + count > context || (count > 1 && all_ < 0) || !quick(count)) return;
-        if (ready_.which < 0 || ready_.T != count || ready_.pos != pos || ready_.said != count) {
+        if (!take_ready(count, pos, count)) {
             auto& ahead = Ahead::stats();
             ahead.unused += ready_.which >= 0;
             const double before = record_ms;
@@ -267,6 +271,24 @@ public:
             ahead.ahead_ms += record_ms - before;
         }
     }
+    // As prepare(), for a step that may come instead of that one, at most Device::more_recordings of them since expect_anew(), while the
+    // card works. What a step does follows from its size and its place alone, so any number can lie ready. True: it was written now.
+    bool expect(U count, U pos) {
+        if (dev_.soft || !count || count > window || pos + count > context || (count > 1 && all_ < 0) || !quick(count) || is_ready(count, pos, count)) return false;
+        if (first_more + int(next_more_) == flying_) ++next_more_;   // the card works on that one
+        if (next_more_ >= others_.size()) return false;
+        for (const auto& m : others_) if (m.which >= 0 && m.T == count && m.pos == pos && m.said == count) return false;
+        const Ready likeliest = ready_;
+        const double before = record_ms;
+        record(first_more + int(next_more_), count, pos, count);
+        others_[next_more_++] = std::exchange(ready_, likeliest);
+        ++Ahead::stats().ahead;
+        Ahead::stats().ahead_ms += record_ms - before;
+        return true;
+    }
+    void expect_anew() { others_ = {}; next_more_ = 0; }
+    bool card_done() const { return dev_.landed(); }
+    std::function<void()> meanwhile;   // called once in a step of a few words, while the card works on it and the processor has nothing to do
     // The scores after every token, handed over a few rows at a time: seen(first row, rows, values).
     void score(const U* ids, U count, const std::function<void(U, U, const float*)>& seen) {
         need(count <= context, "the text does not fit the context");
@@ -298,6 +320,23 @@ public:
     int states() const { return x_; }
     // Time on the card by program, when asked for. Every program is then timed on its own, so the total is a little higher.
     bool profile = false;
+    // Where the wall time of a read of many words goes, ms. Printed after each request of --serve when ISTOS_READ is set.
+    struct Parts {
+        double embed = 0, table = 0, upload = 0, network = 0, rest = 0, drafter = 0;
+        static Parts& all() { static Parts p; return p; }
+        static void lap(double Parts::* into) {
+            static auto last = std::chrono::steady_clock::now();
+            const auto now = std::chrono::steady_clock::now();
+            if (into) all().*into += std::chrono::duration<double, std::milli>(now - last).count();
+            last = now;
+        }
+        static void say(size_t words) {
+            const Parts& p = all();
+            if (std::getenv("ISTOS_READ")) std::fprintf(stderr, "{\"read\":%zu,\"embed_ms\":%.1f,\"table_ms\":%.1f,\"upload_ms\":%.1f,\"network_ms\":%.1f,\"rest_ms\":%.1f,\"drafter_ms\":%.1f}\n",
+                                                        words, p.embed, p.table, p.upload, p.network, p.rest, p.drafter);
+            all() = {};
+        }
+    };
     U waits() const { return ranks_; }   // of the step recorded last
     double record_ms = 0;   // time spent writing commands down, all in all
     // The dense 4 to 6-bit matrices of a few words are multiplied with their inputs as signed bytes, by the card's integer dot product,
@@ -313,6 +352,9 @@ public:
     struct Ahead {
         std::array<size_t, 9> found{}, written{};
         std::array<double, 9> written_ms{};
+        size_t chain_found = 0, chain_written = 0;   // the drafter's: written while the card worked on the window before, or while it waited
+        double chain_ms = 0, chain_ahead_ms = 0;
+        size_t ends_back = 0;     // replies that ended with words still to be taken back
         size_t ahead = 0, unused = 0, steps = 0, jobs = 0, dropped = 0;
         size_t replays = 0, keeps = 0, replayed_jobs = 0;   // kept stretches put into steps, made, and the jobs the first saved (the model's)
         double ahead_ms = 0, plan_ms = 0, down_ms = 0, close_ms = 0;   // of writing a step: deciding its programs, giving them to the card's list, closing it
@@ -322,7 +364,7 @@ public:
                          a.ahead, a.ahead_ms, a.unused, a.steps, a.jobs, a.plan_ms, a.down_ms, a.close_ms, a.replays, a.keeps, a.replayed_jobs, a.dropped);
             for (size_t t = 1; t < 9; ++t)
                 std::fprintf(stderr, "%s{\"words\":%zu,\"found\":%zu,\"written\":%zu,\"written_ms\":%.1f}", t > 1 ? "," : "", t, a.found[t], a.written[t], a.written_ms[t]);
-            std::fprintf(stderr, "]}\n");
+            std::fprintf(stderr, "],\"chain_found\":%zu,\"chain_written\":%zu,\"chain_ms\":%.1f,\"chain_ahead_ms\":%.1f,\"ends_back\":%zu}\n", a.chain_found, a.chain_written, a.chain_ms, a.chain_ahead_ms, a.ends_back);
         }
         static Ahead& stats() {
             static Ahead all;
@@ -332,6 +374,7 @@ public:
         }
     };
     static inline bool half_inputs = true;   // a few words' products read their inputs in half precision, which is faster (see QWEN4.md)
+    int few_pauses = 0;   // how often loading waited for a few words' usual way before it was kept or given up
     std::array<double, 2> few_ms{}, strip_ms{};     // what loading measured: a word without and with its rows over many lanes; four heads in groups and by lanes
     bool wide_words() const { return few_; }
     bool wide_heads() const { return strip_; }
@@ -342,7 +385,7 @@ public:
     // For comparing programs in one load (variants.hpp): these stand in for the built-in ones of the same name; nullptr: none. The
     // code must outlive the model. What was timed at load is not chosen again: choices() says what holds for all of them.
     using Programs = std::map<std::string, std::vector<uint32_t>>;
-    void stand_in(const Programs* set) { stand_ = set; ready_.which = -1; }
+    void stand_in(const Programs* set) { stand_ = set; forget_ready(); }
     std::string choices() const {
         return "few=" + std::to_string(few_) + " strip=" + std::to_string(strip_) + " shape=" + std::to_string(shape_) + " alone=" + std::to_string(alone_) +
                " matrix_units=" + std::to_string(coop_);
@@ -367,54 +410,72 @@ public:
     // Words of a window can be taken back, so that a guess that did not hold costs no reading. Say once, before reading, how large the
     // windows are that may be cut (0 or 1: none). false: this model cannot, or the card has no memory left for it.
     bool set_cuttable(U words) {
-        ready_.which = -1;
+        forget_ready();
         cut_ = saved_ = 0;
         if (words < 2) return true;
         for (const auto& l : net_) if (l.recurrent && !l.zgate) return false;
-        if (words > held_) {
-            const size_t state = size_t(rheads_) * rwide_ * deep_ * 4, back = taps_ ? taps_ - 1 : 0;
-            const auto seen = [&](const Layer& l) { return size_t(l.ratio - 1 + words) * pick_dim_ * 4; };
-            size_t bytes = 0;
-            for (const auto& l : net_) bytes += (l.recurrent ? state * (words - 1) + (back + words) * channels_ * 4 : 0) + (l.open >= 0 ? seen(l) : 0);
-            if (on_card + bytes > budget_) return false;
-            for (auto& l : net_) {   // a smaller set made before is left as it is
-                if (l.recurrent) { l.snap = store(state * (words - 1), false); l.tail = store((back + words) * channels_ * 4, false); }
-                if (l.open >= 0) l.seen = store(seen(l), false);
-            }
-            held_ = words;
-        }
+        if (words > held_ && !cut_room(words)) return false;
         cut_ = words;
+        return true;
+    }
+    // The room for it. A model that will be asked for windows takes it as it loads (cut_ahead), before its experts: they fill a small
+    // card to the brim, and without this room every word taken back is paid with a second read of the good ones.
+    static inline U cut_ahead = 0;
+    size_t cut_bytes = 0;     // what that takes
+    bool cut_room(U words) {
+        const size_t state = size_t(rheads_) * rwide_ * deep_ * 4, back = taps_ ? taps_ - 1 : 0;
+        const auto seen = [&](const Layer& l) { return size_t(l.ratio - 1 + words) * pick_dim_ * 4; };
+        size_t bytes = 0;
+        for (const auto& l : net_) bytes += (l.recurrent ? state * (words - 1) + (back + words) * channels_ * 4 : 0) + (l.open >= 0 ? seen(l) : 0);
+        if (on_card + bytes > budget_) return false;
+        for (auto& l : net_) {   // a smaller set made before is left as it is
+            if (l.recurrent) { l.snap = store(state * (words - 1), false); l.tail = store((back + words) * channels_ * 4, false); }
+            if (l.open >= 0) l.seen = store(seen(l), false);
+        }
+        held_ = words;
+        cut_bytes = bytes;
         return true;
     }
     // Right after read_each() of T words: as if only the words 0 to a of them had been read. Attention's cells are written by place,
     // so what is read next covers them. What was written down ahead is dropped: prepare() comes after this, not before.
     void keep_words(U a) {
         if (a + 1 == saved_) return;
+        took_back(a);
+        copy_back(a);
+    }
+    void copy_back(U a) {
+        dev_.begin();
+        taken_back(a, [&](U rows, U n, int from, U a0, U as, int to, U y0, U ys) { copy(rows, n, from, a0, as, to, y0, ys, false); });
+        dev_.finish();
+        settle();
+    }
+    // The same for a caller that makes the copies of taken_back() part of what it gives the card next, before the next step.
+    void took_back(U a) {
         need(a + 1 < saved_, "there is no window here to take words back from");
         ready_.which = -1;
+        saved_ = a + 1;
+    }
+    // each(rows, numbers, from, first, apart, to, first, apart): the copies that leave the words 0 to a of the last window. None needs another.
+    template <class Each> void taken_back(U a, Each&& copy) const {
         const U n = a + 1;
-        dev_.begin();
         for (const auto& l : net_) {
             if (l.recurrent) {
                 const U state = rheads_ * rwide_ * deep_, back = taps_ - 1, C = channels_;
-                copy(1, state, l.snap, a * state, 0, l.state, 0, 0, false);
-                copy(back, C, l.tail, n * C, C, l.before, 0, C, false);
+                copy(1, state, l.snap, a * state, 0, l.state, 0, 0);
+                copy(back, C, l.tail, n * C, C, l.before, 0, C);
             }
             if (l.open >= 0) {
                 const U b = l.ratio, d = pick_dim_, pos = at_, first = pos / b, end = pos + n, rest = end % b;
-                if (rest) copy(rest, d, l.seen, (end / b - first) * b * d, d, l.open, 0, d, false);
+                if (rest) copy(rest, d, l.seen, (end / b - first) * b * d, d, l.open, 0, d);
             }
         }
         if (ple_.at >= 0) {
             const U all = width * streams, hist = (ple_.taps - 1) * ple_.apart;
-            if (hist) copy(hist, all, ple_.z, n * all, all, ple_.hist, 0, all, false);
+            if (hist) copy(hist, all, ple_.z, n * all, all, ple_.hist, 0, all);
         }
-        dev_.finish();
-        settle();
-        saved_ = n;
     }
     void go_back(int slot) {   // -1: to the start of a text
-        ready_.which = -1;
+        forget_ready();
         saved_ = 0;
         if (slot < 0) { if (recurrent()) { std::vector<int> all; for (const auto& c : carried_) all.push_back(c.first); dev_.clear_request(all); } return; }
         for (size_t i = 0; i < carried_.size(); ++i) dev_.duplicate(kept_[size_t(slot)][i], carried_[i].first);
@@ -431,6 +492,7 @@ private:
     U asked_ = 0;
     Family fam_;
     bool coop_ = false, lanes_ = false;
+    bool split_sums_ = false;   // a lane's sums are split between neighbours (the programs with a t in front)
     int shape_ = 0;        // of the matrix unit program: coop_, wide_, half_ or halfwide_
     int xh_ = -1;          // inputs in half precision, for the last two
     U most_in_ = 0, widest_ = 0;                        // the widest input of a matrix; the numbers a word has in g_, u_ and h_
@@ -497,6 +559,26 @@ private:
     bool straight_ = false, spilled_ = false;
     double word_ = 0, all_work_ = 0;   // the work of one word, once it is known
     struct Ready { int which = -1; U T = 0, pos = 0, said = 0; size_t state = 0, rows = 0; } ready_;
+    std::array<Ready, Device::more_recordings> others_;   // further steps written down, see expect(); each has its own recording
+    size_t next_more_ = 0;
+    int flying_ = -1;   // the recording the card works on
+    // The rows of the step after this one of a long read, made while the card works. coming_at_: its first position, once they are there.
+    std::vector<float> coming_words_, coming_rows_;
+    size_t coming_at_ = SIZE_MAX;
+    U following_ = 0;   // words in that step, 0: none
+    std::future<void> coming_;
+    static constexpr int first_more = int(Device::recordings - Device::more_recordings);
+    bool is_ready(U T, U pos, U rows) const { return ready_.which >= 0 && ready_.T == T && ready_.pos == pos && ready_.said == rows; }
+    bool take_ready(U T, U pos, U rows) {   // one of the further steps in the place of the one that was thought likeliest
+        if (is_ready(T, pos, rows)) return true;
+        for (auto& m : others_) if (m.which >= 0 && m.T == T && m.pos == pos && m.said == rows) {
+            Ahead::stats().unused += ready_.which >= 0;
+            ready_ = std::exchange(m, {});
+            return true;
+        }
+        return false;
+    }
+    void forget_ready() { ready_.which = -1; others_ = {}; }
     double slice_ = 1e9, work_ = 0;   // Work in one submission. It grows to what the card does in 0.15 s.
 
     std::string key(const char* name) const { return arch + "." + name; }
@@ -835,6 +917,7 @@ private:
         s_each_floats_ = s_floats_ / s_each_.size() & ~size_t(63);
         for (size_t t = 0; t < s_each_.size(); ++t) s_each_[t] = dev_.part(s_, t * s_each_floats_ * 4, s_each_floats_ * 4);
 
+        if (cut_ahead > 1) cut_room((std::min)(cut_ahead, Model::window));
         for_experts_ = (std::min)(left_for_experts(), experts_cap);
         away_ = away();
         if (!away_.empty()) { card_ids_ = room(T * used_); host_ids_ = room(T * used_); }
@@ -1007,13 +1090,14 @@ private:
             return;
         }
         if (!lanes_ || !dev_.timestamps || !dev_.storage16 || dev_.max_lanes < 256) return;
+        int pauses = 0;
         const auto better = [&](bool& way, bool usual, const auto& timed) {
             std::array<double, 2> best{1e9, 1e9};
             const auto round = [&] {
                 bool fell = false;
                 for (int with = 0; with < 2; ++with) {
                     way = with != 0;
-                    ready_.which = -1;   // written down the other way
+                    forget_ready();   // written down the other way
                     const double took = timed();
                     fell = fell || took < 0.99 * best[with];
                     best[with] = (std::min)(best[with], took);
@@ -1022,8 +1106,14 @@ private:
             };
             for (int again = 0, level = 0; again < 60 && (again < 6 || level < 5); ++again) level = round() ? 0 : level + 1;
             for (int more = 0; more < 12 && near_the_line(best[usual], best[!usual]); ++more) round();
+            // The usual way is not given up on one stretch of time: one load's took 16 ms in every round, where it takes 5.3 to 5.7
+            // in all others, while the other way ran as always (MEASURED 2026-12-25). So it gets pauses and further rounds first.
+            for (pauses = 0; pauses < 10 && other_is_clearly_faster(best[usual], best[!usual]); ++pauses) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                round();
+            }
             way = other_is_clearly_faster(best[usual], best[!usual]) ? !usual : usual;
-            ready_.which = -1;
+            forget_ready();
             return best;
         };
         few_ms = better(few_, true, [&] {
@@ -1033,6 +1123,7 @@ private:
             step(&word, 1, 0, true);
             return card_ms > before ? card_ms - before : std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         });
+        few_pauses = pauses;
         if (force_few >= 0) few_ = force_few != 0;
         const bool bytes = std::exchange(int_inputs, false);   // the head in bytes has one way only: strip_ is still timed for the rest
         if (few_ && out_.n1 <= vocab) strip_ms = better(strip_, false, [&] {   // which leaves only large matrices to the ways of before
@@ -1081,6 +1172,10 @@ private:
             };
             for (int again = 0; again < 4; ++again) round();
             for (int more = 0; more < 12 && near_the_line(best[0], best[1]); ++more) round();
+            for (int pause = 0; pause < 10 && other_is_clearly_faster(best[0], best[1]); ++pause) {   // as in weigh_few
+                std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                round();
+            }
             way = other_is_clearly_faster(best[0], best[1]);
         };
         // A card that has rested runs slowly at first, and would make the first way look bad.
@@ -1205,7 +1300,9 @@ private:
     std::vector<std::vector<Used>> used_bytes_;       // by whole buffer
     void send(const std::string& any_input, const std::array<int, 6>& b, const Push& p, U gx, U gy, U gz, bool wait) {
         const bool brief = p[14] && programs::all().count("h" + any_input);   // a program of its own for inputs in half precision
-        const std::string name = brief ? "h" + any_input : any_input;
+        std::string name = brief ? "h" + any_input : any_input;
+        // Several sums a lane: neighbours split them. The lanes of a row must be as many as the sums, 16 at most: more than 8 groups of 32.
+        if (split_sums_ && p[0] / 32 > 8 && programs::all().count("t" + name)) name = "t" + name;
         const int id = program(name);
         for (int i = 0; i < 6 && !short_.empty(); ++i) if (uses_[size_t(id)][i] & 2) short_.erase(dev_.range(b[i])[0]);
         for (int i = 0; i < 6 && !bytes_hold_.empty(); ++i) if (uses_[size_t(id)][i] & 2)
@@ -1262,7 +1359,7 @@ private:
     Stretches<Job> stretches_;
     void drop_kept() {   // when they are too many. Only while nothing flies; a step that waits to be launched uses them, so it goes too
         dev_.forget_kept();
-        ready_.which = -1;
+        forget_ready();
         ++Ahead::stats().dropped;
     }
 public:
@@ -1334,8 +1431,9 @@ private:
             Push u = shorts(few_push(p), x, a.x0, xs, m.n0, each || large ? -1 : y, a.y0, ys, m.n1, T);
             if (two && large && strip) u[10] = 1;
             if (byte_way) {   // 4 rows and 128 lanes: a lane holds little, and four words share a read of the weights
-                // The head's pass of four costs as much as 1.6 passes of two: 5 and 6 words take three of those, not two of four.
-                const U tt = T > 2 && !(&m == &out_ && (T == 5 || T == 6)) ? 4 : two ? 2 : 1;
+                // Passes of three where they are no more than passes of four (3, 5, 6 and 9 words): a fourth word that is not there costs as
+                // much as one that is.
+                const U tt = T > 2 ? up(T, 3) <= up(T, 4) ? 3 : 4 : two ? 2 : 1;
                 u[10] = 0;
                 const U down = few_groups(m.n0 / 32, m.n1, 4, false, 128);
                 if (T == 1) go("int_" + q, {m.buf, x, y, -1}, u, 1, down, 1, wait);
@@ -1692,10 +1790,10 @@ private:
         for (const uintptr_t at : pages) madvise(reinterpret_cast<void*>(at << 12), 4096, MADV_WILLNEED);
 #endif
     }
-    void look_up(U T, U pos) {
+    void look_up(U T, U pos, std::vector<float>& to) {
         const auto& p = ple_;
         const U heads = (p.grams - 1) * p.per, d = U(p.table->row());
-        host_.resize(size_t(T) * heads * d);
+        to.resize(size_t(T) * heads * d);
         std::vector<const uint8_t*> rows(size_t(T) * heads);   // every row is named before the first is read
         for (U t = 0; t < T; ++t) {
             const U at_ = pos + t;
@@ -1712,7 +1810,7 @@ private:
             }
         }
         ask(rows, p.table->row_bytes());
-        for (size_t i = 0; i < rows.size(); ++i) decode_row(p.table->format->id, rows[i], host_.data() + i * d, d);
+        for (size_t i = 0; i < rows.size(); ++i) decode_row(p.table->format->id, rows[i], to.data() + i * d, d);
     }
     void add_tables(U T) {
         const auto& p = ple_;
@@ -1965,8 +2063,11 @@ private:
         try {
             go(ids, T, pos, want, rows);
         } catch (...) {   // The card takes work again. The state is not to be trusted: go_back() before the next text.
+            if (coming_.valid()) coming_.wait();
+            coming_ = {};
+            following_ = 0;
             dev_.abandon();
-            ready_.which = -1;
+            forget_ready();
             saved_ = 0;
             straight_ = false;
             throw;
@@ -1974,19 +2075,41 @@ private:
     }
     void go(const U* ids, U T, U pos, bool want, U rows) {
         const U first = watcher ? watcher->first_layer : 0;
+        const bool made = coming_.valid();   // read() had this step's rows made while the card worked on the step before
+        if (made) coming_.get();
         std::copy_n(ids, T, words_.begin() + pos);
         saved_ = T <= cut_ ? T : 0;
         at_ = pos;
         if (want && quick(T)) { few(ids, T, pos, rows); return; }
-        embed(ids, T, pos);
+        Parts::lap(nullptr);
+        if (made && !first && coming_at_ == pos && coming_words_.size() == size_t(T) * width * streams) std::swap(host_, coming_words_);
+        else { embed(ids, T, pos, host_); coming_at_ = SIZE_MAX; }
+        Parts::lap(&Parts::embed);
         dev_.upload(x_, first ? watcher->before(pos) : host_.data(), host_.size() * 4);
-        if (ple_.at >= int(first)) { look_up(T, pos); dev_.upload(ple_.e, host_.data(), host_.size() * 4); }
+        Parts::lap(&Parts::upload);
+        if (ple_.at >= int(first)) {
+            if (coming_at_ == pos) std::swap(host_, coming_rows_);
+            else look_up(T, pos, host_);
+            Parts::lap(&Parts::table);
+            dev_.upload(ple_.e, host_.data(), host_.size() * 4);
+            Parts::lap(&Parts::upload);
+        }
+        coming_at_ = SIZE_MAX;
+        if (following_) {
+            const U next = pos + T, some = std::exchange(following_, 0);
+            coming_ = std::async(std::launch::async, [this, next, some] {
+                embed(words_.data() + next, some, next, coming_words_);
+                if (ple_.at >= 0) look_up(some, next, coming_rows_);
+                coming_at_ = next;
+            });
+        }
         start();
         work_ = 0;
         const double before = all_work_;
         network(T, pos, first);
+        Parts::lap(&Parts::network);
         if (T == 1 && !first && !spilled_) word_ = all_work_ + work_ - before;
-        if (!want) { dev_.finish(); settle(); return; }
+        if (!want) { dev_.finish(); settle(); Parts::lap(&Parts::rest); return; }
         make_room(rows);
         const int to = say(T, rows);
         if (few_scores_) dev_.finish_read(to, near_words_.data(), near_words_.size() * 4);
@@ -1994,8 +2117,8 @@ private:
         settle();
         arrived(rows);
     }
-    void embed(const U* ids, U T, U pos) {   // -> host_
-        host_.resize(size_t(T) * width * streams);
+    void embed(const U* ids, U T, U pos, std::vector<float>& into) {
+        into.resize(size_t(T) * width * streams);
         std::vector<const uint8_t*> rows(T);   // a row the card has no copy of is on the drive until a word first needs it
         for (U t = 0; t < T; ++t) {
             need(ids[t] < vocab, "token outside the vocabulary");
@@ -2003,7 +2126,7 @@ private:
         }
         ask(rows, embed_->row_bytes());
         for (U t = 0; t < T; ++t) {
-            float* to = host_.data() + size_t(t) * streams * width;
+            float* to = into.data() + size_t(t) * streams * width;
             decode_row(embed_->format->id, rows[t], to, width);
             if (embed_scale_ != 1) for (U i = 0; i < width; ++i) to[i] *= embed_scale_;
             if (plan_ && pos + t < plan_->row_of.size() && plan_->row_of[pos + t] >= 0) std::copy_n(plan_->rows.data() + plan_->row_of[pos + t], width, to);
@@ -2012,21 +2135,23 @@ private:
     }
     void few(const U* ids, U T, U pos, U rows) {
         if (dev_.kept() >= Keeping::most) drop_kept();
+        const bool found = take_ready(T, pos, rows);
         int which = ready_.which;
         auto& ahead = Ahead::stats();
         const size_t size = (std::min)(T, U(8));
-        if (which < 0 || ready_.T != T || ready_.pos != pos || ready_.said != rows) {
+        if (!found) {
             ahead.unused += which >= 0;
             const double before = record_ms;
             which = record(0, T, pos, rows);
             ++ahead.written[size];
             ahead.written_ms[size] += record_ms - before;
         } else ++ahead.found[size];
-        embed(ids, T, pos);
+        embed(ids, T, pos, host_);
         std::memcpy(dev_.input(ready_.state), host_.data(), host_.size() * 4);
         dev_.launch(which);
+        flying_ = which;
         if (ple_.at >= 0) {   // The layers before the word tables run while rows not read before come from the drive.
-            look_up(T, pos);
+            look_up(T, pos, host_);
             std::memcpy(dev_.input(ready_.rows), host_.data(), host_.size() * 4);
             dev_.follow();
         }
@@ -2035,13 +2160,15 @@ private:
         // hold. prepare() puts another in its place.
         if (rows == T && pos + 2 * T <= context) {
             const double before = record_ms;
-            record(1 - which, T, pos + T, T);
+            record(which == 0, T, pos + T, T);
             ++ahead.ahead;
             ahead.ahead_ms += record_ms - before;
         }
+        if (meanwhile) meanwhile();
         make_room(rows);
         if (few_scores_) dev_.await(near_words_.data(), near_words_.size() * 4);
         else dev_.await(logits_.data(), logits_.size() * 4);
+        flying_ = -1;
         card_ms += dev_.flown_ms;
         arrived(rows);
     }

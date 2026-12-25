@@ -20,6 +20,7 @@ import tempfile
 import threading
 import time
 import urllib.request
+from urllib.request import url2pathname
 from pathlib import Path
 
 from . import winjob
@@ -69,8 +70,15 @@ def read_source(source: str) -> bytes:
         if len(data) > IMAGE_URL_MAX:
             raise VisionError(f"the image URL's file is over {IMAGE_URL_MAX >> 20} MiB")
         return data
-    path = source[7:] if source.startswith("file://") else source
-    if path.startswith(("\\\\", "//")):
+    path = source
+    if source.startswith("file://"):
+        path = source[7:]
+        if path.startswith("/"):   # file:///C:/a%20b.png, the usual form
+            try:
+                path = url2pathname(path)
+            except OSError as e:
+                raise VisionError(f"the image's file: URL could not be read ({e})") from None
+    if path[:2].replace("\\", "/") == "//" or path.startswith("\\??"):   # Windows takes \\ // \/ and /\ alike
         raise VisionError("an image file must be on this computer (no network paths)")
     if path and os.path.isfile(path):
         try:
@@ -307,7 +315,9 @@ class VisionEncoder:
             return "nothing"
         if not force and time.time() - self.last_used < self.idle_s:
             return "busy"
-        with self.lock:
+        with self.lock:   # after waiting for a picture that was being read, the idle time starts again
+            if not force and time.time() - self.last_used < self.idle_s:
+                return "busy"
             if not self.stop():
                 raise VisionDown("the image encoder did not exit")
             return "down"

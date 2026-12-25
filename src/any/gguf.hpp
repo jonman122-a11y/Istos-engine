@@ -13,6 +13,7 @@
 #include <unistd.h>
 #endif
 #include "grids.h"
+#include "half.hpp"
 #include <bit>
 #include <cmath>
 #include <cstdint>
@@ -53,14 +54,6 @@ inline const Format* format(int ggml) {
     return nullptr;
 }
 
-inline float half(uint16_t h) {
-    const uint32_t sign = uint32_t(h & 0x8000) << 16, e = h >> 10 & 31, m = h & 1023;
-    uint32_t bits;
-    if (!e) { const float v = float(m) * 5.9604644775390625e-8f; return sign ? -v : v; }
-    bits = e == 31 ? sign | 0x7f800000u | m << 13 : sign | (e + 112) << 23 | m << 13;
-    float f; std::memcpy(&f, &bits, 4); return f;
-}
-inline float brain(uint16_t h) { const uint32_t b = uint32_t(h) << 16; float f; std::memcpy(&f, &b, 4); return f; }
 template <class T> T at(const uint8_t* p) { T v; std::memcpy(&v, p, sizeof v); return v; }
 inline constexpr int8_t kNonlinear[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
 
@@ -289,13 +282,65 @@ inline void give_back(const Tensor& t) {
 #endif
 }
 
+// The file's bytes in memory. An object of its own, so that they are let go too when File refuses what it reads.
+class Mapped {
+public:
+    explicit Mapped(const std::string& path) {
+        try { open_file(path); } catch (...) { close_file(); throw; }
+    }
+    ~Mapped() { close_file(); }
+    Mapped(const Mapped&) = delete;
+    Mapped& operator=(const Mapped&) = delete;
+    const uint8_t* data() const { return base_; }
+    uint64_t size() const { return size_; }
+
+private:
+    const uint8_t* base_ = nullptr;
+    uint64_t size_ = 0;
+#ifdef _WIN32
+    HANDLE file_ = INVALID_HANDLE_VALUE, mapping_ = nullptr;
+    void open_file(const std::string& path) {
+        const int n = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
+        std::wstring wide(size_t(n > 0 ? n : 1), L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, wide.data(), n);
+        file_ = CreateFileW(wide.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+        need(file_ != INVALID_HANDLE_VALUE, "cannot open the model file");
+        LARGE_INTEGER size;
+        need(GetFileSizeEx(file_, &size), "cannot size the model file");
+        size_ = uint64_t(size.QuadPart);
+        mapping_ = CreateFileMappingW(file_, nullptr, PAGE_READONLY, 0, 0, nullptr);
+        need(mapping_, "cannot map the model file");
+        base_ = static_cast<const uint8_t*>(MapViewOfFile(mapping_, FILE_MAP_READ, 0, 0, 0));
+        need(base_, "cannot map the model file");
+    }
+    void close_file() {
+        if (base_) UnmapViewOfFile(base_);
+        if (mapping_) CloseHandle(mapping_);
+        if (file_ != INVALID_HANDLE_VALUE) CloseHandle(file_);
+    }
+#else
+    void open_file(const std::string& path) {
+        const int fd = open(path.c_str(), O_RDONLY);
+        need(fd >= 0, "cannot open the model file");
+        struct stat st{};
+        const bool sized = !fstat(fd, &st);
+        size_ = sized ? uint64_t(st.st_size) : 0;
+        void* p = sized ? mmap(nullptr, size_, PROT_READ, MAP_PRIVATE, fd, 0) : MAP_FAILED;
+        close(fd);
+        need(sized, "cannot size the model file");
+        need(p != MAP_FAILED, "cannot map the model file");
+        base_ = static_cast<const uint8_t*>(p);
+    }
+    void close_file() { if (base_) munmap(const_cast<uint8_t*>(base_), size_); }
+#endif
+};
+
 class File {
 public:
     std::map<std::string, Value> meta;
     std::map<std::string, Tensor> tensors;
 
-    explicit File(const std::string& path) {
-        map(path);
+    explicit File(const std::string& path) : mapped_(path), base_(mapped_.data()), size_(mapped_.size()) {
         need(size_ > 24 && !std::memcmp(base_, "GGUF", 4), "not a GGUF file");
         at_ = 4;
         const auto version = take<uint32_t>();
@@ -335,17 +380,8 @@ public:
             }
             t.data = base_ + start + offset;
             const auto name = t.name;
-            tensors.emplace(name, std::move(t));
+            need(tensors.emplace(name, std::move(t)).second, "the file has two weights named " + name);
         }
-    }
-    ~File() {
-#ifdef _WIN32
-        if (base_) UnmapViewOfFile(base_);
-        if (mapping_) CloseHandle(mapping_);
-        if (file_ != INVALID_HANDLE_VALUE) CloseHandle(file_);
-#else
-        if (base_) munmap(const_cast<uint8_t*>(base_), size_);
-#endif
     }
     File(const File&) = delete;
     File& operator=(const File&) = delete;
@@ -365,7 +401,8 @@ public:
         const auto v = meta.find(key);
         if (v == meta.end() || v->second.numbers.empty()) return other;
         const auto& n = v->second.numbers;
-        return n.size() == 1 ? n[0] : n.at(il);
+        need(n.size() == 1 || il < n.size(), "the file's list " + key + " is shorter than its layers");
+        return n.size() == 1 ? n[0] : n[il];
     }
     const Tensor* find(const std::string& name) const {
         const auto t = tensors.find(name);
@@ -381,37 +418,10 @@ public:
 
 private:
     static constexpr uint64_t MOST = uint64_t(1) << 48;
-    const uint8_t* base_ = nullptr;
-    uint64_t size_ = 0, at_ = 0;
-#ifdef _WIN32
-    HANDLE file_ = INVALID_HANDLE_VALUE, mapping_ = nullptr;
-    void map(const std::string& path) {
-        const int n = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
-        std::wstring wide(size_t(n > 0 ? n : 1), L'\0');
-        MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, wide.data(), n);
-        file_ = CreateFileW(wide.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-        need(file_ != INVALID_HANDLE_VALUE, "cannot open the model file");
-        LARGE_INTEGER size;
-        need(GetFileSizeEx(file_, &size), "cannot size the model file");
-        size_ = uint64_t(size.QuadPart);
-        mapping_ = CreateFileMappingW(file_, nullptr, PAGE_READONLY, 0, 0, nullptr);
-        need(mapping_, "cannot map the model file");
-        base_ = static_cast<const uint8_t*>(MapViewOfFile(mapping_, FILE_MAP_READ, 0, 0, 0));
-        need(base_, "cannot map the model file");
-    }
-#else
-    void map(const std::string& path) {
-        const int fd = open(path.c_str(), O_RDONLY);
-        need(fd >= 0, "cannot open the model file");
-        struct stat st{};
-        need(!fstat(fd, &st), "cannot size the model file");
-        size_ = uint64_t(st.st_size);
-        void* p = mmap(nullptr, size_, PROT_READ, MAP_PRIVATE, fd, 0);
-        close(fd);
-        need(p != MAP_FAILED, "cannot map the model file");
-        base_ = static_cast<const uint8_t*>(p);
-    }
-#endif
+    const Mapped mapped_;
+    const uint8_t* const base_;
+    const uint64_t size_;
+    uint64_t at_ = 0;
     template <class T> T take() {
         need(size_ - at_ >= sizeof(T), "the GGUF header is cut off");
         T v; std::memcpy(&v, base_ + at_, sizeof v); at_ += sizeof v; return v;

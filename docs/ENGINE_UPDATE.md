@@ -9,8 +9,9 @@ This update expands Qwen4 decoding and adds a standalone vision encoder, CPU mod
 - **Faster Qwen4 on smaller NVIDIA cards.** With IQ3_XXS and Automatic, the experts in use move to the card while Qwen writes. An RTX 3090 filled until an 8 GB card's free memory was left wrote 102 tokens/s instead of 57. No 8 or 12 GB card was tested. It does not apply with MTP files added.
 - **System memory.** Below 6 GiB free, Istos gives memory back. This now also covers the general Vulkan engine's model file pages, and the new small-card setting.
 - **More models load.** Gemma 3 27B stopped at the start in 3.5. A fault that could spoil GLM-4.7-Flash answers is repaired.
-- **Long prompts on the general engine** are read about twice as fast: 57,316 tokens in 25.1 s instead of 59.5 s (Qwen4 IQ3_XXS, RTX 3090). The CUDA engine is still faster.
-- **Built-in Qwen4 on the general engine.** You can choose **Istos engine (any GPU)** by hand. Automatic does not choose it. It has no drafting in the app yet, and loads and reads long documents more slowly.
+- **Long prompts on the general engine** are read more than twice as fast: 64,000 tokens in about 29 s, where 57,316 took 59.5 s in 3.5 (Qwen4 IQ3_XXS, RTX 3090). The CUDA engine is still faster.
+- **Built-in Qwen4 on the general engine.** You can choose **Istos engine (any GPU)** by hand. Automatic does not choose it. It loads and reads long documents more slowly.
+- **Drafting on that engine.** Get drafter downloads 1.6 GiB from Qwen's official release and makes a helper file on your PC. It guesses the next words and the model checks each one, so the words stay the model's own. An RTX 3090 went from 181 to 272 tokens/s, and from 46 to 59 when held to 8 GB. At the first load Istos tries both ways and keeps the faster one. No draft weights are included.
 - `istos-any --cpu` computes without a graphics card. It is experimental and the app does not use it.
 
 ## Windows Desktop Preview 3.5

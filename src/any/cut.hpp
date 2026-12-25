@@ -4,30 +4,17 @@
 #include "gguf.hpp"
 
 #include <algorithm>
+#include <filesystem>
 #include <fstream>
 
 namespace any {
 
-inline uint16_t to_half(float f) {   // to the nearest, ties to even
-    uint32_t b;
-    std::memcpy(&b, &f, 4);
-    const uint32_t sign = b >> 16 & 0x8000, e = b >> 23 & 255, m = b & 0x7fffff;
-    if (e == 255) return uint16_t(sign | 0x7c00 | (m ? 0x200 : 0));
-    const int h = int(e) - 112;
-    if (h >= 31) return uint16_t(sign | 0x7c00);
-    uint32_t v = h > 0 ? uint32_t(h) << 10 | m >> 13 : 0, rest = m & 0x1fff, middle = 0x1000;
-    if (h <= 0) {
-        if (h < -10) return uint16_t(sign);
-        const uint32_t full = m | 0x800000, shift = uint32_t(14 - h);
-        v = full >> shift; rest = full & ((1u << shift) - 1); middle = 1u << (shift - 1);
-    }
-    if (rest > middle || (rest == middle && (v & 1))) ++v;
-    return uint16_t(sign | v);
-}
-
 // layers 0: all of them. unpack: "", "f16" or "f32".
 inline void cut(const std::string& from, const std::string& to, uint32_t layers, const std::string& unpack) {
     need(unpack.empty() || unpack == "f16" || unpack == "f32", "weights unpack to f16 or f32");
+    // The new file is written while the old one is read: over the old one, both would be lost.
+    std::error_code none;
+    need(!std::filesystem::equivalent(from, to, none), "the new file must not be the model itself");
     const File in(from);
     const std::string arch = in.word("general.architecture");
     const auto had = uint32_t(in.number(arch + ".block_count", 0));
@@ -110,6 +97,7 @@ inline void cut(const std::string& from, const std::string& to, uint32_t layers,
     head.resize((head.size() + align - 1) / align * align, '\0');
 
     std::ofstream out(to, std::ios::binary);
+    need(bool(out), "the new file cannot be opened");
     out.write(head.data(), std::streamsize(head.size()));
     std::vector<float> full;
     std::vector<uint16_t> halves;

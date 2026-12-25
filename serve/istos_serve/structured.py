@@ -141,15 +141,7 @@ def prepare(response_format, messages: list[dict]):
 
 
 def _first_object(text: str) -> str:
-    s = (text or "").strip()
-    if not s:
-        return ""
-    if s.startswith("```"):
-        nl = s.find("\n")
-        if nl != -1:
-            close = s.find("```", nl + 1)
-            if close != -1:
-                s = s[nl + 1:close].strip()
+    s = (text or "").strip()   # a code fence around it needs no care: its texts may hold fences of their own
     start = s.find("{")
     if start < 0:
         return s

@@ -145,9 +145,16 @@ def value_kind(spec) -> str:
         for branch in spec.get(key) or []:
             bt = branch.get("type") if isinstance(branch, dict) else None
             kinds += [bt] if isinstance(bt, str) else list(bt) if isinstance(bt, list) else []
+    choices = spec.get("enum")
+    if not kinds and isinstance(choices, list) and choices and all(isinstance(c, str) for c in choices):
+        return "string"
     if "string" not in kinds:
         return "json"
     return "nullable" if "null" in kinds else "string"
+
+
+def _not_json(name: str):
+    raise ValueError(name + " is not JSON")
 
 
 def typed(value: str, kind: str):
@@ -156,7 +163,7 @@ def typed(value: str, kind: str):
     if kind == "nullable":
         return None if value.strip() == "null" else value
     try:
-        return json.loads(value)
+        return json.loads(value, parse_constant=_not_json)   # NaN and Infinity stay words: no client could read them
     except ValueError:
         return value
 
@@ -758,6 +765,11 @@ class StreamParser:
             self.buf = ""
             self._stream_reset()
             return out
+        if self.mode == JSON_CALL and reason in (None, "stop"):   # a whole call without its closing tag
+            call = json_call(self.buf, self.schemas)
+            if call is not None:
+                self.buf = ""
+                return out + [Event("tool_call", call=call)]
         if self.mode == THINK and self.buf == THINK_CLOSE:
             self.buf, self.mode = "", ANSWER
         if self.buf:

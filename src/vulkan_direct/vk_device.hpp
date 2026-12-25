@@ -413,8 +413,10 @@ public:
 
     // Recording ahead. What a word is does not change the commands that read it, only where it stands, so the next word's commands
     // can be recorded while the card works on this one. Two recordings exist for that: one in flight, one being written or waiting.
-    // The third is a drafter's, which runs while the next word's commands are written.
+    // The third is a drafter's, which runs while the next word's commands are written; then come its next ones, by how many words
+    // hold, and the model's next steps of other sizes and places than the likeliest.
     // Inputs are copied from mapped memory by the commands themselves; the caller fills that memory just before launch().
+    static constexpr size_t drafter_recordings = 5, more_recordings = 8, recordings = 2 + drafter_recordings + more_recordings;
     void open(int which) {
         require_usable();
         if (recording_ || which == flying_) throw std::logic_error("This Vulkan recording is in use");
@@ -671,6 +673,9 @@ public:
         }
         copy_from_staging(out, bytes);
     }
+    bool landed() const {   // has the card done what was launched? Asks, does not wait
+        return flying_ < 0 || soft || (!half_ && vkGetFenceStatus(device_, fence_) == VK_SUCCESS);
+    }
     double flown_ms = 0;   // how long the card worked on the recording that was awaited last
     std::vector<std::chrono::steady_clock::time_point> soft_marks_;
 
@@ -680,7 +685,7 @@ private:
     struct SoftJob { int id; std::array<int, 6> b; std::array<uint32_t, 16> push; uint32_t gx, gy, gz; int args; size_t offset; };
     struct SoftInput { int handle; size_t bytes, at; bool second; };
     struct SoftRecording { std::vector<SoftJob> jobs; std::vector<SoftInput> inputs; size_t used = 0, head = 0, answer_bytes = 0; int answer = -1; bool written = false, parted = false; std::vector<unsigned char> said; };
-    std::array<SoftRecording, 3> soft_recordings_{};
+    std::array<SoftRecording, recordings> soft_recordings_{};
     std::vector<unsigned char> soft_input_;
     std::chrono::steady_clock::time_point soft_began_{};
     void soft_run(const SoftJob& job) {
@@ -704,7 +709,7 @@ public:
 private:
     static constexpr size_t input_bytes = 4 * 1024 * 1024;
     struct Recording { VkCommandPool pool = VK_NULL_HANDLE; VkCommandBuffer commands = VK_NULL_HANDLE, head = VK_NULL_HANDLE; size_t used = 0; bool written = false, parted = false; };
-    std::array<Recording, 3> recordings_{};
+    std::array<Recording, recordings> recordings_{};
     VkCommandPool kept_pool_ = VK_NULL_HANDLE;
     std::vector<VkCommandBuffer> kept_;
     int keeping_ = -1;

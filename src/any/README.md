@@ -38,11 +38,13 @@ One RTX 3090 with 24 GB, Windows 11, December 2026.
 
 | Model | Generation, tokens/s | Reading 2,048 tokens |
 | --- | ---: | ---: |
-| Qwen4-35B-A3B IQ3_XXS | 176 to 177 | about 0.80 s |
-| The same with its draft layer, one guess | 230 everyday questions, 247 to 254 code | |
+| Qwen4-35B-A3B IQ3_XXS | 181 | about 0.80 s |
+| The same with its draft layer, up to three guesses | 255 everyday questions, 354 code | |
 | Qwen3-8B Q6_K | 61 | 2.4 s |
 
-The CUDA Qwen4 engine is faster on the same card: 181 to 184 tokens/s without drafts. A 64,862-token document took this engine 75 s to read and the CUDA engine 13 s.
+With the card held to less memory, so that experts lie in system memory, the draft layer took everyday replies from 45 to 57 tokens/s (6 GB), 51 to 66 (8 GB), 69 to 86 (12 GB) and 125 to 144 (16 GB), and code further. No card of those sizes was tested.
+
+The CUDA Qwen4 engine is still ahead on the same card: 277 tokens/s on the everyday questions with drafts. It read a 64,862-token document in 13 s. This engine took 29 s for 64,000 tokens.
 
 On 1,022 places in a text, the first choice matched llama.cpp's at 97.6% to 99.9% of places for Qwen3, Qwen3 MoE, Mistral, Qwen3.5, Nemotron-H, Gemma 3 and GLM-4.7-Flash. Qwen2, InternLM2, Command R and Cohere 2 were checked with small random models only or not yet. Small random models also ran correctly on an AMD integrated GPU. No Intel GPU has been tested.
 
@@ -56,6 +58,8 @@ On 1,022 places in a text, the first choice matched llama.cpp's at 97.6% to 99.9
 | `ops.comp`, `attend.comp`, `recur.comp` | Everything else a layer does |
 | `kept.hpp` | Command stretches that are recorded once and replayed |
 | `draft.hpp`, `draft.comp` | Qwen4's draft layer |
+| `half.hpp` | Half precision for a few words at once |
+| `../../tools/any/draft_file.py` | Makes the draft file from the 28 matrices of Qwen's official release |
 | `picture.cpp`, `picture.comp` | Qwen4's picture encoder |
 | `../../serve/istos_any` | Tokenizer, chat template, tool calls and the endpoint |
 | `../../tools/any/variant.py` | Compiles changed shaders to compare them with the built-in ones in one load |

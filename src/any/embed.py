@@ -14,7 +14,7 @@ PROGRAMS = {
     **{f"few{rows}_{q}": ("mulfew", f"ROWS={rows} Q_{q}") for q in FORMATS for rows in (1, 2, 4)},
     # Int inputs: the codes times inputs held as signed bytes, which the program `bytes` makes (ops.comp).
     # One word shares them with nobody, so its lanes make them themselves.
-    **{f"int{x}_{q}": ("mulfew", f"ROWS=4 TT={t} INT_IN LANES=128 Q_{q}") for q in ("Q4_K", "Q5_K", "Q6_K", "IQ4_XS") for x, t in (("x2", 2), ("x4", 4))},
+    **{f"int{x}_{q}": ("mulfew", f"ROWS=4 TT={t} INT_IN LANES=128 Q_{q}") for q in ("Q4_K", "Q5_K", "Q6_K", "IQ4_XS") for x, t in (("x2", 2), ("x3", 3), ("x4", 4))},
     **{f"{x}int_{q}": ("mulfew", f"ROWS=4 INT_IN OWN {macro}LANES=128 Q_{q}") for q in ("Q4_K", "Q5_K", "Q6_K", "IQ4_XS") for x, macro in (("", ""), ("h", "SHORTIN "))},
     **{f"pair{rows}_{q}": ("mulfew", f"ROWS={rows} PAIR Q_{q}") for q in FORMATS for rows in (2, 8)},
     **{f"few{rows}x{tokens}_{q}": ("mulfew", f"ROWS={rows} TT={tokens} Q_{q}") for q in FORMATS for rows in (1, 4, 8) for tokens in (2,)},
@@ -69,6 +69,12 @@ for _parts, _formats in ((("pair8_", "split_pair8_"), ("IQ2_XXS", "IQ2_XS", "IQ2
                          (("intpair8_", "intsplit_pair8_", "intdown_", "hintdown_", "intsplit_down_"), tuple(q for q in FORMATS if q[:3] in ("IQ1", "IQ2", "IQ3")))):
     for _name in (part + q for part in _parts for q in _formats):
         PROGRAMS[_name] = (PROGRAMS[_name][0], PROGRAMS[_name][1] + " STAGED")
+
+# Where a lane has several sums to finish, neighbours split them (mulfew.comp, TREE). Programs of their own, with a t in front, for cards that
+# can pass values between lanes and rows of more than eight groups; Model::send takes them then. The same bits. Not the gated ones: theirs differ.
+for _name in [n for n, (file, _) in PROGRAMS.items() if file == "mulfew" and n.removeprefix("h").startswith(
+        ("few4x2_", "few8x2_", "intx2_", "intx3_", "intx4_", "pairx2_", "pair8_", "down_", "intpair8_", "intdown_", "intsplit_pair8_", "intsplit_down_", "split_pair8_", "split_down_"))]:
+    PROGRAMS["t" + _name] = (PROGRAMS[_name][0], PROGRAMS[_name][1] + " TREE")
 
 
 def compile_one(compiler, source, name, output, extra=()):

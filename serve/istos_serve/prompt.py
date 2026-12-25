@@ -35,7 +35,8 @@ class TemplateRefused(jinja2.exceptions.TemplateError, ValueError):
 
 # ------------------------------------------------------------------------------------------------ template
 class ChatTemplate:
-    def __init__(self, path: str | Path):
+    def __init__(self, path: str | Path | None = None, text: str | None = None):
+        """From a file, or from the template's own `text`."""
         env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True,
                                             extensions=["jinja2.ext.loopcontrols"])
 
@@ -48,8 +49,7 @@ class ChatTemplate:
 
         env.globals["raise_exception"] = _raise
         env.filters["tojson"] = _tojson
-        self.path = Path(path)
-        self.template = env.from_string(self.path.read_text(encoding="utf-8"))
+        self.template = env.from_string(Path(path).read_text(encoding="utf-8") if text is None else text)
 
     def render(self, messages: list[dict], tools=None, add_generation_prompt: bool = True, **kwargs) -> str:
         last = len(messages) - 1

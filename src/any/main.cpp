@@ -27,7 +27,12 @@
 //            --tables FILE (a second file whose tensors count as the model's: Qwen4's word table)
 //            --pictures FILE (with --watch: the encoder's rows for the pictures of every watched text, see PICTURES.md)
 //            --draft FILE (Qwen4's drafter: --serve writes with drafts, --check writes both ways and times them; the same words)
-//            --drafts N (most drafts in a window, 1)  --sure P (a draft joins while the product of the probabilities is at least P, 0.4)
+//            --drafts N (most drafts in a window, 3)  --sure P (a draft joins while the product of the probabilities is at least P;
+//            else learnt while writing, from 0.5 up)
+//            --draft-away 1|0 (the drafter's experts and word table in system memory, or on the card; else on the card if all of the
+//            model is there and room is left)
+//            --copy N (where the last words stood before, what followed them is guessed, at most N words, in the drafter's place; 7; 0: none)
+//            --match K (how many words must have stood before, 8)
 //   istos-any --model FILE --score FILE --by N [--held 1]     read N words at a time; with --held each time with wrong words behind a
 //                                                             part that holds, and take those back. --held 1 also with --time
 //   istos-any --model FILE --time N,N,N                time a written word when the context holds N words, filled with noise;
@@ -155,8 +160,10 @@ struct Drafted {
     any::Drafter drafter;
     any::Window window;
     any::Drafting how;
-    Drafted(any::Model& m, const std::string& model, const std::string& draft, U most, float sure)
-        : weights(model), drafts(draft), drafter(m.card(), drafts, weights, m.context), window(m, (std::min)(most, U(7)) + 1) {
+    // away: 1 keeps the drafter's bulk in system memory, 0 on the card, -1 on the card if the model left room for it.
+    Drafted(any::Model& m, const std::string& model, const std::string& draft, U most, float sure, int away)
+        : weights(model), drafts(draft),
+          drafter(m.card(), drafts, weights, m.context, {}, away < 0 ? m.off_card || m.spare() < any::Drafter::bulk(drafts, weights) : away != 0), window(m, (std::min)(most, U(7)) + 1) {
         how.most = most;
         how.sure = sure;
         drafter.wide_words = m.wide_words();
@@ -251,6 +258,7 @@ void check_drafts(any::Model& m, Drafted& d, const std::vector<U>& ids, int step
     };
     list("windows", done.windows, "%zu");
     list("window_ms", done.window_ms, "%.1f");
+    std::printf(",\"copies\":%zu,\"copy_offered\":%zu,\"copy_kept\":%zu", done.copies, done.copy_offered, done.copy_kept);
     list("tried", done.tried, "%zu");
     list("right", done.right, "%zu");
     std::printf(",\"same_plain\":%zu", same_plain);
@@ -654,10 +662,19 @@ int serve(any::Model& m, const std::set<U>& stops, int64_t pad, Drafted* draft) 
                 cut = lines.stopped();
             }
             done.prompt_ms = ms(t);
+            any::Model::Parts::say(ask.size() - same);
+            if (m.profile) {
+                std::vector<std::pair<double, std::string>> by;
+                for (const auto& [name, s] : m.spent) by.push_back({s.first, name + " " + std::to_string(s.second)});
+                std::sort(by.rbegin(), by.rend());
+                for (const auto& [took, name] : by) if (took > 5) std::fprintf(stderr, "  read %9.1f ms  %s\n", took, name.c_str());
+                m.spent.clear();
+            }
             const auto w = Clock::now();
             done.finish = cut ? qp::Finish::Cancel : qp::Finish::Length;
             const int64_t most = (std::min)(g.max_new, int64_t(m.context) - int64_t(ask.size()));
-            if (draft && !cut && most > 0) {   // The same words, several of them read at once.
+            const bool alone = draft && g.spec_min_p && *g.spec_min_p >= 1;   // spec_min_p=1: this reply without drafts, to compare
+            if (draft && !alone && !cut && most > 0) {   // The same words, several of them read at once.
                 const auto pick = [&](U at, const std::vector<U>& past) { return choose(m, at, past); };
                 const auto said = [&](U id) {
                     if (choose.broken) return false;
@@ -673,7 +690,7 @@ int serve(any::Model& m, const std::set<U>& stops, int64_t pad, Drafted* draft) 
                 marks.resize(held.size(), 0);     // what was written holds no pictures
                 if (choose.broken) { done.finish = qp::Finish::Nonfinite; held.clear(); marks.clear(); forget(0); m.go_back(-1); }
             }
-            for (int64_t i = 0; i < most && !cut && !draft; ++i) {
+            for (int64_t i = 0; i < most && !cut && (!draft || alone); ++i) {
                 const U id = choose(m, 0, held);
                 if (choose.broken) {
                     done.finish = qp::Finish::Nonfinite;
@@ -690,6 +707,7 @@ int serve(any::Model& m, const std::set<U>& stops, int64_t pad, Drafted* draft) 
                 marks.push_back(0);
             }
             done.decode_ms = ms(w);
+            if (alone) { held.clear(); marks.clear(); forget(0); m.go_back(-1); }   // the drafter has no cells for these words
             say(qp::done_line(done));
         } catch (const std::exception& error) {   // A lost device cannot be used again.
             say(qp::err_line(error.what()));
@@ -702,11 +720,12 @@ int serve(any::Model& m, const std::set<U>& stops, int64_t pad, Drafted* draft) 
 
 // Which ways of multiplying loading found faster, and by how much: a load on a busy card may choose others, and then all is slower.
 std::string ways(const any::Model& m) {
-    char said[320] = "", head[120] = "";
+    char said[400] = "", head[120] = "", waited[80] = "";
     if (m.strip_ms[0] > 0) std::snprintf(head, sizeof head, "; four heads in groups %.2f ms, by lanes %.2f", m.strip_ms[0], m.strip_ms[1]);
-    if (m.few_ms[0] > 0) std::snprintf(said, sizeof said, "; a word took %.2f ms, with its rows over many lanes %.2f (%s%s)%s; the other way only when over a tenth faster",
+    if (m.few_pauses) std::snprintf(waited, sizeof waited, ", after %d pauses for the usual way", m.few_pauses);
+    if (m.few_ms[0] > 0) std::snprintf(said, sizeof said, "; a word took %.2f ms, with its rows over many lanes %.2f (%s%s%s)%s; the other way only when over a tenth faster",
                                        m.few_ms[0], m.few_ms[1], m.wide_words() ? "taken" : "not taken",
-                                       !m.wide_words() ? "" : m.wide_heads() ? ", the head by lanes" : ", the head in groups", head);
+                                       !m.wide_words() ? "" : m.wide_heads() ? ", the head by lanes" : ", the head in groups", waited, head);
     return said;
 }
 
@@ -717,7 +736,7 @@ int main(int argc, char** argv) {
         const std::string a = argv[i];
         if (a == "--serve" || a == "--slow" || a == "--kv8" || a == "--self-test" || a == "--speed" || a == "--profile" || a == "--families" || a == "--whole-inputs" || a == "--no-int-inputs" || a == "--all-scores" || a == "--baseline" || a == "--no-kept" || a == "--all-cells" || a == "--window-together" || a == "--cpu" || a == "--cpu-test") o[a] = "1";
         else if (i + 1 < argc && (a == "--model" || a == "--check" || a == "--score" || a == "--steps" || a == "--max-context" || a == "--gpu" || a == "--few" || a == "--keep-mib" || a == "--stop" ||
-                                 a == "--watch" || a == "--to" || a == "--kept-most" || a == "--cut" || a == "--layers" || a == "--unpack" || a == "--tables" || a == "--stand-in" || a == "--chunk" || a == "--by" || a == "--held" || a == "--time" || a == "--variants" || a == "--rounds" || a == "--ids" || a == "--pictures" || a == "--draft" || a == "--drafts" || a == "--sure" || a == "--experts-by" || a == "--experts-kib" || a == "--count-experts")) o[a] = argv[++i];
+                                 a == "--watch" || a == "--to" || a == "--kept-most" || a == "--cut" || a == "--layers" || a == "--unpack" || a == "--tables" || a == "--stand-in" || a == "--chunk" || a == "--by" || a == "--held" || a == "--time" || a == "--variants" || a == "--rounds" || a == "--ids" || a == "--pictures" || a == "--draft" || a == "--drafts" || a == "--sure" || a == "--draft-away" || a == "--copy" || a == "--match" || a == "--experts-by" || a == "--experts-kib" || a == "--count-experts")) o[a] = argv[++i];
             else if (a == "--paths") o[a] = "1";
         else { std::fprintf(stderr, "unknown argument %s\n", a.c_str()); return 2; }
     }
@@ -746,7 +765,8 @@ int main(int argc, char** argv) {
         if (o.count("--kept-most")) any::Keeping::most = size_t((std::max)(1, number("--kept-most", 4096)));
         any::Model::half_inputs = !o.count("--whole-inputs") && !any::Model::baseline;
         any::Model::int_inputs = any::Model::half_inputs && !o.count("--no-int-inputs");   // whole inputs are not rounded to bytes either
-        const size_t keep = size_t(number("--keep-mib", 1024)) + (o.count("--draft") ? 1024 : 0);     // the drafter's room
+        const size_t keep = size_t(number("--keep-mib", 1024)) + (!o.count("--draft") ? 0 : number("--draft-away", -1) == 0 ? 1024 : any::Drafter::least_room(U(number("--max-context", 8192))) >> 20);     // the drafter's room
+        if (o.count("--draft")) any::Model::cut_ahead = U((std::max)(number("--drafts", 3), number("--copy", number("--drafts", 3) > 0 ? 7 : 0))) + 1;     // the largest window
         any::variants::Variant standing;   // --stand-in: its programs must outlive the model
         any::Model m(o["--model"], o.count("--cpu") ? -1 : number("--gpu", 0), U(number("--max-context", 8192)), keep << 20, o.count("--slow") != 0, o.count("--kv8") != 0,
                      o.count("--tables") ? o["--tables"] : "", U((std::max)(0, number("--chunk", 0))));
@@ -793,11 +813,18 @@ int main(int argc, char** argv) {
         if (o.count("--time")) return timing(m, o["--time"], o.count("--ids") ? o["--ids"] : "");
         if (o.count("--score")) return score(m, o["--score"], U(number("--by", 0)), number("--held", 0) != 0);
         std::unique_ptr<Drafted> draft;
+        any::need(o.count("--draft") || !(o.count("--copy") || o.count("--match")), "--copy and --match need --draft");
         if (o.count("--draft")) {
-            any::need(number("--drafts", 1) <= 7, "--drafts is at most 7: windows of up to 8 words give the same bits as single words, longer ones do not");
-            draft = std::make_unique<Drafted>(m, o["--model"], o["--draft"], U((std::max)(0, number("--drafts", 1))), o.count("--sure") ? std::stof(o["--sure"]) : 0.4f);
-            std::fprintf(stderr, "drafter: %zu MiB on the card, %zu words, at most %u drafts, sure %.2f\n", draft->drafter.on_card() >> 20,
-                         draft->drafter.words.size(), draft->how.most, double(draft->how.sure));
+            any::need(number("--drafts", 3) <= 7, "--drafts is at most 7: windows of up to 8 words give the same bits as single words, longer ones do not");
+            const U drafts = U((std::max)(0, number("--drafts", 3))), copy = U((std::max)(0, number("--copy", drafts ? 7 : 0)));
+            any::need(copy <= 7, "--copy is at most 7, as --drafts");
+            draft = std::make_unique<Drafted>(m, o["--model"], o["--draft"], (std::max)(drafts, copy), o.count("--sure") ? std::stof(o["--sure"]) : 0.5f, number("--draft-away", -1));
+            draft->how.most = drafts;
+            draft->how.copy = copy;
+            draft->how.match = U((std::max)(1, number("--match", 8)));
+            if (!o.count("--sure")) draft->how.pace = std::make_shared<any::Pace>();
+            std::fprintf(stderr, "drafter: %zu MiB on the card, %zu MiB in system memory, %zu MiB for taking words back, %zu words, at most %u drafts, sure %.2f, at most %u copied words after a match of %u\n", draft->drafter.on_card() >> 20, draft->drafter.off_card() >> 20, m.cut_bytes >> 20,
+                         draft->drafter.words.size(), draft->how.most, double(draft->how.sure), draft->how.copy, draft->how.match);
         }
         if (o.count("--serve")) {
             // Holds 6 GiB of the PC's memory free (QE_WS_TRIM_BELOW_GIB) by letting go of the files' pages: the word table's gather with use.

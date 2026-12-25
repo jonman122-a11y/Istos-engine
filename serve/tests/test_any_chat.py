@@ -25,6 +25,8 @@ from istos_any.__main__ import build, engine_args, from_config, options, picture
 from istos_any.chat import Chat, Qwen4Reply, Reply, calls_in  # noqa: E402
 from istos_any.service import DEFAULTS, Engine, Service, serve  # noqa: E402
 from istos_any.words import SPLITS, Words  # noqa: E402
+from istos_serve import structured  # noqa: E402
+from istos_serve.output import StreamParser  # noqa: E402
 from istos_serve.service import Service as TheirService, collect  # noqa: E402
 from istos_serve.tokenizer import BYTE_CHARS  # noqa: E402
 from istos_serve.vision import VisionEncoder  # noqa: E402
@@ -78,6 +80,11 @@ class ReplyTests(unittest.TestCase):
     def test_a_call_cut_off_in_a_tag_is_text_and_not_an_error(self):
         for text in ("<tool_call><function=set_ti", "<tool_call>\n<function=set_timer>\n<parameter=sec"):
             self.assertEqual(said(text, 4)[1:], (text, []))
+
+    def test_no_call_is_made_up_from_the_inside_of_one_that_was_cut_off(self):
+        cut = '<tool_call>\n{"name": "set_timer", "arguments": {"who": {"name": "Bob"}, "note": "He was bo'
+        self.assertEqual(calls_in(cut, TOOLS), [])
+        self.assertEqual(calls_in('Well {then}: {"name": "set_timer", "arguments": {}}', TOOLS), [("set_timer", "{}")])
 
     def test_a_stop_text_ends_the_reply_before_it(self):
         reply = Reply(False, None, ("\nUser:",))
@@ -287,6 +294,35 @@ class Qwen4ReplyTests(unittest.TestCase):
         self.assertEqual(self.said("a\nUs", 1, stops=("\nUser:",))[1], "a\nUs")
 
 
+class OutputTests(unittest.TestCase):
+    """Istos serve's reader, where it leaves what Strata's server did (test_oracle_output.py)."""
+
+    def arguments(self, schema, value):
+        parser = StreamParser(False, [{"name": "f", "parameters": {"properties": {"x": schema}}}], recover=True)
+        events = parser.feed(f"<tool_call>\n<function=f>\n<parameter=x>\n{value}\n</parameter>\n</function>\n</tool_call>")
+        streamed = json.loads("".join(e.text for e in events if e.kind == "tool_args"), parse_constant=self.fail)
+        self.assertEqual([streamed], [e.call.arguments for e in events if e.kind == "tool_call"])
+        return streamed["x"]
+
+    def test_arguments_are_json_that_every_client_reads(self):
+        self.assertEqual(self.arguments({"type": "number"}, "NaN"), "NaN")
+        self.assertEqual(self.arguments({}, "-Infinity"), "-Infinity")
+        self.assertEqual(self.arguments({"enum": ["10", "20"]}, "10"), "10")
+        self.assertEqual(self.arguments({"enum": [10, 20]}, "10"), 10)
+
+    def test_a_json_call_that_lacks_its_closing_tag(self):
+        for reason, kinds in (("stop", ["tool_call"]), ("length", ["content"])):
+            parser = StreamParser(False, [{"name": "f"}], recover=True)
+            events = parser.feed('<tool_call>\n{"name": "f", "arguments": {"a": 1}}') + parser.finish(reason)
+            self.assertEqual([e.kind for e in events], kinds)
+
+    def test_a_json_answer_may_hold_code_fences(self):
+        _, validator = structured.prepare({"type": "json_object"}, [])
+        answer = '{"code":"```py\\nprint(1)\\n```\\ndone"}'
+        for text in (answer, f"```json\n{answer}\n```", f"Here it is:\n```\n{answer}\n```"):
+            self.assertEqual(structured.validate(text, validator, "stop"), answer)
+
+
 class Served:
     """The server on a port of its own, over an engine process that speaks the protocol (fake_engine.py)."""
 
@@ -338,6 +374,14 @@ class ServedTests(unittest.TestCase):
 
     def serve(self, *passes, **more):
         return Served(self, self.meta, *passes, **more)
+
+    def test_half_a_letter_or_a_broken_call_in_the_history_does_not_end_the_chat(self):
+        server = self.serve(self.ids("Hi") + self.end)
+        status, reply = server.call("/v1/chat/completions", {"messages": [
+            {"role": "user", "content": "cut \ud83d here, whole \U0001f600"},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "a", "type": "function", "function": {"name": "f", "arguments": '{"x": '}}]},
+            {"role": "tool", "tool_call_id": "a", "content": "no"}, {"role": "user", "content": "go"}]})
+        self.assertEqual((status, reply["choices"][0]["message"]["content"]), (200, "Hi"), reply)
 
     def test_health_status_metrics_load_and_unload(self):
         server = self.serve()
@@ -397,6 +441,19 @@ class ServedTests(unittest.TestCase):
             message = server.chat(**{name: 5}, max_tokens=2000)[1]["choices"][0]["message"]
             self.assertIn("time to give my answer", message["reasoning_content"], name)
             self.assertEqual((message["content"], len(server.commands())), ("It is 4.", 2), name)
+
+    def test_a_long_thought_can_end_in_words_of_the_caller(self):
+        import threading
+        server = self.serve(self.ids("hmm " * 20), self.ids(XML_CALL) + self.end)
+        service, stop = server.service, threading.Event()
+        prep = service.prepare({"messages": [{"role": "user", "content": "q"}], "tools": TOOLS, "max_tokens": 2000}, stop)
+        prep.budget, prep.wrap_up = 5, "\n\nNext comes the tool call.\n</think>\n\n"
+        parts = [c["choices"][0] for c in service.chunks(prep, stop) if c]
+        service.drop(prep)
+        thought = "".join(p["delta"].get("reasoning_content") or "" for p in parts)
+        self.assertTrue(thought.rstrip().endswith("Next comes the tool call."), thought)
+        self.assertNotIn("time to give my answer", thought)
+        self.assertEqual(parts[-1]["finish_reason"], "tool_calls")
 
     def test_a_reply_that_stops_in_its_thought_is_closed_once(self):
         server = self.serve(self.ids("hmm") + self.end, self.ids("Four.") + self.end)

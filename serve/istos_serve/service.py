@@ -390,6 +390,175 @@ class Prepared:
     img_keys: list[str] | None = None
     model: str = ""
     extra: dict = field(default_factory=dict)
+    wrap_up: str = REASONING_WRAP_UP   # what ends a thought that reached its budget
+
+
+# ------------------------------------------------------------------------------------------------ one reply
+class _Reply:
+    """A reply while it is written. The engine writes it in one or more passes (segments): next_step() says after each
+    whether another follows, and what that one reads. Every generator here yields ("ping", None) or ("event", Event)."""
+
+    def __init__(self, svc: "Service", prep: Prepared, cancel: threading.Event):
+        self.svc, self.prep, self.cancel = svc, prep, cancel
+        self.embeddings = prep.embeddings
+        self.sampling = prep.sampling
+        self.budget = self._thinking_budget()
+        self.parser = svc._parser(prep)
+        self.detok = StreamDecoder(svc.tok)
+        self.prompt = prep.ids          # what the next pass reads
+        self.written: list[int] = []    # every token of the reply, the ones added here included
+        self.segments: list[dict] = []  # the engine's record of each pass
+        self.finish, self.stop_detail = "length", "max_tokens"
+        self.same, self.run = None, 0   # the last token, and how often it came in a row
+        self.answered = False           # an answer or a tool call has begun
+        self.thought = 0                # tokens of thinking so far
+        self.reasoning = ""             # its text, for the loop guard
+        self.next_check = LOOP_CHECK_EVERY
+        self.recover_prompt = None      # set when the loop guard asks for a pass at low effort
+        self.recovered = self.closed = self.nonfinite_retried = False   # each happens once at most
+
+    def _thinking_budget(self) -> int | None:
+        budget, max_new = self.prep.budget if self.prep.thinking else None, self.prep.max_new
+        if not budget or max_new <= 0:
+            return budget
+        reserve = min(max(ANSWER_RESERVE_MIN, max_new // 4), max_new // 2)
+        return max(1, min(budget, max_new - reserve))
+
+    def write(self):
+        max_new = self.prep.max_new
+        close, wrap = (self.svc.tok.encode(text, parse_special=True) for text in (REASONING_CLOSE, self.prep.wrap_up))
+        while True:
+            before = len(self.segments)
+            end, tokens = yield from self._pass()
+            room = max_new - len(self.written)
+            step = next_step(end, cancelled=self.cancel.is_set(), generated=len(self.written), max_new=max_new,
+                             nonfinite_retried=self.nonfinite_retried, close_wanted=self._stopped_in_thought(end),
+                             close_room=room > len(close), wrap_room=room > len(wrap))
+            if step == "retry":
+                self.nonfinite_retried = True
+                del self.segments[before:]
+            elif step == "fail":
+                raise EngineNonFinite("the model's output became non-finite twice in a row; send the request again")
+            elif step == "recover":
+                self.recovered = True
+                self.sampling = {**self.sampling,
+                                 "temperature": max(1.0, float(self.sampling.get("temperature") or 0)),
+                                 "presence_penalty": max(1.5, float(self.sampling.get("presence_penalty") or 0))}
+                self.prompt = self.recover_prompt
+            elif step == "close":
+                self.closed, self.finish = True, "length"
+                yield from self._add(close)
+                self.prompt = self.prompt + tokens + close
+            elif step == "wrap":
+                self.budget = None
+                yield from self._add(wrap)
+                self.prompt = self.prompt + tokens + wrap
+            else:
+                if step == "end_nonfinite":
+                    self.finish, self.stop_detail = "length", "non_finite"
+                return
+
+    def _add(self, tokens: list[int]):
+        """Tokens that the server writes into the reply itself."""
+        for t in tokens:
+            self.written.append(t)
+            for ev in self.parser.feed(self.detok.push(t)):
+                yield "event", ev
+
+    def _pass(self):
+        """One pass of the engine. Returns how it ended (SEGMENT_ENDS) and its tokens, without a stop token."""
+        engine = self.svc.engine
+        records = engine.done_seq
+        gen = engine.generate(self.prompt, self.prep.max_new - len(self.written), engine_keys(self.sampling), self.cancel,
+                              embeddings=self.embeddings)
+        tokens: list[int] = []
+        leaving = False
+        try:
+            end = yield from self._read(gen, tokens)
+        except EngineNonFinite:
+            end = "nonfinite"
+        except GeneratorExit:
+            leaving = True
+            raise
+        finally:
+            try:
+                gen.close()
+            except EngineDied:
+                if not leaving and not self.cancel.is_set():
+                    raise
+            # this pass's DONE record, if the engine sent one (a refusal or a lost engine sends none)
+            if engine.done_seq != records and engine.last:
+                self.segments.append(dict(engine.last))
+        return end, tokens
+
+    def _read(self, gen, tokens: list[int]):
+        """Read a pass token by token until something ends it. Returns what did."""
+        svc = self.svc
+        quiet_since = time.perf_counter()
+        for t in gen:
+            if t is None:
+                quiet_since = time.perf_counter()
+                yield "ping", None
+                continue
+            self.written.append(t)
+            if t in svc.stop_ids:
+                self.finish = "stop"
+                return "stop"
+            tokens.append(t)
+            self.run = self.run + 1 if t == self.same else 1
+            self.same = t
+            if svc.repeat_stop and self.run >= svc.repeat_stop:
+                self.stop_detail = "repeated_token"
+                return "repeat"
+            events = self.parser.feed(self.detok.push(t))
+            with svc.status_lock:
+                svc.status["generated"] = len(self.written)
+            for ev in events:
+                if svc.loop_guard and ev.kind == "reasoning":
+                    self.reasoning += ev.text or ""
+                if ev.kind in ("content", "tool_start", "tool_call"):
+                    self.answered = True
+                yield "event", ev
+            if events:
+                quiet_since = time.perf_counter()
+            elif time.perf_counter() - quiet_since >= KEEPALIVE_S:
+                quiet_since = time.perf_counter()
+                yield "ping", None
+            if self.parser.state == "reasoning":
+                end = self._loop_guard() or self._over_budget()
+                if end:
+                    return end
+        return "ended"
+
+    def _loop_guard(self) -> str | None:
+        """Every LOOP_CHECK_EVERY tokens, at a clean point: does the thinking go round in circles?"""
+        svc, parser = self.svc, self.parser
+        if (not svc.loop_guard or self.recovered or len(self.written) < self.next_check
+                or parser.buf or parser.pending or self.detok.pending()):
+            return None
+        self.next_check = len(self.written) + LOOP_CHECK_EVERY
+        if repeat_coverage(self.reasoning) < LOOP_COVERAGE:
+            return None
+        if svc.loop_guard == "stop":
+            self.stop_detail = "reasoning_loop"
+            return "loop_stop"
+        if not self.embeddings:
+            self.recover_prompt = svc._low_effort_prompt(self.prep.ids, self.written)
+        return "loop_recover" if self.recover_prompt is not None else None
+
+    def _over_budget(self) -> str | None:
+        """Has the thinking used up its budget? Said only at a clean point, so that no word is cut."""
+        if not self.budget:
+            return None
+        self.thought += 1
+        clean = not self.parser.buf and not self.detok.pending()
+        return "wrap" if self.thought >= self.budget and clean else None
+
+    def _stopped_in_thought(self, end: str) -> bool:
+        """The model ended its reply inside its thinking, without an answer: worth closing the thinking once."""
+        return (self.svc.close_retry and self.prep.thinking and self.finish == "stop" and not self.closed
+                and not self.answered and end != "wrap" and self.parser.state == "reasoning"
+                and self.parser.buf != THINK_CLOSE and not self.cancel.is_set())
 
 
 # ------------------------------------------------------------------------------------------------ service
@@ -397,9 +566,7 @@ class Service:
     def __init__(self, cfg: dict, tokenizer, engine, vision=None, model_name: str | None = None):
         self.cfg = cfg
         self.tok = tokenizer
-        tdir = Path(cfg.get("tokenizer") or ".")
-        self.template = ChatTemplate(cfg.get("chat_template") or tdir / "chat_template.jinja")
-        self.builder = PromptBuilder(tokenizer, self.template)
+        self.builder = self._prompts()
         self.engine = engine
         self.vision = vision
         self.model = model_name or cfg.get("model_name") or "istos"
@@ -420,6 +587,12 @@ class Service:
         self.history = collections.deque(maxlen=200)
         self.totals = {"requests": 0, "prompt_tokens": 0, "output_tokens": 0, "reused": 0}
         self.last_request_at = None
+
+    def _prompts(self) -> PromptBuilder:
+        """What makes the token ids of a request. The general engine has its own."""
+        path = self.cfg.get("chat_template") or Path(self.cfg.get("tokenizer") or ".") / "chat_template.jinja"
+        self.template = ChatTemplate(path)   # the desktop app reads it
+        return PromptBuilder(self.tok, self.template)
 
     # ---------------------------------------------------------------- lifecycle
     def loaded(self) -> bool:
@@ -674,156 +847,25 @@ class Service:
             finally:
                 self.turn.release()
 
+    def _parser(self, prep: Prepared):
+        """What splits the text of a reply into thinking, answer and tool calls."""
+        return StreamParser(thinking=prep.thinking, tools=prep.tools, stream_tools=True, recover=self.recover_calls)
+
     def _generate(self, prep: Prepared, cancel: threading.Event):
-        tok, ids, max_new = self.tok, prep.ids, prep.max_new
-        sampling = prep.sampling
-        budget = prep.budget if prep.thinking else None
-        if budget and max_new > 0:
-            reserve = min(max(ANSWER_RESERVE_MIN, max_new // 4), max_new // 2)
-            if budget > max_new - reserve:
-                budget = max(1, max_new - reserve)
-        parser = StreamParser(thinking=prep.thinking, tools=prep.tools, stream_tools=True, recover=self.recover_calls)
-        detok = StreamDecoder(tok)
-        n, finish = 0, "length"
-        run_tok, run_len, repeated = None, 0, False
-        nonfinite_end, nf_retried = False, False
-        answered, close_retried = False, False
-        recoveries, reasoning_text, coverage, looped = 0, "", 0.0, False
-        next_check = LOOP_CHECK_EVERY
-        raw_ids: list[int] = []
-        segments: list[dict] = []
-        prompt, thought = ids, 0
-        emb = prep.embeddings
-        keys = engine_keys(sampling)
-        close_extra = tok.encode(REASONING_CLOSE, parse_special=True)
-        wrap_extra = tok.encode(REASONING_WRAP_UP, parse_special=True)
-        while True:
-            before = len(segments)
-            records_before = self.engine.done_seq
-            gen = self.engine.generate(prompt, max_new - n, keys, cancel, embeddings=emb)
-            seg: list[int] = []
-            end = "ended"   # how this segment ends (SEGMENT_ENDS)
-            recover_prompt = None
-            leaving = False
-            try:
-                quiet_since = time.perf_counter()
-                for t in gen:
-                    if t is None:
-                        quiet_since = time.perf_counter()
-                        yield "ping", None
-                        continue
-                    n += 1
-                    if t in self.stop_ids:
-                        finish, end = "stop", "stop"
-                        raw_ids.append(t)
-                        break
-                    raw_ids.append(t)
-                    seg.append(t)
-                    run_len = run_len + 1 if t == run_tok else 1
-                    run_tok = t
-                    if self.repeat_stop and run_len >= self.repeat_stop:
-                        repeated, end = True, "repeat"
-                        break
-                    evs = parser.feed(detok.push(t))
-                    with self.status_lock:
-                        self.status["generated"] = n
-                    for ev in evs:
-                        if self.loop_guard and ev.kind == "reasoning":
-                            reasoning_text += ev.text or ""
-                        if ev.kind in ("content", "tool_start", "tool_call"):
-                            answered = True
-                        yield "event", ev
-                    if evs:
-                        quiet_since = time.perf_counter()
-                    elif time.perf_counter() - quiet_since >= KEEPALIVE_S:
-                        quiet_since = time.perf_counter()
-                        yield "ping", None
-                    if (self.loop_guard and not recoveries and parser.state == "reasoning" and n >= next_check
-                            and not parser.buf and not parser.pending and not detok.pending()):
-                        next_check = n + LOOP_CHECK_EVERY
-                        coverage = repeat_coverage(reasoning_text)
-                        if coverage >= LOOP_COVERAGE:
-                            if self.loop_guard == "stop":
-                                looped, end = True, "loop_stop"
-                                break
-                            if not emb:
-                                recover_prompt = self._low_effort_prompt(ids, raw_ids)
-                                if recover_prompt is not None:
-                                    end = "loop_recover"
-                                    break
-                    if budget and parser.state == "reasoning":
-                        thought += 1
-                        if thought >= budget and not parser.buf and not detok.pending():
-                            end = "wrap"
-                            break
-            except EngineNonFinite:
-                end = "nonfinite"
-            except GeneratorExit:
-                leaving = True
-                raise
-            finally:
-                try:
-                    gen.close()
-                except EngineDied:
-                    if not leaving and not cancel.is_set():
-                        raise
-                # this segment's DONE record, if the engine sent one (a refusal or a lost engine sends none)
-                if self.engine.done_seq != records_before and self.engine.last:
-                    segments.append(dict(self.engine.last))
-            close_wanted = (self.close_retry and prep.thinking and finish == "stop" and not close_retried
-                            and not answered and end != "wrap" and parser.state == "reasoning"
-                            and parser.buf != THINK_CLOSE and not cancel.is_set())
-            step = next_step(end, cancelled=cancel.is_set(), generated=n, max_new=max_new,
-                             nonfinite_retried=nf_retried, close_wanted=close_wanted,
-                             close_room=max_new - n - len(close_extra) >= 1,
-                             wrap_room=max_new - n - len(wrap_extra) >= 1)
-            if step == "retry":
-                nf_retried = True
-                del segments[before:]
-                continue
-            if step == "fail":
-                raise EngineNonFinite("the model's output became non-finite twice in a row; send the request again")
-            if step == "end_nonfinite":
-                finish, nonfinite_end = "length", True
-                break
-            if step == "recover":
-                recoveries += 1
-                want = (max(1.0, float(sampling.get("temperature") or 0)),
-                        max(1.5, float(sampling.get("presence_penalty") or 0)))
-                sampling = {**sampling, "temperature": want[0], "presence_penalty": want[1]}
-                keys = engine_keys(sampling)
-                prompt = recover_prompt
-                continue
-            if step in ("close", "wrap"):
-                extra = close_extra if step == "close" else wrap_extra
-                if step == "close":
-                    close_retried = True
-                else:
-                    budget = None
-                for t in extra:
-                    n += 1
-                    raw_ids.append(t)
-                    for ev in parser.feed(detok.push(t)):
-                        yield "event", ev
-                prompt = prompt + seg + extra
-                if step == "close":
-                    finish = "length"
-                continue
-            break
-        if cancel.is_set():
-            finish = "cancel"
-        for ev in parser.finish(finish):
+        reply = _Reply(self, prep, cancel)
+        yield from reply.write()
+        finish = "cancel" if cancel.is_set() else reply.finish
+        for ev in reply.parser.finish(finish):
             yield "event", ev
-        last = merge_segments(segments)
-        seen = len(ids)
+        last, n = merge_segments(reply.segments), len(reply.written)
+        seen = len(prep.ids)
         if last.get("prompt_read") is not None and last.get("finish") == "cancel":
-            seen = min(len(ids), int(last.get("reused") or 0) + int(last["prompt_read"]))
-        timings = timings_of(seen, n, last) if segments else None
+            seen = min(seen, int(last.get("reused") or 0) + int(last["prompt_read"]))
+        timings = timings_of(seen, n, last) if reply.segments else None
         done = {"finish": finish, "completion_tokens": n, "reused": (timings or {}).get("cache_n", 0),
                 "timings": timings}
         if finish == "length":
-            done["stop_detail"] = ("repeated_token" if repeated else "reasoning_loop" if looped else
-                                   "non_finite" if nonfinite_end else "max_tokens")
+            done["stop_detail"] = reply.stop_detail
         with self.status_lock:
             self.totals["requests"] += 1
             self.totals["prompt_tokens"] += seen
@@ -831,7 +873,7 @@ class Service:
             self.totals["reused"] += int(last.get("reused") or 0)
             self.history.append(request_record(time.time(), self.status.get("started"), finish, seen, n, last,
                                                timings))
-        LOG.info("request done: finish=%s prompt=%d output=%d reused=%s", finish, len(ids), n, last.get("reused"))
+        LOG.info("request done: finish=%s prompt=%d output=%d reused=%s", finish, len(prep.ids), n, last.get("reused"))
         yield "done", done
 
     def _low_effort_prompt(self, ids: list[int], generated: list[int]):

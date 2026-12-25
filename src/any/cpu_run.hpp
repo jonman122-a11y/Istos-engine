@@ -11,6 +11,7 @@
 //    and the card in a split run, find what they expect.
 //  - A matrix of the model is not in its buffer: `w[i]` says where the file holds it (Weights).
 #pragma once
+#include "half.hpp"
 #include <array>
 #include <atomic>
 #include <condition_variable>
@@ -128,34 +129,6 @@ using Op = void (*)(const Run&);
 // name: the program's name without a weight format, as "norm" or "step" (of "step_Q4_K").
 using Table = std::unordered_map<std::string, Op>;
 
-// Half precision, as the card stores it. to_half rounds to the nearest, ties to even, as GLSL's packHalf2x16 does on the cards
-// this was checked on; from_half is exact.
-inline float from_half(uint16_t h) {
-    const uint32_t s = uint32_t(h >> 15) << 31, e = (h >> 10) & 31, m = h & 1023;
-    uint32_t bits;
-    if (e == 0) {
-        if (!m) bits = s;
-        else { int shift = 0; uint32_t mm = m; while (!(mm & 1024)) { mm <<= 1; ++shift; } bits = s | uint32_t(113 - shift) << 23 | (mm & 1023) << 13; }
-    } else if (e == 31) bits = s | 0x7f800000u | m << 13;
-    else bits = s | (e + 112) << 23 | m << 13;
-    float f; std::memcpy(&f, &bits, 4); return f;
-}
-inline uint16_t to_half(float f) {
-    uint32_t x; std::memcpy(&x, &f, 4);
-    const uint32_t s = (x >> 16) & 0x8000u, mag = x & 0x7fffffffu;
-    if (mag >= 0x7f800000u) return uint16_t(s | 0x7c00u | (mag > 0x7f800000u ? 0x200u : 0u));
-    if (mag >= 0x477ff000u) return uint16_t(s | 0x7c00u);          // rounds to infinity
-    if (mag < 0x33000001u) return uint16_t(s);                      // rounds to zero
-    const int e = int(mag >> 23) - 127;
-    uint32_t m = (mag & 0x7fffffu) | 0x800000u;
-    if (e < -14) {                                                   // subnormal
-        const int shift = -e - 1;                                    // 14..24
-        const uint32_t kept = m >> shift, rest = m & ((1u << shift) - 1), halfway = 1u << (shift - 1);
-        return uint16_t(s | (kept + ((rest > halfway) || (rest == halfway && (kept & 1)))));
-    }
-    const uint32_t kept = m >> 13, rest = m & 0x1fffu;
-    const uint32_t h = (uint32_t(e + 15) << 10) + (kept & 0x3ffu) + ((rest > 0x1000u) || (rest == 0x1000u && (kept & 1)));
-    return uint16_t(s | h);
-}
+inline float from_half(uint16_t h) { return half(h); }   // half.hpp
 
 }  // namespace any::cpu

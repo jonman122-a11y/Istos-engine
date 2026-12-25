@@ -11,6 +11,9 @@
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_clustered : require
 #extension GL_EXT_control_flow_attributes : require
+#ifdef TREE
+#extension GL_KHR_shader_subgroup_shuffle : require
+#endif
 #extension GL_EXT_shader_16bit_storage : require
 #ifdef INT_IN
 #extension GL_EXT_integer_dot_product : require
@@ -154,6 +157,36 @@ float product(uint t, CODES, vec2 s, vec2 m) {   // of input t and a group of 32
     return product_of(a[t], c, s, m, plain[t]);
 #endif
 }
+#ifdef TREE
+// Not for the gated programs, whose bits it changed.
+// The sums of N values over the `wide` lanes of a row, N at most `wide`. One after another they take N log2(wide) exchanges. Here two
+// neighbours split the values between them at each step and add only their own, so the N values take N - 1 exchanges until each lane holds one,
+// then one a step. The pairs are the same, neighbours first, and so are the bits. Three words: every lane is left with KEEP values, one a word,
+// in the first places of v.
+#define N (ROWS * TT)
+#if TT == 3
+#define KEEP 3
+#else
+#define KEEP 1
+#endif
+uint held_by(uint lane) { uint i = 0; [[unroll]] for (uint n = N / 2, d = 0; n >= KEEP; n /= 2, ++d) i += ((lane >> d) & 1u) * n; return i; }   // the first value a lane holds. KEEP 1: its own inverse
+void split_add(inout SUM v[N], uint wide) {
+    uint lane = gl_SubgroupInvocationID, d = 0;
+    [[unroll]] for (uint n = N / 2; n >= KEEP; n /= 2) {
+        bool upper = ((lane >> d) & 1u) != 0;
+        [[unroll]] for (uint k = 0; k < n; ++k) {
+            precise SUM sum = (upper ? v[k + n] : v[k]) + subgroupShuffleXor(upper ? v[k] : v[k + n], 1u << d);
+            v[k] = sum;
+        }
+        ++d;
+    }
+    [[unroll]] for (uint k = 0; k < KEEP; ++k) {
+        precise SUM all = v[k];
+        [[unroll]] for (uint e = 0; e < 7; ++e) if (e >= d && (1u << e) < wide) all += subgroupShuffleXor(all, 1u << e);
+        v[k] = all;
+    }
+}
+#endif
 void main() {
     uint S = gl_SubgroupSize, t0 = gl_WorkGroupID.x * TT, whole = p.n0 >> 5;   // groups of a row
 #if defined(SPLIT) && !defined(BLEND)
@@ -229,6 +262,22 @@ void main() {
 #endif
         }
     }
+#ifdef TREE
+    split_add(acc, wide);
+    uint lane = gl_SubgroupInvocationID % wide, held = held_by(lane);
+    if (span == 1) {
+        if (mine && lane < N / KEEP) [[unroll]] for (uint k = 0; k < KEEP; ++k) put(row0 + held / TT, t0 + held % TT + k, acc[k]);
+        return;
+    }
+    if (lane < N / KEEP) [[unroll]] for (uint k = 0; k < KEEP; ++k) part[gl_SubgroupID][held + k] = acc[k];
+    barrier();
+    uint i = gl_SubgroupInvocationID;
+    if (!mine || piece != 0 || i >= N) return;
+    SUM sum = SUM(0);
+    for (uint k = 0; k < span; ++k) sum += part[gl_SubgroupID + k][i];
+    put(row0 + i / TT, t0 + i % TT, sum);
+}
+#else
     [[unroll]] for (uint i = 0; i < ROWS * TT; ++i) acc[i] = add(acc[i], wide);
 #ifdef GATE   // the streams of an answer meet in the first lanes
     if (span > 1) {
@@ -256,3 +305,4 @@ void main() {
     put(row0 + i / TT, t0 + i % TT, sum);
 #endif
 }
+#endif

@@ -158,6 +158,7 @@ class EngineProcess:
                                     stdout=subprocess.PIPE, stderr=self._log_file or subprocess.DEVNULL,
                                     text=True, encoding="utf-8", errors="replace", bufsize=1)
         except OSError as e:
+            self._close_log()
             raise EngineDied(f"the engine could not be started: {e}") from None
         winjob.contain(proc)
         self.proc = proc
@@ -285,6 +286,9 @@ class EngineProcess:
                 pipe.close()
             except (OSError, ValueError, AttributeError):
                 pass
+        self._close_log()
+
+    def _close_log(self) -> None:
         if self._log_file is not None:
             try:
                 self._log_file.close()
