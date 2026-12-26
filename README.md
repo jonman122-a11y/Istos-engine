@@ -33,9 +33,9 @@ Measured in separate development runs on **one 24 GB RTX 3090**, a Ryzen 7 9800X
 
 ## Get started
 
-**[Download Istos Desktop 3.6 for Windows x64](https://github.com/jonman122-a11y/Istos-engine/releases/download/v0.1.0-preview.3.6/Istos-Desktop-0.1.0-preview.3.6-windows-x64.zip)** · [Release notes and checksum](https://github.com/jonman122-a11y/Istos-engine/releases/tag/v0.1.0-preview.3.6)
+**[Download Istos Desktop 3.7 for Windows x64](https://github.com/jonman122-a11y/Istos-engine/releases/download/v0.1.0-preview.3.7/Istos-Desktop-0.1.0-preview.3.7-windows-x64.zip)** · [Release notes and checksum](https://github.com/jonman122-a11y/Istos-engine/releases/tag/v0.1.0-preview.3.7)
 
-Extract the entire ZIP into a new folder, open **Istos.exe** and run **System tests → Run quick checks**. This unsigned Windows x64 preview needs an AVX2 CPU and [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/). Istos opens in its own window. Test sharing starts off.
+Extract the entire ZIP into a new folder, open **Istos.exe** and run **System tests → Run quick checks**. This unsigned Windows x64 preview needs an AVX2 CPU and [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/). Istos opens in its own window. Test sharing starts off. From 3.7 on, Istos looks for newer versions on GitHub and offers **Restart to update**. You can turn that off.
 
 **Already have a GGUF?** Open **Model finder → Browse**, choose a trusted single-file model and click **Add**. This saves a local shortcut. You can also search Hugging Face from Model finder. Review the publisher and license before downloading. Fit and speed ranges are estimates. Istos tries its own [general Vulkan engine](src/any/README.md) and the CPU on your PC and keeps the faster one that works.
 

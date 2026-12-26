@@ -2,6 +2,16 @@
 
 This update expands Qwen4 decoding and adds a standalone vision encoder, CPU model inspection tools and recovery tests. It includes source and synthetic fixtures. Bring your own compatible checkpoints, tokenizer, packs and profiles.
 
+## Windows Desktop Preview 3.7
+
+[Download the Windows ZIP and checksum](https://github.com/jonman122-a11y/Istos-engine/releases/tag/v0.1.0-preview.3.7). Extract the entire ZIP into a new folder and open **Istos.exe**. Models and settings from 3.6 stay where they are. The engine programs are the same as in 3.6.
+
+- **Restart to update.** Istos looks for newer versions on GitHub twice a day, checks the download and offers a button. It can be turned off. Preview 3.6 and older cannot do this.
+- **Faster Qwen4 on small NVIDIA cards.** An RTX 3070 with 8 GB went from 65 to about 86 tokens/s with the new starting settings. Its chat window grows from 4,096 to 32,768 tokens.
+- **Find the best settings for this PC** times a few setups on cards that hold only a part of IQ3_XXS. It was tried on an RTX 3090 with most of its memory filled, not on a real small card.
+- **A load that does not fit** tries again with less on the card.
+- **Repairs.** Replies are laid out instead of showing Markdown signs, expired Windows certificates no longer block web search, and test sharing stays on once you turn it on.
+
 ## Windows Desktop Preview 3.6
 
 [Download the Windows ZIP and checksum](https://github.com/jonman122-a11y/Istos-engine/releases/tag/v0.1.0-preview.3.6). Extract the entire ZIP into a new folder and open **Istos.exe**. Models and settings from 3.5 stay where they are.
