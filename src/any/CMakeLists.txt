@@ -14,7 +14,7 @@ if(NOT Vulkan_GLSLC_EXECUTABLE)
 endif()
 add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/programs.hpp"
     COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/embed.py" "${Vulkan_GLSLC_EXECUTABLE}" "${CMAKE_CURRENT_BINARY_DIR}/programs.hpp"
-    DEPENDS embed.py mulfew.comp weights.glsl short.glsl grids.h context.glsl attend.comp mul.comp mulstep.comp mulmany.comp mulcoop.comp ops.comp recur.comp draft.comp nearest.comp VERBATIM)
+    DEPENDS embed.py mulfew.comp weights.glsl short.glsl grids.h context.glsl attend.comp mul.comp mulstep.comp mulmany.comp mulcoop.comp listcoop.comp ops.comp recur.comp draft.comp nearest.comp guess.comp VERBATIM)
 # The processor's kernels: the plain reference, and two files for instructions this computer may lack, which share no
 # inline code with the rest and are chosen when the program runs.
 set(cpu_kernels cpu_scalar.cpp cpu_avx2.cpp cpu_avx512.cpp)
@@ -32,6 +32,10 @@ target_include_directories(istos-any PRIVATE "${CMAKE_CURRENT_BINARY_DIR}" "${CM
 target_compile_features(istos-any PRIVATE cxx_std_20)
 target_compile_definitions(istos-any PRIVATE NOMINMAX _CRT_SECURE_NO_WARNINGS)
 target_link_libraries(istos-any PRIVATE Vulkan::Vulkan)
+if(MSVC)   # with --cpu it starts on a PC without the Vulkan loader too: the loader is opened at its first use
+    target_link_libraries(istos-any PRIVATE delayimp)
+    target_link_options(istos-any PRIVATE "/DELAYLOAD:vulkan-1.dll")
+endif()
 install(TARGETS istos-any RUNTIME DESTINATION bin)
 
 # The drafter's check on a real card: draft.hpp against plain decoding (src/any/DRAFT.md).

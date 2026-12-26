@@ -1,18 +1,22 @@
 #pragma once
 
 #include <vulkan/vulkan.h>
+#include "card_in_use.hpp"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <chrono>
+#include <functional>
 #include <limits>
 #include <map>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -30,6 +34,8 @@ struct SoftDevice {
     virtual void read(int handle, void* out, size_t n) = 0;
     virtual void read_at(int handle, size_t offset, void* out, size_t n) = 0;
     virtual void duplicate(int from, int to) = 0;
+    virtual void copy(int from, size_t from_at, int to, size_t to_at, size_t bytes) = 0;
+    virtual void give_back(int handle) = 0;
     virtual void clear(const std::vector<int>& handles) = 0;
     virtual int pipeline(const std::vector<uint32_t>& code) = 0;
     virtual void run(int program, const std::array<int, 6>& buffers, const std::array<uint32_t, 16>& push, uint32_t gx, uint32_t gy, uint32_t gz) = 0;
@@ -128,6 +134,35 @@ public:
         transfer(handle, nullptr, data, n, true);
     }
 
+    // A model's weights on their way to the card: `rows` rows of row_bytes, which `make` writes from row `first` on, `count` of them,
+    // to where the card fetches them. make is called later, by several threads at once, so what it reads must stay until loaded(). Three
+    // pieces take turns: one is made while the others are copied. Rows asked for one after another share a piece.
+    // Before anything uses these buffers: loaded().
+    using Make = std::function<void(void* to, size_t first, size_t count)>;
+    void load(int handle, size_t row_bytes, size_t rows, Make make) {
+        require_idle();
+        const auto& target = buffers_.at(size_t(handle));
+        if (!row_bytes || row_bytes > load_bytes || rows > target.size / row_bytes) throw std::invalid_argument("Weights that do not fit their Vulkan buffer");
+        const auto shared = std::make_shared<Make>(std::move(make));
+        for (size_t first = 0; first < rows;) {
+            auto& l = loads_[load_at_];
+            open_load(l);
+            const size_t some = (std::min)((load_bytes - l.used) / row_bytes, rows - first);
+            if (!some) { send_load(); continue; }
+            l.copies.push_back({target.handle, {l.used, target.offset + first * row_bytes, some * row_bytes}});
+            const size_t unit = (std::max)(size_t(1), (size_t(1) << 20) / row_bytes);   // about a megabyte for a thread at a time
+            for (size_t i = 0; i < some; i += unit) l.work.push_back({shared, l.used + i * row_bytes, first + i, (std::min)(unit, some - i)});
+            l.used += (some * row_bytes + 63) & ~size_t(63);
+            first += some;
+        }
+    }
+    void loaded() {   // all of it is on the card, and the memory it went through is given back
+        if (soft) return;
+        if (loads_[load_at_].used) send_load();
+        for (auto& l : loads_) wait_load(l);
+        close_loads();
+    }
+
     void read(int handle, void* out, size_t n) {
         if (soft) return soft->read(handle, out, n);
         transfer(handle, out, nullptr, n, false);
@@ -148,6 +183,38 @@ public:
         barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, users,
                 VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
         finish();
+    }
+
+    // Bytes from buffer to buffer, all in one submission. No stretch may write what another reads or writes.
+    struct Stretch { int from; size_t from_at; int to; size_t to_at, bytes; };
+    void copy(const std::vector<Stretch>& all) {
+        if (soft) { for (const auto& s : all) soft->copy(s.from, s.from_at, s.to, s.to_at, s.bytes); return; }
+        for (const auto& s : all) {
+            const auto &a = buffers_.at(size_t(s.from)), &b = buffers_.at(size_t(s.to));
+            if (!s.bytes || s.from_at + s.bytes > a.size || s.to_at + s.bytes > b.size) throw std::invalid_argument("A stretch lies outside its buffer");
+        }
+        if (all.empty()) return;
+        begin();
+        constexpr auto users = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+        barrier(users, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+        for (const auto& s : all) {
+            const auto &a = buffers_[size_t(s.from)], &b = buffers_[size_t(s.to)];
+            const VkBufferCopy one{a.offset + s.from_at, b.offset + s.to_at, s.bytes};
+            vkCmdCopyBuffer(command_, a.handle, b.handle, 1, &one);
+        }
+        barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, users,
+                VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+        finish();
+    }
+    // The memory of a buffer that no recorded command and no part uses. Its handle is not used again.
+    void give_back(int handle) {
+        if (soft) return soft->give_back(handle);
+        require_idle();
+        auto& b = buffers_.at(size_t(handle));
+        if (b.shared) throw std::invalid_argument("A part has no memory of its own");
+        destroy_buffer(b);
+        b = {};
     }
 
     // most: tuples kept for good. Beyond them a set is made for every dispatch, and nothing can be recorded ahead.
@@ -737,6 +804,21 @@ private:
         int whole = -1;
         bool shared = false;   // a part of another buffer
     };
+    static constexpr size_t load_bytes = 64 * 1024 * 1024;
+    struct Work { std::shared_ptr<Make> make; size_t at, first, count; };
+    struct Load {
+        Buffer memory;
+        void* mapped = nullptr;
+        VkCommandPool pool = VK_NULL_HANDLE;
+        VkCommandBuffer commands = VK_NULL_HANDLE;
+        VkFence fence = VK_NULL_HANDLE;
+        bool flying = false;
+        size_t used = 0;
+        std::vector<std::pair<VkBuffer, VkBufferCopy>> copies;
+        std::vector<Work> work;
+    };
+    std::array<Load, 3> loads_;
+    size_t load_at_ = 0;
 
     VkInstance instance_ = VK_NULL_HANDLE;
     VkPhysicalDevice physical_ = VK_NULL_HANDLE;
@@ -1081,6 +1163,15 @@ private:
         const auto ceiling = budget.heapBudget[local_heap_];
         const auto usage = budget.heapUsage[local_heap_];
         free_bytes = ceiling > usage ? ceiling - usage : 0;
+        // On Windows the budget leaves out what other programs hold on the card. A model placed by it would spill into system memory.
+        auto id = info<VkPhysicalDeviceIDProperties>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES);
+        auto device = info<VkPhysicalDeviceProperties2>(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2);
+        device.pNext = &id;
+        vkGetPhysicalDeviceProperties2(physical_, &device);
+        if (id.deviceLUIDValid && device.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) {
+            const uint64_t used = card_in_use(id.deviceLUID);
+            if (used) free_bytes = std::min<uint64_t>(free_bytes, largest > used ? largest - used : 0);
+        }
     }
 
     uint32_t memory_type(uint32_t choices, bool host) const {
@@ -1149,6 +1240,78 @@ private:
             staging_ = {};
             throw;
         }
+    }
+
+    void open_load(Load& l) {
+        if (l.mapped) return;
+        require_allocation_capacity();
+        create_buffer(l.memory, load_bytes, transfer_usage, true);
+        auto pool = info<VkCommandPoolCreateInfo>(VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO);
+        pool.queueFamilyIndex = family_;
+        create_owned(vkCreateCommandPool, device_, pool, l.pool, "vkCreateCommandPool");
+        auto allocate = info<VkCommandBufferAllocateInfo>(VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO);
+        allocate.commandPool = l.pool;
+        allocate.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        allocate.commandBufferCount = 1;
+        check(vkAllocateCommandBuffers(device_, &allocate, &l.commands), "vkAllocateCommandBuffers");
+        const auto fence = info<VkFenceCreateInfo>(VK_STRUCTURE_TYPE_FENCE_CREATE_INFO);
+        create_owned(vkCreateFence, device_, fence, l.fence, "vkCreateFence");
+        check(vkMapMemory(device_, l.memory.memory, 0, VK_WHOLE_SIZE, 0, &l.mapped), "vkMapMemory");
+    }
+    void wait_load(Load& l) {
+        if (!l.flying) return;
+        check(vkWaitForFences(device_, 1, &l.fence, VK_TRUE, (std::numeric_limits<uint64_t>::max)()), "vkWaitForFences");
+        l.flying = false;
+        check(vkResetFences(device_, 1, &l.fence), "vkResetFences");
+        check(vkResetCommandPool(device_, l.pool, 0), "vkResetCommandPool");
+    }
+    void send_load() {   // makes what the piece at hand is to hold, sends it off, and turns to the next, which may have to arrive first
+        auto& l = loads_[load_at_];
+        std::atomic<size_t> next{0};
+        const auto make = [&] {
+            for (size_t i; (i = next++) < l.work.size();) { const auto& w = l.work[i]; (*w.make)(static_cast<unsigned char*>(l.mapped) + w.at, w.first, w.count); }
+        };
+        std::vector<std::thread> others;
+        const size_t threads = (std::min)({size_t(8), size_t((std::max)(2u, std::thread::hardware_concurrency()) / 2), l.work.size()});
+        for (size_t i = 1; i < threads; ++i) others.emplace_back(make);
+        make();
+        for (auto& one : others) one.join();
+        if (!(l.memory.flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) {
+            auto range = info<VkMappedMemoryRange>(VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE);
+            range.memory = l.memory.memory;
+            range.size = VK_WHOLE_SIZE;
+            check(vkFlushMappedMemoryRanges(device_, 1, &range), "vkFlushMappedMemoryRanges");
+        }
+        auto begin = info<VkCommandBufferBeginInfo>(VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO);
+        begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        check(vkBeginCommandBuffer(l.commands, &begin), "vkBeginCommandBuffer");
+        for (const auto& [to, copy] : l.copies) vkCmdCopyBuffer(l.commands, l.memory.handle, to, 1, &copy);
+        auto seen = info<VkMemoryBarrier>(VK_STRUCTURE_TYPE_MEMORY_BARRIER);
+        seen.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        seen.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        vkCmdPipelineBarrier(l.commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &seen, 0, nullptr, 0, nullptr);
+        check(vkEndCommandBuffer(l.commands), "vkEndCommandBuffer");
+        auto submit = info<VkSubmitInfo>(VK_STRUCTURE_TYPE_SUBMIT_INFO);
+        submit.commandBufferCount = 1;
+        submit.pCommandBuffers = &l.commands;
+        try { check(vkQueueSubmit(queue_, 1, &submit, l.fence), "vkQueueSubmit"); } catch (...) { broken_ = true; throw; }
+        l.flying = true;
+        l.used = 0;
+        l.copies.clear();
+        l.work.clear();
+        load_at_ = (load_at_ + 1) % loads_.size();
+        wait_load(loads_[load_at_]);
+    }
+    void close_loads() noexcept {
+        for (auto& l : loads_) {
+            if (l.flying) (void)vkWaitForFences(device_, 1, &l.fence, VK_TRUE, (std::numeric_limits<uint64_t>::max)());
+            if (l.fence) vkDestroyFence(device_, l.fence, nullptr);
+            if (l.pool) vkDestroyCommandPool(device_, l.pool, nullptr);
+            if (l.mapped) vkUnmapMemory(device_, l.memory.memory);
+            destroy_buffer(l.memory);
+            l = {};
+        }
+        load_at_ = 0;
     }
 
     void transfer(int handle, void* out, const void* data, size_t bytes, bool upload) {
@@ -1346,6 +1509,7 @@ private:
         if (device_) {
             if (broken_) (void)vkDeviceWaitIdle(device_);
             if (flying_ >= 0) (void)vkDeviceWaitIdle(device_);
+            close_loads();
             if (command_pool_) vkDestroyCommandPool(device_, command_pool_, nullptr);
             for (const auto& r : recordings_) if (r.pool) vkDestroyCommandPool(device_, r.pool, nullptr);
             if (kept_pool_) vkDestroyCommandPool(device_, kept_pool_, nullptr);

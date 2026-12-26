@@ -13,7 +13,7 @@
 //
 // The four differ only in which slot a word takes and which words are left out. A row's product is made in one of five
 // ways, by what the matrix was packed into at load (cpu_pack.hpp, cpu_kernels.hpp) and by how many words read its slot:
-//   strips           Kernels::sums, four rows a strip, one word a call.
+//   strips           Kernels::sums, four rows a strip, one word a call. The same from the file's rows where the experts do not fit packed.
 //   codes, 1 to 15   Kernels::rows, up to 8 words a call: the matrix is read once for a window of 2 to 8 words.
 //   codes, 16 or more  Kernels::floats of a row once, then Kernels::dot with every word's input.
 //   floats           Kernels::dot of the row with each input.
@@ -40,7 +40,7 @@
 // A read or a write that would leave its buffer or the matrix throws, with the program's name, before anything is written.
 #pragma once
 #include "cpu_kernels.hpp"
-#include "cpu_pack.hpp"
+#include "cpu_kept.hpp"
 #include "cpu_run.hpp"
 #include "gguf.hpp"
 #include <algorithm>
@@ -137,9 +137,9 @@ inline const Packed* packed_of(const Weights& w, const Sizes& p) {
 // Strips: a task is a word and some strips of its slot, about a million weights (an expert of the target model), or
 // several words where a matrix is smaller. A strip's four answers are written straight to their place. A slot that does
 // not begin or end on a strip (none does in a model: pack() refuses such experts) takes its rows from a strip made apart.
-inline void strip_products(const Job& j, const Strips& m) {
+inline void strip_products(const Job& j, const Strips& all, const Kept* kept = nullptr) {
     const Kernels& k = kernels();
-    const auto from_strip = [&](uint32_t s) {
+    const auto from_strip = [&](const Strips& m, uint32_t s) {
         Strips part = m;
         part.codes += size_t(s) * m.lines * 64;
         part.scales += size_t(s) * m.lines * 4;
@@ -149,11 +149,12 @@ inline void strip_products(const Job& j, const Strips& m) {
     };
     spread(j, j.chosen.size(), double(j.p.n0), 1048576.0, 4, 4, [&](size_t i, uint32_t from, uint32_t to) {
         const Chosen c = j.chosen[i];
-        const uint64_t base = c.first * j.slot_rows;
+        const Strips m = kept ? kept->strips(size_t(c.first)) : all;
+        const uint64_t base = kept ? 0 : c.first * j.slot_rows;
         const float* in = j.in(c.second);
         float* out = j.out(c.second);
         for (uint64_t a = base + from, b = base + to; a < b;) {
-            const Strips part = from_strip(uint32_t(a / 4));
+            const Strips part = from_strip(m, uint32_t(a / 4));
             if (a % 4 == 0 && a + 4 <= b) {
                 const uint32_t n = uint32_t((b - a) / 4);
                 k.sums(part, in, out + (a - base), 0, n);
@@ -163,6 +164,31 @@ inline void strip_products(const Job& j, const Strips& m) {
                 k.sums(part, in, four, 0, 1);
                 for (uint64_t e = a % 4; e < 4 && a < b; ++e, ++a) out[a - base] = four[e];
             }
+        }
+    });
+}
+
+// Strips made from the file's rows as they are needed, a few at a time in the first cache, each for all the words of its slot: no
+// second copy of the experts lies in memory. The kernel is that of packed strips, so the answers are the same bits.
+inline void file_products(const Job& j, const Kept& kept) {
+    const Kernels& k = kernels();
+    const Grids& tables = packing::grids();
+    const Weights& w = *j.r.w[0];
+    const uint32_t lines = kept.one.lines, most = (std::max)(1u, 256u / lines);   // strips at a time: 17 KiB
+    spread(j, j.slots(), double(j.p.n0) * double(j.chosen.size()) / double(j.slots()), 262144.0, 4, 4, [&](size_t run, uint32_t from, uint32_t to) {
+        struct alignas(64) Line { uint8_t byte[64]; };
+        thread_local std::vector<Line> codes;
+        thread_local std::vector<uint8_t> scales;
+        thread_local std::vector<uint16_t> d;
+        if (codes.size() < size_t(most) * lines) { codes.resize(size_t(most) * lines); scales.resize(size_t(most) * lines * 4); d.resize(size_t(most) * lines / 2); }
+        const uint64_t base = j.chosen[j.runs[run]].first * j.slot_rows;
+        for (uint32_t a = from; a < to;) {
+            const uint32_t n = (std::min)(most, (to - a + 3) / 4);
+            for (uint32_t s = 0; s < n; ++s)
+                packing::strip_of(w, tables, k, kept.q, kept.block_bytes, lines, base + a + 4 * s, codes[size_t(s) * lines].byte, scales.data() + size_t(s) * lines * 4, d.data() + size_t(s) * lines / 2);
+            const Strips made{codes[0].byte, scales.data(), d.data(), packing::values(kept.q), lines, n};
+            for (size_t i = j.runs[run]; i < j.runs[run + 1]; ++i) k.sums(made, j.in(j.chosen[i].second), j.out(j.chosen[i].second) + a, 0, n);
+            a += 4 * n;
         }
     });
 }
@@ -271,6 +297,17 @@ inline void multiply(const Run& r, const Sizes& p, std::vector<Chosen>& chosen, 
         if (packed->kind == Packed::Kind::strips) strip_products(job, packed->strips);
         else if (packed->kind == Packed::Kind::codes) code_products(job, packed->codes);
         else float_products(job, packed->floats);
+        return;
+    }
+    if (w->kept && !w->kept->pool.room && slot_rows == w->n1 && p.n1 == w->n1) { file_products(Job{r, p, chosen, runs, slot_rows, share, x, y}, *w->kept); return; }
+    if (w->kept && w->kept->fits(slot_rows, p.n1)) {
+        // As many experts at a time as may stay: a long read can choose more of them than there is room for.
+        for (size_t run = 0; run < slots;) {
+            const size_t end = run + w->kept->bring(*w, *r.team, slots - run, [&](size_t i) { return size_t(chosen[runs[run + i]].first); });
+            std::vector<Chosen> some(chosen.begin() + ptrdiff_t(runs[run]), chosen.begin() + ptrdiff_t(runs[end]));
+            strip_products(Job{r, p, some, runs, slot_rows, share, x, y}, Strips{}, w->kept.get());
+            run = end;
+        }
         return;
     }
     // Not packed: the file's rows are decoded at every use.

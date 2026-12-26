@@ -1,0 +1,115 @@
+// A long read's attention on GPUs whose matrix units multiply 16x16 half-precision blocks in 32-lane subgroups: what CHUNK LIST MANY KV8 of
+// ops.comp answers, with its buffers, numbers and dispatch, for up to 8 query heads per stored head. A workgroup scores a word's run of 64
+// cells, takes each head's shares within the run and blends the values by them; JOINCHUNKS puts the runs together.
+// Eight heads are half a matrix. The other half holds what shortening them to half precision left over, so queries and shares keep
+// their digits. Keys and values are bytes with a scale to 32: each is rounded once to half precision.
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_control_flow_attributes : require
+#pragma use_vulkan_memory_model
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer A { vec4 q[]; };
+layout(std430, binding = 1) readonly buffer B { uint k[]; };
+layout(std430, binding = 2) writeonly buffer C { vec4 o[]; };
+layout(std430, binding = 3) readonly buffer D { uint v[]; };
+layout(std430, binding = 4) readonly buffer E { uint cell[]; };
+layout(push_constant) uniform Push { uint u[8]; float f[4]; } p;
+#define STRIDE 72   // Rows start in different banks of shared memory.
+#define LONG 264
+shared uvec4 part[64 * STRIDE / 8];    // [cell][64 of the numbers of its key or value], eight halves to an element: one store for eight
+shared float16_t query[16 * LONG];     // [head, then what is left of it][number]
+shared float16_t shares[16 * STRIDE];  // [head, then what is left of it][cell]
+shared float sums[2 * 16 * 64];        // two halves of a sum, each [row][column]
+// Cards may cut a number off when they shorten it to half precision (AMD does), so it is rounded to one of its values first.
+vec4 near(vec4 x) { return uintBitsToFloat((floatBitsToUint(x) + 0x1000u) & 0xffffe000u); }
+float near(float x) { return uintBitsToFloat((floatBitsToUint(x) + 0x1000u) & 0xffffe000u); }
+#define LEFT coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define RIGHT coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define SUMS coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define SUM(row, col) (sums[(row) * 64 + (col)] + sums[((row) + 8) * 64 + (col)] + sums[((row) + 16) * 64 + (col)] + sums[((row) + 24) * 64 + (col)])
+// Each lane takes 16 numbers of one cell and asks for those of the next step before it uses these.
+#define ASK(from, s) { unit = uintBitsToFloat(from[row + (s) * 2 + (me & 3) / 2]); \
+    [[unroll]] for (uint j = 0; j < 4; ++j) got[j] = from[row + d / 32 + (s) * 16 + (me & 3) * 4 + j]; }
+#define PUT() [[unroll]] for (uint j = 0; j < 4; j += 2) { \
+        vec4 x = there ? near(unit * unpackSnorm4x8(got[j])) : vec4(0), y = there ? near(unit * unpackSnorm4x8(got[j + 1])) : vec4(0); \
+        part[((me >> 2) * STRIDE + (me & 3) * 16) / 8 + j / 2] = uvec4(packHalf2x16(x.xy), packHalf2x16(x.zw), packHalf2x16(y.xy), packHalf2x16(y.zw)); }
+
+void main() {
+    uint me = gl_SubgroupID * 32 + gl_SubgroupInvocationID, mine = gl_SubgroupInvocationID, tile = (gl_SubgroupID & 3) * 16, side = gl_SubgroupID >> 2;
+    uint n = p.u[0], d = p.u[1], group = p.u[3], T = p.u[6], word = gl_WorkGroupID.z, t = p.u[7] + word, wide = d >> 2;
+    uint kvh = gl_WorkGroupID.y, c0 = gl_WorkGroupID.x * 64, one = wide + 1;
+    uint base = (gl_WorkGroupID.x * gl_NumWorkGroups.y + kvh) * group * one + word * floatBitsToUint(p.f[3]), list = t * floatBitsToUint(p.f[2]);
+    bool there = c0 + (me >> 2) < n;
+    uint row = (kvh * p.u[2] + (there ? cell[list + c0 + (me >> 2)] : 0)) * (d / 32 + wide), got[4];
+    float unit;
+    ASK(k, 0)
+    [[unroll]] for (uint i = 0; i < 2; ++i) {
+        uint at = me + i * 256, h = at >> 6, c = at & 63;
+        vec4 x = h < group && c < wide ? q[((kvh * group + h) * T + t) * wide + c] : vec4(0), high = near(x), low = near(x - high);
+        [[unroll]] for (uint j = 0; j < 4; ++j) {
+            query[h * LONG + c * 4 + j] = float16_t(high[j]);
+            query[(h + 8) * LONG + c * 4 + j] = float16_t(low[j]);
+        }
+    }
+    SUMS sum = SUMS(0.0);
+    for (uint s = 0; s < d / 64; ++s) {
+        barrier();
+        PUT()
+        if (s + 1 < d / 64) ASK(k, s + 1)
+        barrier();
+        [[unroll]] for (uint i = 0; i < 32; i += 16) {
+            LEFT a;
+            RIGHT b;
+            coopMatLoad(a, query, s * 64 + side * 32 + i, LONG, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(b, part, (tile * STRIDE + side * 32 + i) / 8, STRIDE / 8, gl_CooperativeMatrixLayoutColumnMajor);
+            sum = coopMatMulAdd(a, b, sum);
+        }
+    }
+    coopMatStore(sum, sums, side * 1024 + tile, 64, gl_CooperativeMatrixLayoutRowMajor);
+    ASK(v, 0)
+    barrier();
+    {   // a subgroup a head
+        uint h = gl_SubgroupID, ring = floatBitsToUint(p.f[1]), now = p.u[4] + word;
+        float s[2], top = -1e30, all_ = 0;
+        [[unroll]] for (uint i = 0; i < 2; ++i) {
+            uint c = mine + i * 32;
+            s[i] = -1e30;
+            if (c0 + c < n) {
+                uint from = cell[list + c0 + c], pos = ring != 0 && now >= ring ? now - (now - from) % ring : from;
+                if (pos <= now && (p.u[5] == 0 || pos + p.u[5] > now)) s[i] = SUM(h, c) * p.f[0];
+            }
+            top = max(top, s[i]);
+        }
+        top = subgroupMax(top);
+        [[unroll]] for (uint i = 0; i < 2; ++i) {
+            float e = s[i] > -1e29 ? exp(s[i] - top) : 0, high = near(e);
+            all_ += e;
+            shares[h * STRIDE + mine + i * 32] = float16_t(high);
+            shares[(h + 8) * STRIDE + mine + i * 32] = float16_t(near(e - high));
+        }
+        all_ = subgroupAdd(all_);
+        if (mine == 0 && h < group) o[base + h * one + wide] = vec4(top, all_, 0, 0);
+    }
+    for (uint s = 0; s < d / 64; ++s) {
+        PUT()   // the sums of the step before have been read: the barrier at the end of the loop
+        if (s + 1 < d / 64) ASK(v, s + 1)
+        barrier();
+        sum = SUMS(0.0);
+        [[unroll]] for (uint i = 0; i < 32; i += 16) {
+            LEFT a;
+            RIGHT b;
+            coopMatLoad(a, shares, side * 32 + i, STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(b, part, ((side * 32 + i) * STRIDE + tile) / 8, STRIDE / 8, gl_CooperativeMatrixLayoutRowMajor);
+            sum = coopMatMulAdd(a, b, sum);
+        }
+        coopMatStore(sum, sums, side * 1024 + tile, 64, gl_CooperativeMatrixLayoutRowMajor);
+        barrier();
+        uint h = me >> 4, c = (me & 15) * 4;
+        if (me < 128 && h < group) o[base + h * one + s * 16 + (me & 15)] = vec4(SUM(h, c), SUM(h, c + 1), SUM(h, c + 2), SUM(h, c + 3));
+        barrier();
+    }
+}

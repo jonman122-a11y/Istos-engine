@@ -88,6 +88,7 @@ inline int run(Model& m, const std::vector<int64_t>& lengths, const std::vector<
         }
         if (round) std::printf("{\"variant\":\"%s\",\"round\":%u,\"largest_score_gap\":%.3g,\"first_choice_differs\":%u,\"of\":%u}\n", name, round, gap, differ, rows);
         m.go_back(-1);
+        m.send_few(Model::quick_head);   // the quick head serves only steps that send the best few scores
         for (const int64_t n : lengths) {
             size_t next = 0;
             for (const U wide : widths) {
@@ -128,6 +129,7 @@ inline int run(Model& m, const std::vector<int64_t>& lengths, const std::vector<
                 std::printf("}\n");
             }
         }
+        m.send_few(false);
         std::fflush(stdout);
     };
     m.profile = false;

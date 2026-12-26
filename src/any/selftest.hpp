@@ -137,8 +137,8 @@ inline int self_test(int gpu) {
         }
         const int wb = dev.alloc(packed.size() * 4);
         dev.upload(wb, packed.data(), packed.size() * 4);
-        for (const std::string way : {"step_", "lane_", "many_", "side_", "tile_", "coop_", "wide_", "half_", "halfwide_", "group_", "sidegroup_", "halfgroup_"}) {
-            if (way == "tile_" && f.id != Q::F32) continue;
+        for (const std::string way : {"step_", "lane_", "many_", "side_", "tile_", "square_", "coop_", "wide_", "half_", "halfwide_", "group_", "sidegroup_", "halfgroup_"}) {
+            if ((way == "tile_" || way == "square_") && f.id != Q::F32) continue;
             const bool wide = way.find("wide") != std::string::npos, halved = way.rfind("half", 0) == 0, coop = way[0] == 'c' || way[0] == 'w' || halved, group = way.find("group") != std::string::npos, lanes = way[0] == 'l' || way.rfind("side", 0) == 0, one = way == "step_" || way[0] == 'l', step = one || group;
             if (lanes && dev.subgroup_size != 32 && dev.subgroup_size != 64) continue;
             if (coop && !(dev.coop16 && dev.subgroup_size == 32 && dev.max_lanes >= (wide ? 512u : 256u) && dev.shared_bytes >= (wide ? 47104u : group ? 47104u : 40960u))) continue;
@@ -146,7 +146,7 @@ inline int self_test(int gpu) {
             dev.begin();
             if (halved) dev.run(halve, {xb, hb, none, none, none, none}, {T, n0, 0, n0, 0, 0, 0, 0, bits(1 / 32.0f)}, up(n0, 512), T);
             dev.run(program, {wb, halved ? hb : xb, yb, step ? ib : none, books, none}, {n0, n1, T, 0, 0, n0 / 4, n1, words, step ? words * n1 : 0, 1, 0},
-                    up(n1, way.find("wide") != std::string::npos ? 128 : coop ? 64 : way == "tile_" ? 32 : lanes ? (one ? 4 : 2) * 128 / dev.subgroup_size : one ? 8 : 4), group ? experts : up(T, coop ? 64 : way == "tile_" ? 32 : one ? 1 : 8));
+                    up(n1, way.find("wide") != std::string::npos ? 128 : coop ? 64 : way == "tile_" || way == "square_" ? 32 : lanes ? (one ? 4 : 2) * 128 / dev.subgroup_size : one ? 8 : 4), group ? experts : up(T, coop || way == "square_" ? 64 : way == "tile_" ? 32 : one ? 1 : 8));
             std::vector<float> y(size_t(n1) * T);
             dev.finish_read(yb, y.data(), y.size() * 4);
             double worst = 0;
@@ -160,7 +160,7 @@ inline int self_test(int gpu) {
             }
             const bool ok = worst < (coop ? 5e-3 : 1e-4);   // Matrix units take half-precision operands.
             bad += !ok;
-            std::printf("  %-7s %s  largest error %.1e  %s\n", f.name, way[0] == 'l' ? "one, by lanes" : one ? "one at a time" : coop ? group ? "matrix, grouped" : halved ? way == "half_" ? "matrix, halved" : "matrix, half wide" : way[0] == 'w' ? "matrix, wide" : "matrix units " : way == "tile_" ? "many, in tiles" : group ? lanes ? "grouped, lanes" : "grouped      " : lanes ? "many, by lanes" : "many at once ", worst, ok ? "ok" : "WRONG");
+            std::printf("  %-7s %s  largest error %.1e  %s\n", f.name, way[0] == 'l' ? "one, by lanes" : one ? "one at a time" : coop ? group ? "matrix, grouped" : halved ? way == "half_" ? "matrix, halved" : "matrix, half wide" : way[0] == 'w' ? "matrix, wide" : "matrix units " : way == "tile_" ? "many, in tiles" : way == "square_" ? "many, squares" : group ? lanes ? "grouped, lanes" : "grouped      " : lanes ? "many, by lanes" : "many at once ", worst, ok ? "ok" : "WRONG");
         }
         // The programs for a few words read their inputs in full, or in half precision from behind them. A large number must survive that.
         const auto shorts = [&](float large) {
@@ -605,6 +605,42 @@ inline int self_test(int gpu) {
         }
         bad += !ok;
         std::printf("  nearest      %u scores, kind %d: sent%s  %s\n", many, kind, said.c_str(), ok ? "ok" : "WRONG");
+    }
+    if (dev.shared_bytes >= 32768 && dev.max_lanes >= 256) {   // The scores of a long text's blocks, one word a workgroup and in squares, against sums in double precision.
+        const U H = 4, d = 128, words_ = 70, pos = 5130, b = 4, blocks = (pos + words_) / b;
+        std::vector<float> q(size_t(H) * words_ * d), k(size_t(blocks) * d), s(size_t(words_) * blocks);
+        for (auto& v : q) v = wave(dice);
+        for (auto& v : k) v = wave(dice);
+        const int qb = dev.alloc(q.size() * 4), kb = dev.alloc(k.size() * 4), sb = dev.alloc(s.size() * 4);
+        dev.upload(qb, q.data(), q.size() * 4);
+        dev.upload(kb, k.data(), k.size() * 4);
+        std::vector<float> first;
+        for (const std::string way : {"blockscore", "blockscorem"}) {
+            const bool many = way == "blockscorem";
+            dev.begin();
+            dev.run(dev.pipeline(*programs::all().at(way)), {qb, kb, sb, none, none, none}, {words_, H, d, pos, b, blocks}, many ? up(blocks, 256) * 4 : up(blocks, 64), many ? up(words_, 32) : words_);
+            dev.finish_read(sb, s.data(), s.size() * 4);
+            double worst = 0;
+            size_t unlike[2]{}, seen[2]{};   // blocks before and from 1,024 on
+            for (U t = 0; t < words_; ++t) for (U j = 0; j < (pos + t + 1) / b; ++j) {
+                double sum = 0;
+                for (U h = 0; h < H; ++h) {
+                    double one = 0;
+                    for (U i = 0; i < d; ++i) one += double(q[(size_t(h) * words_ + t) * d + i]) * k[size_t(j) * d + i];
+                    sum += (std::max)(one, 0.0);
+                }
+                const float got = s[size_t(t) * blocks + j];
+                worst = (std::max)(worst, std::isfinite(got) ? std::abs(got - sum) : 1e9);
+                ++seen[j >= 1024];
+                if (many) unlike[j >= 1024] += got != first[size_t(t) * blocks + j];
+            }
+            const bool ok = worst < 1e-4;
+            bad += !ok;
+            std::printf("  %-12s %u blocks  largest error %.1e", way.c_str(), blocks, worst);
+            if (many) std::printf("; not the same bits as one word at a time: %zu of %zu before block 1024, %zu of %zu from there", unlike[0], seen[0], unlike[1], seen[1]);
+            std::printf("  %s\n", ok ? "ok" : "WRONG");
+            first = s;
+        }
     }
     {   // Kept stretches begin and end with a rank (kept.hpp says why). No card needed: a device that only notes what it is given.
         struct Job { int id; std::array<int, 6> b; std::array<U, 16> p; U gx, gy, gz, rank; };

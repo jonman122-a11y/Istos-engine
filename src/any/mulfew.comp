@@ -79,6 +79,10 @@ SUM add(SUM v, uint wide) {   // over the neighbours that share a row
 #define EACH ROWS
 #endif
 void put(uint row, uint t, SUM s) {
+#ifdef LIST   // row: a place in the list
+    if (row >= ids[0]) return;
+    row = ids[1 + row];
+#endif
     if (row >= p.n1 || t >= p.T) return;
 #ifndef GATE   // whose sums are made whole before they open
     if (p.shortIn != 0) s *= 32.0;
@@ -207,7 +211,13 @@ void main() {
     uint span = p.cycle != 0 && p.expertWords == 0 ? 1 : min((groups + S - 1) / S, gl_NumSubgroups), blocks = gl_NumSubgroups / span * (S / wide);   // subgroups a row, rows a workgroup
     uint slot = gl_SubgroupID / span * (S / wide) + gl_SubgroupInvocationID / wide, piece = gl_SubgroupID % span;
     uint row0 = (gl_WorkGroupID.y * blocks + slot) * EACH;
+#ifdef LIST   // the rows are those that ids names, after their number
+    uint listed = ids[0];
+    if (gl_WorkGroupID.y * blocks * EACH >= listed) return;
+    bool mine = slot < blocks && row0 < listed;
+#else
     bool mine = slot < blocks && row0 < p.n1;
+#endif
 #if defined(GATE) && TT > 1   // asked for with the weights: after the sum it is one more wait for memory. One word alone was slower so
     float open[ROWS * TT];
     [[unroll]] for (uint i = 0; i < ROWS * TT; ++i) open[i] = mine ? value[(min(t0 + i % TT, p.T - 1) * ROWS + i / TT) * p.n1 + row0] : 0.0;
@@ -235,7 +245,11 @@ void main() {
 #ifdef GATE
             uint row = row0 + r * p.n1;
 #else
+#ifdef LIST
+            uint row = ids[1 + min(row0 + r, listed - 1)];
+#else
             uint row = min(row0 + r, p.n1 - 1);
+#endif
 #endif
             CODES;
             vec2 s, m;

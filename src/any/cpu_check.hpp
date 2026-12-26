@@ -181,8 +181,8 @@ inline int check_alone(std::mt19937& g) {
 }
 
 inline int check_sets(std::mt19937& g) {
-    enum { Dot, Sums, Rows, Floats, Groups, Kinds };
-    static const char* const names[Kinds] = {"dot", "sums", "rows", "floats", "group_sums"};
+    enum { Dot, Sums, Rows, Floats, Groups, Unpack, Kinds };
+    static const char* const names[Kinds] = {"dot", "sums", "rows", "floats", "group_sums", "unpack"};
     const Able has = able();
     std::vector<const Kernels*> sets;
     if (has.avx2) sets.push_back(&avx2_kernels);
@@ -242,6 +242,20 @@ inline int check_sets(std::mt19937& g) {
                             each(Floats, [&](const Kernels& k) { std::vector<float> got(n0); k.floats(m, r, got.data()); return same(ref.data(), got.data(), n0); });
                         }
                     }
+    // unpack: random bytes, each set of kernels against group_codes, which reads a group as the format is written down.
+    for (const Q format : {Q::IQ3_S, Q::IQ3_XXS, Q::IQ2_S, Q::IQ2_XS, Q::IQ2_XXS, Q::IQ1_M}) {
+        const size_t bytes = packing::format_of(int(format))->bytes;
+        std::vector<uint8_t> row(40 * bytes);
+        for (uint8_t& b : row) b = uint8_t(g());
+        std::vector<uint8_t> ref(40 * 8 * 64, 0);
+        for (uint32_t group = 0; group < 320; ++group) {
+            uint8_t code[32], scale = 0;
+            packing::group_codes(format, row.data() + group / 8 * bytes, group % 8, code, scale);
+            for (uint32_t j = 0; j < 16; ++j) ref[group * 64 + j] = uint8_t(code[j] | code[j + 16] << 4);
+            if (scale != uint8_t(packing::block_scales(format, row.data() + group / 8 * bytes) >> group % 8 * 8)) ref[0] ^= 1;   // fails below
+        }
+        each(Unpack, [&](const Kernels& k) { std::vector<uint8_t> got(ref.size(), 0); k.unpack(packing::grids(), packing::form_of(format), row.data(), 40, bytes, got.data()); return got == ref; });
+    }
     // sums: the four tables of the formats, random codes and scale codes, block scales of any finite half.
     for (const uint32_t lines : {8u, 64u})
         for (const Q format : {Q::IQ3_S, Q::IQ3_XXS, Q::IQ2_XS, Q::IQ1_M}) {
@@ -445,6 +459,38 @@ inline int product_agrees(const std::string& matrix, const Product& c, Weights& 
     return line("products " + matrix + " " + c.name + " T=" + std::to_string(c.T), was_packed && written && !elsewhere && worst <= 1e-4 && rms > 0 && std::isfinite(rms), note);
 }
 
+// The loops between the products, against the plain kernels: lengths of all kinds, with numbers from tiny to infinite.
+inline int check_loops(std::mt19937& g) {
+    const Able has = able();
+    int failed = 0;
+    for (const Kernels* k : {has.avx2 ? &avx2_kernels : nullptr, has.avx512 ? &avx512_kernels : nullptr}) if (k) {
+        uint32_t wrong = 0, cases = 0;
+        for (const size_t n : {4, 16, 32, 100, 128, 2048}) for (const float size : {1.0f, 1e-4f, 1e-7f, 1e6f, 1e-20f}) for (int more = 0; more < 2; ++more) {
+            std::vector<float> s = numbers(g, n, size), a = numbers(g, n), b = numbers(g, n), t = s, x(n), y(n);
+            std::vector<uint16_t> h(n), i(n);
+            const float p = scalar_kernels.blend(s.data(), a.data(), 0.7f, more ? b.data() : nullptr, -0.3f, n), q = k->blend(t.data(), a.data(), 0.7f, more ? b.data() : nullptr, -0.3f, n);
+            bool ok = same(&p, &q, 1) && same(s.data(), t.data(), n);
+            s = numbers(g, n, size);
+            if (more) s[n / 2] = INFINITY, s[n / 3] = -INFINITY, s[1] = 65504.0f * 40;
+            scalar_kernels.scaled(s.data(), 1.3f, a.data(), x.data(), more ? h.data() : nullptr, n);
+            k->scaled(s.data(), 1.3f, a.data(), y.data(), more ? i.data() : nullptr, n);
+            ok = ok && same(x.data(), y.data(), n) && h == i;
+            s = t = numbers(g, n, size);
+            float c[2], d[2];
+            scalar_kernels.decay(s.data(), 0.9f, a.data(), b.data(), n, c, c + 1);
+            k->decay(t.data(), 0.9f, a.data(), b.data(), n, d, d + 1);
+            ok = ok && same(c, d, 2) && same(s.data(), t.data(), n);
+            scalar_kernels.add(s.data(), 0.4f, b.data(), n);
+            k->add(t.data(), 0.4f, b.data(), n);
+            ok = ok && same(s.data(), t.data(), n);
+            ++cases;
+            wrong += !ok;
+        }
+        failed += line(std::string("loops ") + k->name, !wrong, std::to_string(cases) + " cases");
+    }
+    return failed;
+}
+
 inline int check_products(std::mt19937& g, Team& team) {
     int failed = 0;
     const auto matrix = [&](Q q, uint32_t n0, uint32_t n1, uint32_t file_experts, std::vector<uint32_t> only, std::vector<uint8_t>& file) {
@@ -511,7 +557,7 @@ inline int check_kernels() {
     };
     std::mt19937 g(20261224u);
     Team team(4);
-    part("kernels", [&] { return check_plain() + check_alone(g) + check_sets(g); });
+    part("kernels", [&] { return check_plain() + check_alone(g) + check_sets(g) + check_loops(g); });
     part("packing", [&] { return check_packing(g, team); });
     part("products", [&] {
         std::printf("  products run with kernels()        %s\n", kernels().name);

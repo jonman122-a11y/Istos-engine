@@ -4,6 +4,7 @@
 #include "hooks/image_rows.hpp"
 #include "hooks/watcher.hpp"
 #include "kept.hpp"
+#include "half.hpp"
 #include "../vulkan_direct/vk_device.hpp"
 #include "gguf.hpp"
 #include "programs.hpp"
@@ -34,6 +35,7 @@ inline const char* pick_name(const Device& dev, U experts, U used) {
     if (experts > 256 || used > 8) return "pick";
     return dev.subgroup_size == 32 ? "pick32" : dev.subgroup_size == 64 ? "pick64" : "pick";
 }
+struct Span { int buffer; size_t at, bytes; };   // of a buffer
 constexpr U MOST_WORDS = 2048;   // read in one go: what a grouped product can gather (MOST_CHOSEN in weights.glsl)
 
 struct Family {
@@ -145,6 +147,14 @@ public:
         }
         return wave;
     }
+    // A read that was told of more words may leave the next piece being made ready, from the pictures' rows too. This waits for that and
+    // drops it. To be called before the plan given to see() changes or goes away.
+    void drop_ahead() {
+        if (!coming_.valid()) return;
+        coming_.wait();
+        coming_ = {};
+        coming_at_ = SIZE_MAX;
+    }
     // From now on a picture's cells hold its rows in place of a word's embedding, and every cell turns by its place in time, height
     // and width (PICTURES.md). nullptr: text only. The plan must stay as it is until the next call. False: not a model for pictures.
     bool see(const qe::hooks::ImagePlan* pictures) {
@@ -158,6 +168,7 @@ public:
             const auto wave = placed(plain, context, sections_, *pictures);
             dev_.upload(buffer, wave.data(), wave.size() * 4);
         }
+        drop_ahead();   // made for the pictures before
         plan_ = pictures;
         return true;
     }
@@ -170,6 +181,9 @@ public:
     // on the card. Set before loading. experts_cap: at most so many bytes of experts on the card, for tests.
     static inline std::string place_by;
     static inline size_t experts_cap = SIZE_MAX;
+    // The head in two passes (guess.comp): a guess from a copy of 2 bits a weight, then only the rows that can be among the best few.
+    // quick_check: the whole head is multiplied too, compared, and used.
+    static inline bool quick_head = true, quick_check = false;
     // What a file of counts was made on: the routers of all layers choose the experts, so their bytes name the model.
     std::string routers() const {
         uint64_t h = 0xcbf29ce484222325u;
@@ -216,14 +230,15 @@ public:
         load(want_context, keep);
     }
 
-    // Read tokens at positions pos.. and return the scores after the last one.
-    const std::vector<float>& read(const U* ids, U count, U pos) {
+    // Read tokens at positions pos.. and return the scores after the last one. more: so many tokens behind them come in the next call,
+    // so what that needs from memory and drive is made ready now, and the scores (which nobody asked for) stay away.
+    const std::vector<float>& read(const U* ids, U count, U pos, U more = 0) {
         need(count && pos + count <= context, "the text does not fit the context");
         for (U at = 0; at < count; at += chunk) {
             const U T = (std::min)(chunk, count - at);
-            following_ = watcher || dev_.soft ? 0 : (std::min)(chunk, count - at - T);
+            following_ = watcher || dev_.soft ? 0 : (std::min)(chunk, count + (std::min)(more, context - pos - count) - at - T);
             if (following_) std::copy_n(ids + at + T, following_, words_.begin() + pos + at + T);
-            step(ids + at, T, pos + at, at + T == count);
+            step(ids + at, T, pos + at, at + T == count && (!more || watcher || quick(T)));
             if (progress) progress(at + T, count);
         }
         return logits_;
@@ -253,6 +268,7 @@ public:
         if (few_scores_ && logits_.empty()) {
             logits_.resize(best_.size() * vocab);
             dev_.begin();
+            if (two_pass(best_.size())) whole_head(best_.size() > 1 ? all_ : r_, U(best_.size()));   // the quick head left out most
             dev_.finish_read(best_.size() > 1 ? all_ : r_, logits_.data(), logits_.size() * 4);
             if (logit_scale_ != 1) for (auto& v : logits_) v *= logit_scale_;
         }
@@ -392,6 +408,7 @@ public:
     }
     double card_ms = 0;     // and what the card needed for them
     std::map<std::string, std::pair<double, U>> spent;
+    std::array<double, 3> load_s{};   // of the load: the weights, how matrices are multiplied, the programs and how a few words are
     // How far back the state can be cut: windowed layers keep only their newest rows.
     U slack() const { return slack_; }
     // Recurrent layers cannot be cut back at all, only returned to a state that was kept.
@@ -406,6 +423,28 @@ public:
         for (size_t i = 0; i < carried_.size(); ++i) dev_.duplicate(carried_[i].first, kept_[size_t(slot)][i]);
         return slot;
     }
+    void give_back_states() {   // the memory of those let go
+        for (const int slot : spare_) {
+            for (size_t i = 0; i < kept_[size_t(slot)].size(); ++i) { dev_.give_back(kept_[size_t(slot)][i]); off_card -= carried_[i].second; }
+            kept_[size_t(slot)].clear();
+        }
+        spare_.clear();
+    }
+    size_t state_bytes() const { size_t all = 0; for (const auto& c : carried_) all += c.second; return all; }
+    // Where the first `count` positions of a text lie: all that attention keeps of them. With a state, that is the whole text.
+    std::vector<Span> cells(U count) const {
+        std::vector<Span> all;
+        for (const auto& l : net_) {
+            if (l.kc < 0) continue;
+            for (const auto& [buf, d] : {std::pair<int, U>{l.kc, l.dk}, std::pair<int, U>{l.vc, l.dv}}) {
+                const size_t each = small ? d + d / 8 : 2 * d;
+                for (U h = 0; h < l.kv_heads; ++h) all.push_back({buf, size_t(h) * l.rows * each, size_t((std::min)(count, l.rows)) * each});
+            }
+            if (l.blocks >= 0) all.push_back({l.blocks, 0, size_t(up(count, l.ratio)) * pick_dim_ * 4});
+        }
+        return all;
+    }
+    void these_words(const std::vector<U>& words) { forget_ready(); saved_ = 0; std::copy(words.begin(), words.end(), words_.begin()); }   // what the cells were read from
     void let_go(int slot) { spare_.push_back(slot); }   // its memory is used again
     // Words of a window can be taken back, so that a guess that did not hold costs no reading. Say once, before reading, how large the
     // windows are that may be cut (0 or 1: none). false: this model cannot, or the card has no memory left for it.
@@ -498,6 +537,7 @@ private:
     U most_in_ = 0, widest_ = 0;                        // the widest input of a matrix; the numbers a word has in g_, u_ and h_
     std::map<int, int> bytes_of_;                        // int inputs: an input as signed bytes, in a buffer of its own
     std::map<int, std::array<U, 4>> bytes_hold_;         // which part of the input it holds, until that input is written again
+    U long_ = 0;             // the same for a long read's streams in n_: from which uvec2, and one more. 0: they are not there
     std::map<size_t, U> short_;   // buffers whose contents also lie behind them in half precision, and from which uvec4: only as long as nothing else is written there
     std::array<U, 5> halved_{};   // which inputs it holds, until something is waited for
     bool strip_ = false;   // one input goes faster by lanes than in shared groups
@@ -512,6 +552,9 @@ private:
     std::vector<float> logits_, host_;
     bool few_scores_ = false;   // send_few()
     int near_ = -1, near_high_ = -1;
+    int copy_ = -1, rest_ = -1, lengths_ = -1, bar_ = -1, short_list_ = -1;   // guess.comp
+    size_t checked_ = 0, missed_ = 0, missed_top_ = 0, incomplete_ = 0;   // --quick-head-check
+    double kept_sum_ = 0, kept_most_ = 0;
     std::vector<U> near_words_;
     std::vector<Nearest> best_;
     const Tensor* embed_ = nullptr;
@@ -565,7 +608,7 @@ private:
     // The rows of the step after this one of a long read, made while the card works. coming_at_: its first position, once they are there.
     std::vector<float> coming_words_, coming_rows_;
     size_t coming_at_ = SIZE_MAX;
-    U following_ = 0;   // words in that step, 0: none
+    U following_ = 0, coming_count_ = 0;   // words in that step, 0: none; and of the one that is ready
     std::future<void> coming_;
     static constexpr int first_more = int(Device::recordings - Device::more_recordings);
     bool is_ready(U T, U pos, U rows) const { return ready_.which >= 0 && ready_.T == T && ready_.pos == pos && ready_.said == rows; }
@@ -579,6 +622,9 @@ private:
         return false;
     }
     void forget_ready() { ready_.which = -1; others_ = {}; }
+    std::chrono::steady_clock::time_point lap_ = std::chrono::steady_clock::now();
+    void lap(double& to) { const auto now = std::chrono::steady_clock::now(); to = std::chrono::duration<double>(now - lap_).count(); lap_ = now; }
+    double longest_ = 0;             // of the programs timed with `profile`, ms
     double slice_ = 1e9, work_ = 0;   // Work in one submission. It grows to what the card does in 0.15 s.
 
     std::string key(const char* name) const { return arch + "." + name; }
@@ -651,6 +697,76 @@ private:
         for (const U i : order) if (bytes[i / E] && bytes[i / E] <= left) { left -= bytes[i / E]; out[i] = 0; }
         return out;
     }
+    // The head in 2 bits a weight, as guess.comp reads it, and how far each row is from its copy: 640 bytes a row of 2,048, 151 MiB for
+    // 248,320. Each group of 32 weights has a scale, fitted by turns with the codes.
+    // Made on threads of its own while the weights go to the card: begin_copy() early in the load, copy_head() when all else has its room.
+    struct Copied { std::vector<uint32_t> copy; std::vector<float> rest; };
+    std::future<Copied> copying_;
+    void begin_copy(const Tensor& t) {
+        constexpr U groups = 64, words = 3 * groups - groups / 2;
+        if (dev_.soft || baseline || !int_inputs || !dev_.intDot || !dev_.intDotPackedSignedAccelerated || dev_.subgroup_size < 32
+            || dev_.max_lanes < 512 || t.format->id != Q::Q6_K || t.row() != 32 * groups || t.rows() != vocab || !Nearest::suits(vocab)) return;   // the head it was built for (Qwen4's)
+        size_t all = 0;
+        for (const auto& [name, one] : file_.tensors) if (one.format && name != "per_layer_token_embd.weight") all += size_t(one.rows() * one.row_bytes());
+        if (all > budget_) return;   // some weights will lie in system memory: no room for a copy
+        copying_ = std::async(std::launch::async, [this, &t] {
+            Copied made;
+            auto& [copy, rest] = made;
+            copy.resize(size_t(vocab) * words);
+            rest.resize(vocab);
+            const auto rows = [&](U from, U to) {
+                std::vector<float> w(t.row());
+                for (U row = from; row < to; ++row) {
+                    decode_row(t.format->id, t.data + size_t(row) * t.row_bytes(), w.data(), U(w.size()));
+                    uint32_t* out = copy.data() + size_t(row) * words;
+                    double off = 0;
+                    for (U g = 0; g < groups; ++g) {
+                        const float* v = w.data() + 32 * size_t(g);
+                        int code[32];
+                        float scale = 0;
+                        for (U i = 0; i < 32; ++i) scale += std::fabs(v[i]);
+                        scale /= 32 * 0.8f;
+                        const auto choose = [&] { for (U i = 0; i < 32; ++i) code[i] = int(v[i] >= -scale) + int(v[i] >= 0) + int(v[i] >= scale); };
+                        for (int turn = 0; turn < 6; ++turn) {
+                            choose();
+                            float up = 0, down = 0;
+                            for (U i = 0; i < 32; ++i) { const float c = float(code[i]) - 1.5f; up += v[i] * c; down += c * c; }
+                            scale = up / down;
+                        }
+                        const uint16_t kept = to_half(scale);
+                        scale = half(kept);
+                        choose();
+                        for (U i = 0; i < 32; ++i) {
+                            const U k = i % 16;
+                            out[2 * g + i / 16] |= U(code[i]) << (8 * (k % 4) + 2 * (k / 4));
+                            const double e = v[i] - (code[i] - 1.5) * scale;
+                            off += e * e;
+                        }
+                        out[2 * groups + g / 2] |= U(kept) << 16 * (g % 2);
+                    }
+                    rest[row] = float(std::sqrt(off));
+                }
+            };
+            std::vector<std::thread> others;
+            const U some = (std::max)(1u, std::thread::hardware_concurrency()), each = (vocab + some - 1) / some;
+            for (U from = 0; from < vocab; from += each) others.emplace_back(rows, from, (std::min)(vocab, from + each));
+            for (auto& one : others) one.join();
+            return made;
+        });
+    }
+    void copy_head() {
+        if (!copying_.valid()) return;
+        const auto [copy, rest] = copying_.get();
+        const size_t bytes = copy.size() * 4;
+        if (off_card || on_card + bytes + (size_t(vocab) + 80) * 8 > budget_) return;
+        copy_ = store(bytes, false);
+        dev_.upload(copy_, copy.data(), bytes);
+        rest_ = store(size_t(vocab) * 4, false);
+        dev_.upload(rest_, rest.data(), size_t(vocab) * 4);
+        lengths_ = room(16);
+        bar_ = room(16 * 4);
+        short_list_ = room(size_t(vocab) + 1);
+    }
     int room(size_t floats) { return store((std::max)(size_t(16), floats) * 4, false); }
     std::array<int, 8> rooms(size_t floats) {
         std::array<int, 8> all;
@@ -716,13 +832,12 @@ private:
             dev_.soft->weights(m.buf, int(m.f->id), t->data, size_t(t->row_bytes()), rows, m.n0, m.n1, only ? only->data() : nullptr, only ? only->size() : 0);
             return;
         }
-        const size_t bytes = size_t(rows) * m.row * 4;
-        std::vector<U> packed(size_t(rows) * m.row);
-        for (uint64_t r = 0; r < rows; ++r) {
-            const uint64_t from = only ? uint64_t((*only)[size_t(r / m.n1)]) * m.n1 + r % m.n1 : r;
-            align_row(*m.f, t->data + from * t->row_bytes(), packed.data() + r * m.row, m.n0);
-        }
-        dev_.upload(m.buf, packed.data(), bytes);
+        dev_.load(m.buf, size_t(m.row) * 4, size_t(rows), [f = m.f, n0 = m.n0, n1 = m.n1, words = size_t(m.row), t, some = only ? *only : std::vector<U>()](void* to, size_t first, size_t count) {
+            for (size_t r = first; r < first + count; ++r) {
+                const uint64_t from = some.empty() ? r : uint64_t(some[r / n1]) * n1 + r % n1;
+                align_row(*f, t->data + from * t->row_bytes(), static_cast<U*>(to) + (r - first) * words, n0);
+            }
+        });
     }
 
     // Published Qwen4 files keep some matrices of a layer in one tensor, one below the other. Each gets its own name here and stays
@@ -768,6 +883,7 @@ private:
         // A row is decoded block by block, so the width must also be whole blocks of the table's format.
         need(embed_->row() == width && embed_->format && width % embed_->format->block == 0, "token_embd.weight does not have the width the file states");
         vocab = U(embed_->rows());
+        if (const auto* head = file_.find("output.weight"); quick_head) begin_copy(head ? *head : *embed_);
         const size_t whole = size_t(embed_->rows() * embed_->row_bytes());   // a few hundred MB: asked for at once, not a row at a time
         if (whole <= size_t(1) << 30) ahead_ = std::async(std::launch::async, [this, whole] { ask({embed_->data}, whole); });
         eps_ = float(file_.number(key("attention.layer_norm_rms_epsilon"), file_.number(key("attention.layer_norm_epsilon"), 1e-5)));
@@ -821,8 +937,9 @@ private:
         const double scale = scaling == "linear" ? 1.0 / file_.number(key("rope.scaling.factor"), 1) : 1.0;
         const bool compressed = file_.find("blk.0.attn_kv_a_mqa.weight") != nullptr;
         // Every expert's weights are decoded once a chunk, so a small one costs time: 2,048 words of Qwen4 IQ3_XXS took
-        // 2.36 s read 256 at a time, 1.64 s by 1,024 and 1.51 s by 2,048, which needs 600 MiB more (MEASURED, RTX 3090).
-        if (experts_) chunk = 1024;
+        // 2.36 s read 256 at a time, 1.64 s by 1,024 and 1.51 s by 2,048 (MEASURED, RTX 3090, 2026-12-23); 64,000 words 21.7 s by 1,024
+        // and 20.6 by 2,048, for 1 GiB more of the card (2026-12-25).
+        if (experts_) chunk = MOST_WORDS;
         if (asked_) chunk = (std::min)(asked_, MOST_WORDS);
         U widest = width, most_heads = 1, widest_att = 0, smallest = 0, largest = 0;   // blocks of chosen cells
         net_.resize(layers);
@@ -889,13 +1006,16 @@ private:
         if (compressed) widest_att = (std::max)(widest_att, most_heads * U(file_.number(key("attention.key_length_mla"), 0)));
         widest_att = (std::max)({widest_att, width * streams, pick_heads_ * pick_dim_});
         widest_ = widest = (std::max)(widest, widest_att);
-        if (experts_ && !asked_) {   // The working memory grows with the chunk: a model that would then spill off the card reads 256.
-            size_t needs = on_card + size_t(chunk) * 4 * (2 * width * streams + width + 6 * widest_att + 3 * widest) + (size_t(48) << 22);
+        if (experts_ && !asked_) {   // The working memory grows with the chunk: a model that would then spill off the card reads fewer at once.
+            size_t each = 4 * (2 * width * streams + width + 6 * widest_att + 3 * widest), needs = on_card + (size_t(48) << 22);
+            if (coop_) each += 4 * (widest + (fam_.hyper ? width * streams : 0)) / 2;   // xh_, and the halves behind n_
             for (const auto& [name, t] : file_.tensors) if (name != "per_layer_token_embd.weight" && t.format) needs += size_t(t.rows() * t.row_bytes());
-            if (needs > budget_) chunk = 256;
+            // The most only where a drafter and the lists of a long text still find room beside it.
+            if (needs + chunk * each + (size_t(3) << 30) > budget_) chunk = 1024;
+            if (needs + chunk * each > budget_) chunk = 256;
         }
         const size_t T = chunk;
-        x_ = room(T * width * streams); n_ = room(T * width * streams); y_ = room(T * width);
+        x_ = room(T * width * streams); n_ = room(T * width * streams + (coop_ && fam_.hyper ? T * width * streams / 2 : 0)); y_ = room(T * width);
         if (fam_.hyper) { in_ = room(T * width); inj_ = room(T * streams); sg_ = room(T); }
         if (largest) {
             ik_ = room(T * pick_dim_); iw_ = room((T + largest) * pick_dim_); iq_ = room(T * pick_heads_ * pick_dim_); iqn_ = room(T * pick_heads_ * pick_dim_);
@@ -982,10 +1102,15 @@ private:
         logits_.resize(vocab);
         if (fam_.hyper) word_tables();
         words_.assign(context, 0);
+        dev_.loaded();
+        copy_head();
+        lap(load_s[0]);
         go_back(-1);
         spilled_ = off_card > 0;
         weigh();
+        lap(load_s[1]);
         warm();
+        lap(load_s[2]);
     }
     void hyper_parts(Hyper& h, const std::string& part, bool writes) {
         h.norm = vec(part + "norm.weight");
@@ -1058,6 +1183,13 @@ public:
 private:
     // Cards build a program when it is first used, which would make the first request slow.
     void warm() {
+        if (dev_.soft) {   // no programs to build: one word, for which the weights are packed. Whole reads took 95 s of a load of 108 (2026-12-26).
+            const U word = 0;
+            step(&word, 1, 0, true);
+            go_back(-1);
+            return;
+        }
+        gauge();
         const std::vector<U> some(chunk, 0);
         step(some.data(), (std::min)(chunk, context), 0, true);
         step(some.data(), 1, 0, true);
@@ -1072,6 +1204,23 @@ private:
         if (context > 64) program("addruns");   // only a word with more cells than a run holds needs it
         weigh_few();
         go_back(-1);
+    }
+    // A slow card is lost in a read of many words: the graphics part of a Ryzen 7 9800X3D (AMD) with pieces of 1,024 and 2,048 words, not
+    // with 256 (MEASURED 2026-12-26, Qwen4 IQ3_XXS). Probably Windows, which takes a card away that is busy for two seconds. So the longest
+    // program of a small read is timed, and a card that would need a quarter of a second for it in a full piece reads fewer words at once. A read of 32 words is the same on every card, whatever its piece.
+    void gauge() {
+        constexpr U few = 32;
+        if (asked_ || !dev_.timestamps || context < few) return;
+        const std::vector<U> some(few, 0);
+        step(some.data(), few, 0, true);   // builds the programs, and finds the card asleep
+        const bool was = std::exchange(profile, true);
+        longest_ = 0;
+        step(some.data(), few, 0, true);
+        profile = was;
+        spent.clear();
+        const U most = chunk;
+        while (chunk > few && longest_ * chunk / few > 250) chunk /= 2;
+        if (chunk != most) std::fprintf(stderr, "a slow card: %.0f ms for the longest program of %u words, so a text is read %u words at a time\n", longest_, few, chunk);
     }
     // What is chosen at load has a usual way, the one that is right on an RTX 3090, and the other way is taken only when it is clearly
     // faster: by more than a tenth in the least time of rounds taken in turns. The ways give other last digits, so a choice that
@@ -1285,7 +1434,7 @@ private:
     }
     void start() { dev_.begin(); marked_.clear(); if (profile) dev_.mark(); }
     void settle() {
-        for (size_t i = 0; i < marked_.size() && i < dev_.times_ms.size(); ++i) { auto& s = spent[marked_[i]]; s.first += dev_.times_ms[i]; ++s.second; }
+        for (size_t i = 0; i < marked_.size() && i < dev_.times_ms.size(); ++i) { auto& s = spent[marked_[i]]; s.first += dev_.times_ms[i]; ++s.second; longest_ = (std::max)(longest_, dev_.times_ms[i]); }
         marked_.clear();
     }
     // A recorded word is gathered first and then put down rank by rank: a rank holds the programs that need only what earlier ranks
@@ -1304,6 +1453,7 @@ private:
         // Several sums a lane: neighbours split them. The lanes of a row must be as many as the sums, 16 at most: more than 8 groups of 32.
         if (split_sums_ && p[0] / 32 > 8 && programs::all().count("t" + name)) name = "t" + name;
         const int id = program(name);
+        if (long_) for (int i = 0; i < 6; ++i) if ((uses_[size_t(id)][i] & 2) && dev_.range(b[i])[0] == dev_.range(n_)[0]) long_ = 0;
         for (int i = 0; i < 6 && !short_.empty(); ++i) if (uses_[size_t(id)][i] & 2) short_.erase(dev_.range(b[i])[0]);
         for (int i = 0; i < 6 && !bytes_hold_.empty(); ++i) if (uses_[size_t(id)][i] & 2)
             std::erase_if(bytes_hold_, [&](const auto& held) { return dev_.range(held.first)[0] == dev_.range(b[i])[0]; });
@@ -1392,6 +1542,10 @@ private:
     }
     // split: ids are those of one place (all ones for an expert of the other, which is left out), of so many experts there.
     struct At { U x0 = 0, y0 = 0, xstep = 0, ystep = 0, share = 1, cycle = 0; int ids = -1; U experts = 0; bool split = false; };
+    bool squares() const {   // on a card like the RTX 3090, where they were measured
+        static const bool off = std::getenv("ISTOS_ROUTER_TILES") != nullptr;   // the way before, to compare
+        return !off && shape_ == 2;
+    }
     void mul(const Mat& m, int x, int y, U T, bool wait = true, At a = {}) {
         const U xs = a.xstep ? a.xstep : m.n0, ys = a.ystep ? a.ystep : m.n1;
         const bool each = a.ids >= 0 || a.cycle;
@@ -1448,7 +1602,7 @@ private:
         // Experts' rows of a window of up to 8 words go as one word's do, below: the grouped programs round in another way.
         else if (a.ids >= 0 && T >= 32 && T > brief * used_ && coop_) {   // T rows of answers, from a.share rows of them to a word of input
             const Push u = shorten(x, p, a.x0, xs, m.n0, T / a.share);
-            go("halfgroup_" + q, {m.buf, xh_, y, a.ids}, u, up(m.n1, 64), experts, 1, wait);
+            go("halfgroup_" + q, {m.buf, x == n_ && long_ ? n_ : xh_, y, a.ids}, u, up(m.n1, 64), experts, 1, wait);
         }
         else if (a.ids >= 0 && T >= 32 && T > brief * used_ && !alone_) go((lanes_ ? "sidegroup_" : "group_") + q, {m.buf, x, y, a.ids}, p, up(m.n1, lanes_ ? 2 * groups : 4), experts, 1, wait);
         else if ((each || singly) && strip) go("lane_" + q, {m.buf, x, y, a.ids}, shorts(p, x, a.x0, xs, m.n0), up(m.n1, 4 * groups), T, 1, wait);
@@ -1456,8 +1610,9 @@ private:
         else if (coop_ && T >= 16) {
             static constexpr const char* shapes[] = {"coop_", "wide_", "half_", "halfwide_"};
             const Push u = shape_ >= 2 ? shorten(x, p, a.x0, xs, m.n0, T) : p;
-            go(shapes[shape_] + q, {m.buf, shape_ >= 2 ? xh_ : x, y, -1}, u, up(m.n1, shape_ % 2 ? 128 : 64), up(T, 64), 1, wait);
+            go(shapes[shape_] + q, {m.buf, shape_ < 2 || (x == n_ && long_) ? x : xh_, y, -1}, u, up(m.n1, shape_ % 2 ? 128 : 64), up(T, 64), 1, wait);
         }
+        else if (m.f->id == Q::F32 && T >= 64 && squares()) go("square_F32", {m.buf, x, y, -1}, p, up(m.n1, 32), up(T, 64), 1, wait);
         else if (m.f->id == Q::F32 && T >= 32) go("tile_F32", {m.buf, x, y, -1}, p, up(m.n1, 32), up(T, 32), 1, wait);
         else if (lanes_) go("side_" + q, {m.buf, x, y, -1}, p, up(m.n1, 2 * groups), up(T, 8), 1, wait);
         else go("many_" + q, {m.buf, x, y, -1}, p, up(m.n1, 4), up(T, 8), 1, wait);
@@ -1484,6 +1639,12 @@ private:
     }
     // The inputs in half precision: products of the same inputs, which run side by side, shorten them once.
     Push shorten(int x, Push p, U x0, U xs, U n0, U rows) {
+        if (x == n_ && long_) {
+            need(x0 % 4 == 0 && xs % 4 == 0, "a long read's streams at an odd place");
+            p[3] = long_ - 1 + x0 / 4;
+            p[5] = xs / 4;
+            return p;
+        }
         const std::array<U, 5> these{U(x) + 1, x0, xs, n0, rows};
         if (halved_ != these) {
             go("halve", {x, xh_, -1, -1}, ops({rows, n0, x0, xs}, {1 / 32.0f}), up(n0, 512), rows);
@@ -1508,6 +1669,10 @@ private:
         const auto [whole, from, to] = dev_.range(y);
         const size_t n = size_t(rows) * n1;
         return from == 0 && n * 6 <= to ? U(n) : 0;
+    }
+    U streams_behind(U rows) const {   // the same for the streams of a long read, whose products take their inputs in half precision alone
+        const size_t n = size_t(rows) * width;
+        return coop_ && shape_ >= 2 && together_ >= halved_up_to && width % 32 == 0 && dev_.range(n_)[1] == 0 && n * 6 <= dev_.range(n_)[2] ? U(n) : 0;
     }
     void leaves(int y, const Push& p) { if (p[15]) short_[dev_.range(y)[0]] = (p[15] - 1) / 8; }
     static Push few_push(Push p, U act = 0, U second = 0, float scale = 1) { p[11] = act; p[12] = second; p[13] = bits(scale); return p; }
@@ -1596,7 +1761,9 @@ private:
         go("cellsm", {bs_, pick_, lists_, -1}, ops({pos, l.ratio, (pos + T) / l.ratio, 0, line}), 1, T);
         const double each = double(n) * l.heads * (l.dk + l.dv);
         const U fit = U((std::max)(size_t(1), (std::min)({size_t(T), s_floats_ / (size_t(per) * 4), size_t(slice_ / each)})));
-        const std::string chunk = small ? "chunkm18l" : "chunkm1l";
+        static const bool by_lanes = std::getenv("ISTOS_LISTED_LANES") != nullptr;   // without the matrix units, to compare
+        const bool units = coop_ && small && !by_lanes && l.dk % 64 == 0;
+        const std::string chunk = units ? "listcoop" : small ? "chunkm18l" : "chunkm1l";
         for (U t = 0; t < T; t += fit) {
             const U some = (std::min)(fit, T - t);
             work_ += each * some;
@@ -1711,7 +1878,9 @@ private:
         mul(l.pick_q, in, iq_, T);
         norm(iq_, l.pick_qnorm, iqn_, d, T * H);
         turn("turn", iqn_, l, iq_, T, H, d, pos, 0, T, l.turned, 0, true);
-        go("blockscore", {iq_, l.blocks, bs_, -1}, ops({T, H, d, pos, b, most}), up(most, 64), T);
+        static const bool alone = std::getenv("ISTOS_SCORE_ALONE") != nullptr;   // a word a workgroup, to compare
+        if (coop_ && !alone && T >= 16 && H == 4 && d == 128) go("blockscorem", {iq_, l.blocks, bs_, -1}, ops({T, H, d, pos, b, most}), up(most, 256) * 4, up(T, 32));
+        else go("blockscore", {iq_, l.blocks, bs_, -1}, ops({T, H, d, pos, b, most}), up(most, 64), T);
         go(T == 1 ? "chooselist" : "choose", {bs_, pick_, T == 1 ? list_[0] : -1, -1}, ops({most, pos, b, top_ + b - 1}), T);
         breathe();
     }
@@ -1725,9 +1894,9 @@ private:
     void read_streams(const Hyper& h, U rows, U x0 = 0) {
         const U C = streams, many = rows * C, narrow = h.down.n1;
         if (normed_ != &h || normed_rows_ != rows) {
-            const U to = room_behind(n_, 0, width, width, many);
+            const U behind = streams_behind(many), to = behind ? behind : room_behind(n_, 0, width, width, many);
             go("norm", {x_, h.norm.buf, n_, -1}, ops({width, x0, 0, 1, 0, 0, many, C}, {eps_, 1, 0, as_float(to ? to / 2 + 1 : 0)}), (std::min)(many, 1024u), up(many, 1024));
-            if (to) short_[dev_.range(n_)[0]] = to / 4;
+            if (behind) long_ = behind / 2 + 1; else if (to) short_[dev_.range(n_)[0]] = to / 4;
         }
         normed_ = nullptr;
         if (h.inject) mul(h.inject, n_, inj_, rows, false);   // the same words as the next product: side by side
@@ -1754,9 +1923,9 @@ private:
         const float all = 1.0f / float(streams);
         if (!next) { go("addgated", {x_, inj_, part, -1}, ops({T, width, streams}, {2, all}), up(width, 64), T, streams); return; }
         const U rows = T * streams;
-        const U to = room_behind(n_, 0, width, width, rows);
+        const U behind = streams_behind(rows), to = behind ? behind : room_behind(n_, 0, width, width, rows);
         go6("writenorm", {x_, next->norm.buf, n_, inj_, -1, part}, ops({width, T, streams, to ? to / 2 + 1 : 0}, {eps_, 2, all, apart_ ? 1.0f : 0.0f}), rows, 1);
-        if (to) short_[dev_.range(n_)[0]] = to / 4;
+        if (behind) long_ = behind / 2 + 1; else if (to) short_[dev_.range(n_)[0]] = to / 4;
         normed_ = next;
         normed_rows_ = T;
     }
@@ -1834,7 +2003,7 @@ private:
     }
     void hyper_layer(size_t il, U T, U pos) {
         const auto& l = net_[il];
-        const bool tight = few_ && T < 16 && !watcher && width <= 4096 && width % 4 == 0;
+        const bool tight = few_ && (T < 16 || (coop_ && T >= few_experts_)) && !watcher && width <= 4096 && width % 4 == 0;
         if (int(il) == ple_.at) add_tables(T);
         read_streams(l.into_attn, T);
         if (l.recurrent) recur(l, in_, k_, T);
@@ -2044,7 +2213,7 @@ private:
         dev_.finish_read(from, to.data(), to.size() * 4);
         settle();
         halved_ = {}; bytes_hold_.clear();
-        short_.clear();
+        short_.clear(); long_ = 0;
         work_ = 0;
     }
     void leave(const Layer& l, U T, U pos) {   // The end of a layer.
@@ -2075,17 +2244,21 @@ private:
     }
     void go(const U* ids, U T, U pos, bool want, U rows) {
         const U first = watcher ? watcher->first_layer : 0;
-        const bool made = coming_.valid();   // read() had this step's rows made while the card worked on the step before
+        bool made = coming_.valid();   // read() had this step's rows made while the card worked on the step before
         if (made) coming_.get();
+        made = made && coming_at_ == pos && coming_count_ == T && std::equal(ids, ids + T, words_.begin() + pos);   // not another text after a stop
+        if (!made) coming_at_ = SIZE_MAX;
         std::copy_n(ids, T, words_.begin() + pos);
         saved_ = T <= cut_ ? T : 0;
         at_ = pos;
         if (want && quick(T)) { few(ids, T, pos, rows); return; }
         Parts::lap(nullptr);
-        if (made && !first && coming_at_ == pos && coming_words_.size() == size_t(T) * width * streams) std::swap(host_, coming_words_);
-        else { embed(ids, T, pos, host_); coming_at_ = SIZE_MAX; }
+        // Every stream starts as the word, so it goes over the bus once and the card copies it (n_ is free until the first layer).
+        const bool once = streams > 1 && !watcher && !dev_.soft;
+        if (made && !first && coming_at_ == pos && coming_words_.size() == size_t(T) * width * (once ? 1 : streams)) std::swap(host_, coming_words_);
+        else { embed(ids, T, pos, host_, once); coming_at_ = SIZE_MAX; }
         Parts::lap(&Parts::embed);
-        dev_.upload(x_, first ? watcher->before(pos) : host_.data(), host_.size() * 4);
+        dev_.upload(once ? n_ : x_, first ? watcher->before(pos) : host_.data(), host_.size() * 4);
         Parts::lap(&Parts::upload);
         if (ple_.at >= int(first)) {
             if (coming_at_ == pos) std::swap(host_, coming_rows_);
@@ -2098,14 +2271,16 @@ private:
         if (following_) {
             const U next = pos + T, some = std::exchange(following_, 0);
             coming_ = std::async(std::launch::async, [this, next, some] {
-                embed(words_.data() + next, some, next, coming_words_);
+                embed(words_.data() + next, some, next, coming_words_, streams > 1);
                 if (ple_.at >= 0) look_up(some, next, coming_rows_);
                 coming_at_ = next;
+                coming_count_ = some;
             });
         }
         start();
         work_ = 0;
         const double before = all_work_;
+        if (once) for (U c = 0; c < streams; ++c) copy(T, width, n_, 0, width, x_, c * width, streams * width, !c);
         network(T, pos, first);
         Parts::lap(&Parts::network);
         if (T == 1 && !first && !spilled_) word_ = all_work_ + work_ - before;
@@ -2117,8 +2292,9 @@ private:
         settle();
         arrived(rows);
     }
-    void embed(const U* ids, U T, U pos, std::vector<float>& into) {
-        into.resize(size_t(T) * width * streams);
+    void embed(const U* ids, U T, U pos, std::vector<float>& into, bool once = false) {   // once: a word, not each of its streams
+        const U each = once ? 1 : streams;
+        into.resize(size_t(T) * width * each);
         std::vector<const uint8_t*> rows(T);   // a row the card has no copy of is on the drive until a word first needs it
         for (U t = 0; t < T; ++t) {
             need(ids[t] < vocab, "token outside the vocabulary");
@@ -2126,11 +2302,11 @@ private:
         }
         ask(rows, embed_->row_bytes());
         for (U t = 0; t < T; ++t) {
-            float* to = into.data() + size_t(t) * streams * width;
+            float* to = into.data() + size_t(t) * each * width;
             decode_row(embed_->format->id, rows[t], to, width);
             if (embed_scale_ != 1) for (U i = 0; i < width; ++i) to[i] *= embed_scale_;
             if (plan_ && pos + t < plan_->row_of.size() && plan_->row_of[pos + t] >= 0) std::copy_n(plan_->rows.data() + plan_->row_of[pos + t], width, to);
-            for (U c = 1; c < streams; ++c) std::memcpy(to + c * width, to, width * 4);   // Every stream starts as the word.
+            for (U c = 1; c < each; ++c) std::memcpy(to + c * width, to, width * 4);   // Every stream starts as the word.
         }
     }
     void few(const U* ids, U T, U pos, U rows) {
@@ -2176,7 +2352,7 @@ private:
         const auto t0 = std::chrono::steady_clock::now();
         dev_.open(which);
         halved_ = {}; bytes_hold_.clear();
-        short_.clear();
+        short_.clear(); long_ = 0;
         ready_ = {which, T, pos, rows};
         ready_.state = dev_.take_input(x_, size_t(T) * width * streams * 4);
         dev_.inputs_taken();
@@ -2211,14 +2387,78 @@ private:
             else best_[t].complete = false;
         }
         if (logit_scale_ != 1) for (auto& v : logits_) v *= logit_scale_;
+        if (quick_check && two_pass(rows)) check_quick(rows);
     }
+    // The best few of the quick head against those of the whole head, whose are used.
+    void check_quick(U rows) {
+        uint32_t kept = 0;
+        dev_.begin();
+        dev_.finish_read(short_list_, &kept, 4);
+        const int to = rows > 1 ? all_ : r_;
+        std::vector<U> words(size_t(rows) * Nearest::uints);
+        dev_.begin();
+        whole_head(to, rows);
+        dev_.finish_read(best_of_scores(to, rows), words.data(), words.size() * 4);
+        for (U t = 0; t < rows; ++t) {
+            Nearest whole;
+            whole.take(words.data() + size_t(t) * Nearest::uints, logit_scale_);
+            std::map<U, float> got;
+            for (const auto& s : best_[t].some) got[s.id] = s.score;
+            auto best = whole.some;
+            std::sort(best.begin(), best.end(), [](const auto& a, const auto& b) { return a.score > b.score; });
+            if (best.size() > Nearest::most) best.resize(Nearest::most);
+            size_t gone = 0;
+            for (const auto& s : best) { const auto at = got.find(s.id); gone += at == got.end() || std::bit_cast<U>(at->second) != std::bit_cast<U>(s.score); }
+            missed_ += gone;
+            missed_top_ += !best.empty() && !got.count(best[0].id);
+            incomplete_ += !whole.complete;
+            best_[t] = whole;
+            ++checked_;
+        }
+        kept_sum_ += double(kept) * rows;
+        kept_most_ = (std::max)(kept_most_, double(kept));
+    }
+public:
+    void say_quick() const {
+        if (quick_check && !checked_) std::fprintf(stderr, "quick head: nothing checked (copy %d, few scores %d, few %d)\n", copy_, few_scores_, few_);
+        if (checked_) std::fprintf(stderr, "quick head: %zu words, %zu of their best %u missing or other in a bit, %zu without the best one, %zu incomplete; rows multiplied exactly %.0f, most %.0f\n",
+                                   checked_, missed_, unsigned(Nearest::most), missed_top_, incomplete_, kept_sum_ / double(checked_), kept_most_);
+    }
+private:
     int say(U T, U rows) {   // the scores after the last words -> r_, or all_ for more than one; or the best of them -> near_
         const int to = rows > 1 ? all_ : r_;
         if (fam_.hyper) read_streams(out_hc_, rows, (T - rows) * width * streams);
         else norm(x_, out_norm_, n_, width, rows, true, (T - rows) * width, 0);
-        mul(out_, fam_.hyper ? in_ : n_, to, rows);
+        if (two_pass(rows)) quick_scores(fam_.hyper ? in_ : n_, to, rows); else mul(out_, fam_.hyper ? in_ : n_, to, rows);
         if (out_b_) mix(rows * vocab, to, out_b_.buf, to, 1, 0, 1, 1, vocab);
-        if (!few_scores_) return to;
+        return few_scores_ ? best_of_scores(to, rows) : to;
+    }
+    bool two_pass(size_t rows) const { return copy_ >= 0 && few_scores_ && few_ && !out_b_ && rows && rows <= 8; }
+    // The whole head for the words read last, after their step: a step written ahead may have left other notes on where the inputs' halves lie.
+    void whole_head(int to, U rows) {
+        const int x = fam_.hyper ? in_ : n_;
+        const U before = std::exchange(together_, rows);
+        bytes_hold_.clear();
+        short_.clear();
+        if (const U halves = room_behind(x, 0, width, width, rows)) short_[dev_.range(x)[0]] = halves / 4;
+        mul(out_, x, to, rows);
+        bytes_hold_.clear();
+        short_.clear();
+        together_ = before;
+    }
+    void quick_scores(int x, int to, U rows) {
+        const U blocks = Nearest::blocks(vocab), tt = rows > 4 ? up(rows, 3) <= up(rows, 4) ? 3 : 4 : rows;
+        Push u = made_bytes(x, shorts(few_push({out_.n0, out_.n1, rows, 0, 0, out_.n0 / 4, out_.n1, out_.row, 0, 1, 0}), x, 0, out_.n0, out_.n0), 0, out_.n0, out_.n0, rows);
+        const int bytes = bytes_of_[x];
+        const Push g = ops({vocab, out_.n0, rows, 160});
+        go("guess_length", {bytes, lengths_, short_list_, -1}, g, rows);
+        go("guess" + std::to_string(tt), {copy_, bytes, to, -1}, g, up(vocab, 64), up(rows, tt));
+        go("near_blocks", {to, near_high_, -1, -1}, ops({vocab, blocks, Nearest::most, 4}), blocks, rows);
+        go("near_bar", {near_high_, bar_, -1, -1}, ops({vocab, blocks, Nearest::most, 4}), rows);
+        go6("guess_keep", {to, bar_, lengths_, short_list_, rest_, -1}, g, up(vocab, 128), 1);
+        go("listx" + std::to_string(tt) + "_Q6_K", {out_.buf, bytes, to, short_list_}, u, up(rows, tt), few_groups(out_.n0 / 32, out_.n1, 4, false, 128));
+    }
+    int best_of_scores(int to, U rows) {
         const U blocks = Nearest::blocks(vocab);
         const Push u = ops({vocab, blocks, Nearest::most, Nearest::uints}, {});
         go("near_blocks", {to, near_high_, -1, -1}, u, blocks, rows);

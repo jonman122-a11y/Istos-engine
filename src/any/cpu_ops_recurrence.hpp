@@ -209,6 +209,7 @@ inline void delta(const Run& r) {
         holds(r, 4, whole, "delta");
         holds(r, 5, uint64_t((std::min)(kept_words, T)) * whole, "delta");
     }
+    const Kernels& fast = kernels();
     each_columns(r, heads, width, uint64_t(T) * heads * width * deep * 3, [&](uint32_t head, uint32_t from, uint32_t to) {
         const uint32_t g = head % groups;
         const float offset = fixed[head], rate = fixed[heads + head];
@@ -220,10 +221,10 @@ inline void delta(const Run& r) {
             for (uint32_t col = from; col < to; ++col) {
                 const size_t cell = size_t(head) * width + col;
                 float* s = state + cell * deep;
-                for (uint32_t i = 0; i < deep; ++i) s[i] *= keep;
-                const float known = dot16(s, k, deep), said = dot16(s, q, deep);
+                float known, said;
+                fast.decay(s, keep, k, q, deep, &known, &said);
                 const float step = take * (a[t * stride + values + cell] - known);
-                for (uint32_t i = 0; i < deep; ++i) s[i] += step * k[i];
+                fast.add(s, step, k, deep);
                 y[(size_t(t) * heads + head) * width + col] = (said + step * across) * scale;
                 if (t < kept_words) std::memcpy(kept + t * whole + cell * deep, s, size_t(deep) * 4);
             }

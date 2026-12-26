@@ -5,6 +5,7 @@
 // vector options, and the compiler must not fuse a product with a sum here by itself (the pragmas below; with GCC or clang
 // also keep -ffp-contract=fast and -ffast-math away from it).
 #include "cpu_kernels.hpp"
+#include "half.hpp"
 
 #include <cmath>
 #include <cstdlib>
@@ -214,9 +215,91 @@ const Kernels& choose() {
     throw std::runtime_error("ISTOS_CPU_KERNELS=" + want + ": expected scalar, avx2 or avx512");
 }
 
+float blend(float* state, const float* own, float open, const float* more, float shared, size_t n) {
+    float q[16] = {};
+    for (size_t i = 0; i < n; ++i) {
+        float v = state[i] + open * own[i];
+        if (more) v += shared * more[i];
+        state[i] = v;
+        q[i % 16] += v * v;
+    }
+    return fold(q);
+}
+
+void scaled(const float* x, float scale, const float* w, float* out, uint16_t* halves, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+        const float v = x[i] * scale * w[i];
+        out[i] = v;
+        if (!halves) continue;
+        uint32_t bits;
+        std::memcpy(&bits, &v, 4);
+        if ((bits & 0x7f800000u) == 0x7f800000u) { halves[i] = 0x7e00u; continue; }
+        float c = v / 32.0f;
+        c = c < -65504.0f ? -65504.0f : c > 65504.0f ? 65504.0f : c;
+        std::memcpy(&bits, &c, 4);
+        bits = (bits + 0x1000u) & 0xffffe000u;
+        std::memcpy(&c, &bits, 4);
+        halves[i] = to_half(c);
+    }
+}
+
+void decay(float* s, float keep, const float* k, const float* q, size_t n, float* known, float* said) {
+    float a[16] = {}, b[16] = {};
+    for (size_t i = 0; i < n; ++i) {
+        s[i] *= keep;
+        a[i % 16] += s[i] * k[i];
+        b[i % 16] += s[i] * q[i];
+    }
+    *known = fold(a);
+    *said = fold(b);
+}
+
+void add(float* s, float step, const float* k, size_t n) {
+    for (size_t i = 0; i < n; ++i) s[i] += step * k[i];
+}
+
+template <class T> inline T at(const uint8_t* p) { T v; std::memcpy(&v, p, sizeof v); return v; }
+
+template <Form F> void unpack_as(const Grids& t, const uint8_t* p, uint32_t blocks, size_t block_bytes, uint8_t* codes) {
+    for (; blocks; --blocks, p += block_bytes) for (uint32_t g = 0; g < 8; ++g, codes += 64) {
+        uint64_t v[4];
+        for (uint32_t l = 0; l < 4; ++l) {
+            if constexpr (F == Form::iq3_s) {
+                const uint8_t* c = p + 2 + 8 * g + 2 * l;
+                const uint32_t high = uint32_t(p[66 + g]) >> 2 * l;
+                v[l] = t.iq3_s[c[0] | (high & 1) << 8] | uint64_t(t.iq3_s[c[1] | (high >> 1 & 1) << 8]) << 32 | t.signs[p[74 + 4 * g + l]];
+            } else if constexpr (F == Form::iq3_xxs) {
+                const uint8_t* c = p + 2 + 8 * g + 2 * l;
+                v[l] = t.iq3_xxs[c[0]] | uint64_t(t.iq3_xxs[c[1]]) << 32 | t.even[at<uint32_t>(p + 66 + 4 * g) >> 7 * l & 127];
+            } else if constexpr (F == Form::iq2_s) {
+                v[l] = t.iq2_s[p[2 + 4 * g + l] | (p[66 + g] >> 2 * l & 3) << 8] | t.signs[p[34 + 4 * g + l]];
+            } else if constexpr (F == Form::iq2_xs) {
+                const uint32_t i = at<uint16_t>(p + 2 + 8 * g + 2 * l);
+                v[l] = t.iq2_xs[i & 511] | t.even[i >> 9];
+            } else if constexpr (F == Form::iq2_xxs) {
+                v[l] = t.iq2_xxs[p[2 + 8 * g + l]] | t.even[at<uint32_t>(p + 6 + 8 * g) >> 7 * l & 127];
+            } else {
+                v[l] = t.iq1_m[p[4 * g + l] | (p[32 + 2 * g + (l >> 1)] >> 4 * (l & 1) & 15) << 8];
+            }
+        }
+        const uint64_t line[2] = {v[0] | v[2] << 4, v[1] | v[3] << 4};   // no code is above 15
+        std::memcpy(codes, line, 16);
+    }
+}
+void unpack(const Grids& t, Form form, const uint8_t* row, uint32_t blocks, size_t block_bytes, uint8_t* codes) {
+    switch (form) {
+    case Form::iq3_s: return unpack_as<Form::iq3_s>(t, row, blocks, block_bytes, codes);
+    case Form::iq3_xxs: return unpack_as<Form::iq3_xxs>(t, row, blocks, block_bytes, codes);
+    case Form::iq2_s: return unpack_as<Form::iq2_s>(t, row, blocks, block_bytes, codes);
+    case Form::iq2_xs: return unpack_as<Form::iq2_xs>(t, row, blocks, block_bytes, codes);
+    case Form::iq2_xxs: return unpack_as<Form::iq2_xxs>(t, row, blocks, block_bytes, codes);
+    case Form::iq1_m: return unpack_as<Form::iq1_m>(t, row, blocks, block_bytes, codes);
+    }
+}
+
 }  // namespace
 
-const Kernels scalar_kernels = {"scalar", dot, sums, rows, floats, group_sums};
+const Kernels scalar_kernels = {"scalar", unpack, dot, sums, rows, floats, group_sums, blend, scaled, decay, add};
 
 const Kernels& kernels() {
     static const Kernels& chosen = choose();

@@ -1,8 +1,11 @@
 // The device without a card: system memory for buffers, a function for every program, the processor's threads.
 #pragma once
 #include "cpu_run.hpp"
-#include "cpu_pack.hpp"
+#include "cpu_kept.hpp"
+#include "from_drive.hpp"
+#include <algorithm>
 #include <chrono>
+#include <future>
 #include "../vulkan_direct/vk_device.hpp"
 #include <cstdio>
 #include <cstdlib>
@@ -41,6 +44,7 @@ class CpuDevice : public SoftDevice {
 public:
     CpuDevice() : team_(threads_wanted()) { add_programs(table_); }
     ~CpuDevice() override {
+        if (pool_.brought) std::fprintf(stderr, "processor: %.1f%% of the experts asked for were packed already, %llu were not\n", 100.0 * double(pool_.met) / double(pool_.met + pool_.brought), static_cast<unsigned long long>(pool_.brought));
         for (auto& b : buffers_) if (b.whole < 0 && b.p) give(b.p, b.bytes);
     }
     void describe(Device& d) override {
@@ -91,6 +95,17 @@ public:
         if (b.bytes < a.bytes) throw std::invalid_argument("The copy does not fit its buffer");
         std::memcpy(b.p, a.p, a.bytes);
     }
+    void copy(int from, size_t from_at, int to, size_t to_at, size_t bytes) override {
+        const Buffer &a = at(from), &b = at(to);
+        if (from_at + bytes > a.bytes || to_at + bytes > b.bytes) throw std::invalid_argument("A stretch lies outside its buffer");
+        std::memcpy(b.p + to_at, a.p + from_at, bytes);
+    }
+    void give_back(int handle) override {
+        Buffer& b = buffers_.at(size_t(handle));
+        if (b.whole < 0 && b.p) give(b.p, b.bytes);
+        b.p = nullptr;
+        b.bytes = 0;
+    }
     void clear(const std::vector<int>& handles) override {
         for (const int h : handles) { const Buffer& b = at(h); std::memset(b.p, 0, b.bytes); }
     }
@@ -114,8 +129,11 @@ public:
         const Program& made = programs_.at(size_t(program));
         if (!told_) {
             told_ = true;
+            settle();
             std::fprintf(stderr, "processor: %s kernels, %zu of %zu matrices packed, %.0f MiB in %.1f s\n", plain_ ? "no" : kernels().name, packed_, weights_.size(),
                          double(packed_bytes_) / 1048576.0, pack_ms_ / 1000.0);
+            if (!pool_.all.empty() && !pool_.room) std::fprintf(stderr, "processor: experts are read from the file's bytes at every use\n");
+            else if (!pool_.all.empty()) std::fprintf(stderr, "processor: experts are packed when they are used, at most %.1f of %.1f GiB at a time\n", double(pool_.room) / (1 << 30), double(kept_bytes_) / (1 << 30));
         }
         if (!made.op) throw std::runtime_error("the processor has no program " + made.name + " yet");
         Run r;
@@ -136,12 +154,21 @@ public:
         w.format = format; w.data = data; w.row_bytes = row_bytes; w.rows = rows; w.n0 = n0; w.n1 = n1;
         if (only) w.only.assign(only, only + only_count);
         if (!plain_) {   // once, here: decoding the file's layout at every use was measured too slow
-            const auto t0 = std::chrono::steady_clock::now();
-            w.packed = pack(w, team_);
-            if (w.packed) { ++packed_; packed_bytes_ += w.packed->size; }
-            pack_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            Weights one;   // the first expert alone
+            one.format = format; one.data = data; one.row_bytes = row_bytes; one.rows = n1; one.n0 = n0; one.n1 = n1;
+            const auto form = n1 && rows > n1 && rows % n1 == 0 ? packing::layout(one) : packing::Layout{};
+            // Experts wait until the first product, when it is known whether there is room for all (settle()).
+            if (form.all && form.kind == Packed::Kind::strips && (!told_ || !pool_.all.empty())) { w.kept = std::make_shared<Kept>(pool_, w, form); kept_bytes_ += w.kept->bytes(); }
+            else now(w);
         }
         weights_[handle] = std::move(w);
+#ifdef _WIN32
+        // The buffer stands for the matrix and is never written: its addresses stay, but Windows need not promise memory for them.
+        // Two matrices may share one buffer, so only the pages that are this one's alone.
+        const Buffer& b = at(handle);
+        const uintptr_t page = 4096, from = (reinterpret_cast<uintptr_t>(b.p) + page - 1) / page * page, to = (reinterpret_cast<uintptr_t>(b.p) + b.bytes) / page * page;
+        if (b.p && to > from) VirtualFree(reinterpret_cast<void*>(from), to - from, MEM_DECOMMIT);
+#endif
     }
     static uint64_t free_memory() {
 #ifdef _WIN32
@@ -153,6 +180,34 @@ public:
 #endif
     }
 private:
+    static Piece whole(const Weights& w) { return {w.data, size_t(w.rows) * w.row_bytes}; }
+    void now(Weights& w) {
+        const auto t0 = std::chrono::steady_clock::now();
+        if (w.only.empty()) fetch({whole(w)});
+        w.packed = pack(w, team_);
+        if (w.packed) { ++packed_; packed_bytes_ += w.packed->size; if (w.only.empty()) let_go(whole(w)); }   // the file's copy is not read again
+        pack_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    }
+    // Experts are packed at once where all of them fit beside 3 GiB for the context's cells, the file's pages and the other programs.
+    // Else none is: they are computed from the file's bytes (file_products), because a part of them packed lies in memory twice and
+    // leaves less of it for the file. ISTOS_CPU_EXPERTS=GiB asks for a pool of that size instead (cpu_kept.hpp), 0 for none.
+    void settle() {
+        if (pool_.all.empty()) return;
+        const char* asked = std::getenv("ISTOS_CPU_EXPERTS");
+        const double all = double(kept_bytes_) / (1 << 30), gib = asked ? std::atof(asked) : double(free_memory()) / (1 << 30) - 3.0 >= all ? all + 0.001 : 0.0;
+        pool_.room = gib > 0 ? size_t(gib * (1 << 30)) : 0;
+        if (kept_bytes_ > pool_.room) return;
+        std::vector<Weights*> wait;   // in the file's order, and the next one is asked of the drive while one is packed
+        for (auto& [handle, w] : weights_) if (w.kept) wait.push_back(&w);
+        std::sort(wait.begin(), wait.end(), [](const Weights* a, const Weights* b) { return a->data < b->data; });
+        for (size_t i = 0; i < wait.size(); ++i) {
+            std::future<void> next;
+            if (i + 1 < wait.size()) next = std::async(std::launch::async, [w = wait[i + 1]] { fetch({whole(*w)}); });
+            wait[i]->kept.reset();
+            now(*wait[i]);
+        }
+        kept_bytes_ = 0;
+    }
     struct Buffer { uint8_t* p = nullptr; size_t bytes = 0, offset = 0; int whole = -1; };
     struct Program { std::string name; Op op = nullptr; };
     const Buffer& at(int handle) const {
@@ -181,6 +236,8 @@ private:
     }
     std::vector<Buffer> buffers_;
     std::vector<Program> programs_;
+    Pool pool_;                                  // before the matrices, which give their experts back to it
+    size_t kept_bytes_ = 0;
     std::unordered_map<int, Weights> weights_;
     Table table_;
     Team team_;

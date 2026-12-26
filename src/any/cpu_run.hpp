@@ -13,7 +13,13 @@
 #pragma once
 #include "half.hpp"
 #include <array>
+#include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <cstdlib>
+#if defined(_M_X64) || defined(__x86_64__)
+#include <immintrin.h>
+#endif
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
@@ -31,8 +37,10 @@ namespace any::cpu {
 // A matrix as the file holds it. Row r of the buffer that stands for it is row(r): with `only`, the buffer's experts are those
 // experts of the file, in that order, n1 rows each.
 struct Packed;   // cpu_pack.hpp: the matrix as the fast kernels read it
+struct Kept;     // cpu_kept.hpp: experts packed when they are first used
 struct Weights {
     std::shared_ptr<const Packed> packed;   // null: none is made for this format, and a product decodes the file's rows
+    std::shared_ptr<Kept> kept;    // in its place where memory is short
     int format = -1;               // any::Q as a number (gguf.hpp)
     const uint8_t* data = nullptr;
     size_t row_bytes = 0;
@@ -45,7 +53,8 @@ struct Weights {
     }
 };
 
-// Threads that sleep between jobs. each(n, f) calls f(i) for every i below n, each once, and returns when all are done.
+// Threads that wait for jobs: for a moment awake, then asleep. A written word is hundreds of jobs with microseconds between them,
+// and waking a sleeping thread takes as long as many of the jobs. ISTOS_CPU_SPIN=N: microseconds awake (0: asleep at once). each(n, f) calls f(i) for every i below n, each once, and returns when all are done.
 // Which thread takes which i is not fixed, so f(i) must not depend on it.
 class Team {
 public:
@@ -60,18 +69,34 @@ public:
     unsigned size() const { return unsigned(workers_.size()) + 1; }
     void each(size_t n, const std::function<void(size_t)>& f) {
         if (n <= 1 || workers_.empty()) { for (size_t i = 0; i < n; ++i) f(i); return; }
+        bool asleep;
         {
             std::lock_guard<std::mutex> lock(m_);
             f_ = &f; n_ = n; next_.store(0); left_ = workers_.size(); failed_ = nullptr; ++round_;
+            asleep = asleep_ > 0;
         }
-        wake_.notify_all();
+        if (asleep) wake_.notify_all();
         take();
-        std::unique_lock<std::mutex> lock(m_);
-        done_.wait(lock, [this] { return left_ == 0; });
+        if (!awake([this] { return left_ == 0; })) {
+            std::unique_lock<std::mutex> lock(m_);
+            done_.wait(lock, [this] { return left_ == 0; });
+        }
         f_ = nullptr;
         if (failed_) std::rethrow_exception(failed_);   // what a task threw is thrown to the caller, once all have stopped
     }
 private:
+    template <class Ready> bool awake(const Ready& ready) const {   // false: not ready within the moment
+        if (ready()) return true;
+        if (!spin_) return false;
+        const auto end = std::chrono::steady_clock::now() + std::chrono::microseconds(spin_);
+        do for (int i = 0; i < 64; ++i) {
+            if (ready()) return true;
+#if defined(_M_X64) || defined(__x86_64__)
+            _mm_pause();
+#endif
+        } while (std::chrono::steady_clock::now() < end);
+        return false;
+    }
     void take() {
         try { for (size_t i; (i = next_.fetch_add(1)) < n_;) (*f_)(i); }
         catch (...) {
@@ -83,24 +108,30 @@ private:
     void work() {
         size_t seen = 0;
         for (;;) {
-            {
+            if (!awake([&] { return round_ != seen; })) {
                 std::unique_lock<std::mutex> lock(m_);
+                ++asleep_;
                 wake_.wait(lock, [&] { return round_ != seen; });
-                seen = round_;
-                if (stop_) return;
+                --asleep_;
             }
+            seen = round_;
+            if (stop_) return;
             take();
-            { std::lock_guard<std::mutex> lock(m_); --left_; }
-            done_.notify_one();
+            {   // the caller may be awake and go on at once, but it does not end the team before this lock is free
+                std::lock_guard<std::mutex> lock(m_);
+                if (--left_ == 0) done_.notify_one();
+            }
         }
     }
     std::vector<std::thread> workers_;
     std::mutex m_;
     std::condition_variable wake_, done_;
     const std::function<void(size_t)>* f_ = nullptr;
-    size_t n_ = 0, left_ = 0, round_ = 0;
-    std::atomic<size_t> next_{0};
-    bool stop_ = false;
+    size_t n_ = 0;
+    int asleep_ = 0;
+    const int spin_ = std::getenv("ISTOS_CPU_SPIN") ? (std::max)(0, std::atoi(std::getenv("ISTOS_CPU_SPIN"))) : 200;
+    std::atomic<size_t> next_{0}, left_{0}, round_{0};
+    std::atomic<bool> stop_{false};
     std::exception_ptr failed_;
 };
 

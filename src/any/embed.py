@@ -40,6 +40,7 @@ PROGRAMS = {
     **{f"side{rows}x{tokens}_{q}": ("mulmany", f"ROWS={rows} TT={tokens} Q_{q}") for q in ("Q4_K", "Q6_K") for rows in (1, 2, 4) for tokens in (4, 8, 16)
        if (rows, tokens) != (2, 8)},   # for --speed
     "tile_F32": ("mulmany", "TILE Q_F32"),
+    "square_F32": ("mulmany", "SQUARE Q_F32"),
     **{f"many_{q}": ("mul", f"Q_{q}") for q in FORMATS},
     **{f"coop_{q}": ("mulcoop", f"Q_{q}") for q in FORMATS},
     **{f"half_{q}": ("mulcoop", f"HALVED Q_{q}") for q in FORMATS},
@@ -56,10 +57,14 @@ PROGRAMS = {
         "score1s": "SCORE1 SPLIT", "score18s": "SCORE1 SPLIT KV8", "score1sl": "SCORE1 SPLIT LIST", "score18sl": "SCORE1 SPLIT LIST KV8",
         "chunk1": "CHUNK", "chunk18": "CHUNK KV8", "chunk1l": "CHUNK LIST", "chunk18l": "CHUNK LIST KV8", "joinchunks": "JOINCHUNKS",
         "score1l": "SCORE1 LIST", "blend1l": "BLEND1 LIST", "score18l": "SCORE1 LIST KV8", "blend18l": "BLEND1 LIST KV8",
-        "chunkm1l": "CHUNK LIST MANY", "chunkm18l": "CHUNK LIST MANY KV8", "chunkm1": "CHUNK MANY", "chunkm18": "CHUNK MANY KV8", "joinchunksm": "JOINCHUNKS MANY", "cellsm": "CELLS MANY"}.items()},
+        "chunkm1l": "CHUNK LIST MANY", "chunkm18l": "CHUNK LIST MANY KV8", "chunkm1": "CHUNK MANY", "chunkm18": "CHUNK MANY KV8", "joinchunksm": "JOINCHUNKS MANY", "cellsm": "CELLS MANY", "blockscorem": "BLOCKSCORE MANY"}.items()},
     "delta": ("recur", ""), "delta_oct": ("recur", "OCT"), "delta_narrow": ("recur", "NARROW"),
     **{f"draft_{part.lower()}": ("draft", part) for part in ("PICK", "PICKALL", "GATE", "FETCH", "PACK")},
     **{f"near_{part.lower()}": ("nearest", part) for part in ("BLOCKS", "BAR", "TAKE")},
+    "listcoop": ("listcoop", ""),
+    # The head in two passes (guess.comp), and the present head for the rows that are left.
+    "guess_length": ("guess", "LENGTH"), "guess_keep": ("guess", "KEEP"), **{f"guess{t}": ("guess", f"TT={t}" + (" ROWS=4 LANES=512" if t == 4 else "")) for t in (1, 2, 3, 4)},
+    **{f"listx{t}_Q6_K": ("mulfew", f"ROWS=4 TT={t} INT_IN LANES=128 LIST Q_Q6_K") for t in (1, 2, 3, 4)},
     "match": ("attend", "MATCH"), "match8": ("attend", "MATCH KV8"), "take": ("attend", "TAKE"), "take8": ("attend", "TAKE KV8"),
 }
 # The experts' programs that copy the codebook into shared memory first. Only where that was faster: pair8 not for IQ3_S and IQ1_M, down not
@@ -80,7 +85,7 @@ for _name in [n for n, (file, _) in PROGRAMS.items() if file == "mulfew" and n.r
 def compile_one(compiler, source, name, output, extra=()):
     """One program of PROGRAMS, from the shaders in the folder `source`."""
     file, macros = PROGRAMS[name]
-    subprocess.run([compiler, "--target-env=vulkan1.2" if file in ("mulcoop", "attend") else "--target-env=vulkan1.1", "-O",
+    subprocess.run([compiler, "--target-env=vulkan1.2" if file in ("mulcoop", "attend", "listcoop") else "--target-env=vulkan1.1", "-O",
                     *("-D" + macro for macro in (*macros.split(), *extra)), str(source / (file + ".comp")), "-o", str(output)], check=True)
 
 

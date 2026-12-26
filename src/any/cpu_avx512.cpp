@@ -283,9 +283,62 @@ void group_sums(const float* x, uint32_t groups, float* sx) {
     }
 }
 
+// The loops between the products. Lengths that sixteen does not divide are rare and go to the plain kernels.
+float blend(float* state, const float* own, float open, const float* more, float shared, size_t n) {
+    if (n % 16) return scalar_kernels.blend(state, own, open, more, shared, n);
+    __m512 q = _mm512_setzero_ps();
+    const __m512 a = _mm512_set1_ps(open), b = _mm512_set1_ps(shared);
+    for (size_t i = 0; i < n; i += 16) {
+        __m512 v = _mm512_add_ps(_mm512_loadu_ps(state + i), _mm512_mul_ps(a, _mm512_loadu_ps(own + i)));
+        if (more) v = _mm512_add_ps(v, _mm512_mul_ps(b, _mm512_loadu_ps(more + i)));
+        _mm512_storeu_ps(state + i, v);
+        q = _mm512_add_ps(q, _mm512_mul_ps(v, v));
+    }
+    return total(q);
+}
+
+void scaled(const float* x, float scale, const float* w, float* out, uint16_t* halves, size_t n) {
+    if (n % 16) return scalar_kernels.scaled(x, scale, w, out, halves, n);
+    const __m512 by = _mm512_set1_ps(scale), top = _mm512_set1_ps(65504.0f), low = _mm512_set1_ps(-65504.0f), part = _mm512_set1_ps(1.0f / 32.0f);
+    const __m512i whole = _mm512_set1_epi32(0x7f800000), up = _mm512_set1_epi32(0x1000), cut = _mm512_set1_epi32(int(0xffffe000u));
+    for (size_t i = 0; i < n; i += 16) {
+        const __m512 v = _mm512_mul_ps(_mm512_mul_ps(_mm512_loadu_ps(x + i), by), _mm512_loadu_ps(w + i));
+        _mm512_storeu_ps(out + i, v);
+        if (!halves) continue;
+        const __mmask16 odd = _mm512_cmpeq_epi32_mask(_mm512_and_si512(_mm512_castps_si512(v), whole), whole);
+        const __m512 c = _mm512_min_ps(_mm512_max_ps(_mm512_mul_ps(v, part), low), top);
+        const __m512i bits = _mm512_and_si512(_mm512_add_epi32(_mm512_castps_si512(c), up), cut);
+        const __m256i h = _mm512_cvtps_ph(_mm512_castsi512_ps(bits), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(halves + i), _mm256_mask_mov_epi16(h, odd, _mm256_set1_epi16(0x7e00)));
+    }
+}
+
+void decay(float* s, float keep, const float* k, const float* q, size_t n, float* known, float* said) {
+    if (n % 16) return scalar_kernels.decay(s, keep, k, q, n, known, said);
+    __m512 a = _mm512_setzero_ps(), b = _mm512_setzero_ps();
+    const __m512 by = _mm512_set1_ps(keep);
+    for (size_t i = 0; i < n; i += 16) {
+        const __m512 v = _mm512_mul_ps(_mm512_loadu_ps(s + i), by);
+        _mm512_storeu_ps(s + i, v);
+        a = _mm512_add_ps(a, _mm512_mul_ps(v, _mm512_loadu_ps(k + i)));
+        b = _mm512_add_ps(b, _mm512_mul_ps(v, _mm512_loadu_ps(q + i)));
+    }
+    *known = total(a);
+    *said = total(b);
+}
+
+void add(float* s, float step, const float* k, size_t n) {
+    if (n % 16) return scalar_kernels.add(s, step, k, n);
+    const __m512 by = _mm512_set1_ps(step);
+    for (size_t i = 0; i < n; i += 16) _mm512_storeu_ps(s + i, _mm512_add_ps(_mm512_loadu_ps(s + i), _mm512_mul_ps(by, _mm512_loadu_ps(k + i))));
+}
+
+// Gathers of sixteen were not faster than those of eight (cpu_avx2.cpp): 2.6 and 2.1 ns for 32 weights of IQ3_S (MEASURED, 9800X3D).
+void unpack(const Grids& t, Form form, const uint8_t* row, uint32_t blocks, size_t block_bytes, uint8_t* codes) { avx2_kernels.unpack(t, form, row, blocks, block_bytes, codes); }
+
 }  // namespace
 
-const Kernels avx512_kernels = {"avx512", dot, sums, rows, floats, group_sums};
+const Kernels avx512_kernels = {"avx512", unpack, dot, sums, rows, floats, group_sums, blend, scaled, decay, add};
 
 }  // namespace any::cpu
 

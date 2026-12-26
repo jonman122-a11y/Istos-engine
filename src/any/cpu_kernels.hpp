@@ -52,8 +52,19 @@ struct Codes {
     size_t stride;           // bytes of q from a row to the next, a multiple of 64: at least n0 / 2 or n0, the rest zeros
 };
 
+// The formats of strips, and their grids with a code a byte: four codes to an entry of IQ3's, eight to the others (cpu_pack.hpp).
+enum class Form { iq3_s, iq3_xxs, iq2_s, iq2_xs, iq2_xxs, iq1_m };
+struct Grids {
+    const uint32_t *iq3_s, *iq3_xxs;                      // 512, 256
+    const uint64_t *iq2_s, *iq2_xs, *iq2_xxs, *iq1_m;     // 1024, 512, 256, 4096 (the grid's entry, and 2048 where an eighth is taken away)
+    const uint64_t *signs, *even;                         // 8 where a weight is negative: by eight bits, and by seven whose eighth makes their number even
+};
+
 struct Kernels {
     const char* name;
+
+    // A row of the file (`blocks` blocks of 256 weights, block_bytes each) as a stream of a strip: group g's 16 bytes at codes + 64g.
+    void (*unpack)(const Grids& t, Form form, const uint8_t* row, uint32_t blocks, size_t block_bytes, uint8_t* codes);
 
     // The sum of a[i] * b[i]. Sixteen running sums; element i adds its product to sum i % 16, fused (one rounding), in order.
     // The result adds the sums i and i + 8, then i and i + 4, i + 2, i + 1. The other kernels fold their sums the same way.
@@ -77,6 +88,19 @@ struct Kernels {
 
     // sx[g] = the sum of x over group g, for g < groups: x[16g] + x[16g + 1] + ... in that order.
     void (*group_sums)(const float* x, uint32_t groups, float* sx);
+
+    // The loops between the products (WRITENORM and DELTA). Every product and every sum here is rounded by itself, none is
+    // fused, and a long sum goes to sixteen running sums as in dot().
+    // state[i] = (state[i] + open * own[i]) + shared * more[i], the last part only where more is not null. Returns the sum of
+    // the squares of what it wrote.
+    float (*blend)(float* state, const float* own, float open, const float* more, float shared, size_t n);
+    // out[i] = (x[i] * scale) * w[i], and where halves is not null halves[i] = that number as shorter() has it: a 32nd of it,
+    // held to the largest half, rounded away from zero at a tie, and 0x7e00 for what is no number or infinite.
+    void (*scaled)(const float* x, float scale, const float* w, float* out, uint16_t* halves, size_t n);
+    // s[i] *= keep, then known = the sum of s[i] * k[i] and said = the sum of s[i] * q[i].
+    void (*decay)(float* s, float keep, const float* k, const float* q, size_t n, float* known, float* said);
+    // s[i] += step * k[i].
+    void (*add)(float* s, float step, const float* k, size_t n);
 };
 
 extern const Kernels scalar_kernels, avx2_kernels, avx512_kernels;

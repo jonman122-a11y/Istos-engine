@@ -25,7 +25,7 @@
 layout(local_size_x = LANES) in;
 layout(std430, binding = 0) readonly buffer W { uint w[]; };
 #ifdef HALVED
-layout(std430, binding = 1) readonly buffer X { uvec2 x[]; };
+layout(std430, binding = 1) readonly buffer X { uvec4 x[]; };
 #else
 layout(std430, binding = 1) readonly buffer X { vec4 x[]; };
 #endif
@@ -36,8 +36,9 @@ layout(push_constant) uniform Push { uint n0, n1, T, x0, y0, xStep, yStep, rowWo
 #define STAGED   // a little faster
 #endif
 #include "weights.glsl"
-shared float16_t sw[ROWS * STRIDE];
-shared float16_t sx[TT * STRIDE];
+// Eight halves to an element: a lane fills them with one store, not eight, and the matrix unit reads them as halves all the same.
+shared uvec4 sw[ROWS * STRIDE / 8];
+shared uvec4 sx[TT * STRIDE / 8];
 shared float sy[16 * 64];   // the sums of 16 inputs, on their way out
 #ifdef GROUP
 shared uint chosen[MOST_CHOSEN / 2];   // the words that chose the expert, two to a number
@@ -46,6 +47,7 @@ shared uint count;
 #endif
 // Cards may cut a number off when they shorten it to half precision (AMD does), so it is rounded to one of its values first.
 vec4 near(vec4 v) { return uintBitsToFloat((floatBitsToUint(v) + 0x1000u) & 0xffffe000u); }
+uvec4 halves(vec4 a, vec4 b) { return uvec4(packHalf2x16(a.xy), packHalf2x16(a.zw), packHalf2x16(b.xy), packHalf2x16(b.zw)); }
 #define INPUTS coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
 #define WEIGHTS coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
 #define SUMS coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
@@ -80,10 +82,10 @@ void main() {
 #ifdef HALVED   // the inputs of the next columns are read while these are multiplied
     uint lane = me - ROWS * 2, token = t0 + lane % 128 / 2, place = 0;
     bool fetches = me >= ROWS * 2 && token < all_ && (lane & 1) < groups;
-    uvec2 got[8];   // a lane reads all its inputs before it writes any, so that the card asks for them at once
+    uvec4 got[4];   // a lane reads all its inputs before it writes any, so that the card asks for them at once
     if (fetches) {
-        place = p.x0 + INPUT(token) * p.xStep + (lane & 1) * 8;
-        for (uint j = 0; j < 8; ++j) got[j] = x[place + j];
+        place = (p.x0 + INPUT(token) * p.xStep) / 2 + (lane & 1) * 4;
+        for (uint j = 0; j < 4; ++j) got[j] = x[place + j];
     }
 #endif
     for (uint g = 0; g < groups; g += 2) {
@@ -92,37 +94,31 @@ void main() {
             vec4 v[8];
             if (row0 + r < p.n1 && g + side < groups) unpack(base + (row0 + r) * p.rowWords, g + side, v);
             else for (uint j = 0; j < 8; ++j) v[j] = vec4(0);
-            uint at = r * STRIDE + side * 32;
-            for (uint j = 0; j < 8; ++j) {
-                vec4 n = near(v[j]);
-                for (uint k = 0; k < 4; ++k) sw[at + j * 4 + k] = float16_t(n[k]);
-            }
+            uint at = (r * STRIDE + side * 32) / 8;
+            for (uint j = 0; j < 4; ++j) sw[at + j] = halves(near(v[j * 2]), near(v[j * 2 + 1]));
         } else {
-            uint i = me - ROWS * 2, t = (i % 128) / 2, side = i & 1, at = t * STRIDE + side * 32, from = 0;
+            uint i = me - ROWS * 2, t = (i % 128) / 2, side = i & 1, at = (t * STRIDE + side * 32) / 8, from = 0;
             bool real = t0 + t < all_ && g + side < groups;
             if (real) from = p.x0 + INPUT(t0 + t) * p.xStep + (g + side) * 8;
-            uint first = i / 128 * 4, end = ROWS == 64 ? 8 : first + 4;
+            uint first = i / 128 * 2, end = ROWS == 64 ? 4 : first + 2;
             for (uint j = first; j < end; ++j) {
 #ifdef HALVED
-                uvec2 h = real ? got[j] : uvec2(0);
-                f16vec2 lo = unpackFloat2x16(h.x), hi = unpackFloat2x16(h.y);
-                sx[at + j * 4] = lo.x; sx[at + j * 4 + 1] = lo.y; sx[at + j * 4 + 2] = hi.x; sx[at + j * 4 + 3] = hi.y;
+                sx[at + j] = real ? got[j] : uvec4(0);
 #else
-                vec4 v = near(real ? x[from + j] / SHRINK : vec4(0));
-                for (uint k = 0; k < 4; ++k) sx[at + j * 4 + k] = float16_t(v[k]);
+                sx[at + j] = real ? halves(near(x[from + j * 2] / SHRINK), near(x[from + j * 2 + 1] / SHRINK)) : uvec4(0);
 #endif
             }
 #ifdef HALVED
-            if (fetches && g + 2 + (lane & 1) < groups) for (uint j = 0; j < 8; ++j) got[j] = x[place + (g + 2) * 8 + j];
+            if (fetches && g + 2 + (lane & 1) < groups) for (uint j = 0; j < 4; ++j) got[j] = x[place + (g + 2) * 4 + j];
 #endif
         }
         barrier();
         if (busy) for (uint k = 0; k < COLS; k += 16) {
             INPUTS a;
             WEIGHTS b0, b1;
-            coopMatLoad(a, sx, tok * STRIDE + k, STRIDE, gl_CooperativeMatrixLayoutRowMajor);
-            coopMatLoad(b0, sw, row * STRIDE + k, STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
-            coopMatLoad(b1, sw, (row + 16) * STRIDE + k, STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+            coopMatLoad(a, sx, (tok * STRIDE + k) / 8, STRIDE / 8, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(b0, sw, (row * STRIDE + k) / 8, STRIDE / 8, gl_CooperativeMatrixLayoutColumnMajor);
+            coopMatLoad(b1, sw, ((row + 16) * STRIDE + k) / 8, STRIDE / 8, gl_CooperativeMatrixLayoutColumnMajor);
             acc0 = coopMatMulAdd(a, b0, acc0);
             acc1 = coopMatMulAdd(a, b1, acc1);
         }

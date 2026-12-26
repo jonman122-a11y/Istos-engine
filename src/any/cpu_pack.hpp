@@ -33,7 +33,12 @@
 #include "cpu_run.hpp"
 #include "gguf.hpp"
 #include <algorithm>
+#include <array>
+#include <cstring>
 #include <cstdlib>
+#if defined(_M_X64) || defined(__x86_64__)
+#include <emmintrin.h>
+#endif
 #include <initializer_list>
 #include <memory>
 #include <new>
@@ -233,20 +238,85 @@ inline void group_codes(Q q, const uint8_t* p, uint32_t g, uint8_t* code, uint8_
     }
 }
 
-// Strip s: the buffer's rows 4s to 4s + 3 as its four streams.
-inline void pack_strip(const Weights& w, Q q, size_t block_bytes, uint32_t lines, size_t s, uint8_t* codes_at, uint8_t* scales_at, uint16_t* d_at) {
-    for (uint32_t k = 0; k < 4; ++k) {
-        const uint8_t* row = w.row(4 * uint64_t(s) + k);
-        for (uint32_t line = 0; line < lines; ++line) {
-            const uint8_t* block = row + line / 8 * block_bytes;
-            uint8_t code[32], scale = 0;
-            group_codes(q, block, line % 8, code, scale);
-            uint8_t* to = codes_at + (s * lines + line) * 64 + 16 * k;
-            for (uint32_t j = 0; j < 16; ++j) to[j] = uint8_t(code[j] | code[j + 16] << 4);
-            scales_at[(s * lines + line) * 4 + k] = scale;
-            if (line % 8 == 0) d_at[(s * (lines / 8) + line / 8) * 4 + k] = block_scale(q, block);
+// What group_codes gives, eight weights a table look-up: every grid entry with its codes a byte each, and the negative bits of
+// eight weights (or of seven, the eighth making their number even). MEASURED in CPU.md. group_codes stays as what it is checked by.
+struct Wide {
+    std::array<uint32_t, 512> three_s{};
+    std::array<uint32_t, 256> three_xxs{};
+    std::array<uint64_t, 256> two_xxs{}, signs{};
+    std::array<uint64_t, 512> two_xs{};
+    std::array<uint64_t, 1024> two_s{};
+    std::array<uint64_t, 128> even_signs{};
+    std::array<uint64_t, 4096> one{};   // IQ1_M: the grid's entry, and 2048 where an eighth is taken away
+    Wide() {
+        const auto three = [](uint32_t grid) { uint32_t v = 0; for (uint32_t t = 0; t < 4; ++t) v |= (grid >> 3 * t & 7) << 8 * t; return v; };
+        const auto two = [](uint32_t grid) { uint64_t v = 0; for (uint32_t t = 0; t < 8; ++t) v |= uint64_t(grid >> 2 * t & 3) << 8 * t; return v; };
+        for (uint32_t i = 0; i < 512; ++i) { three_s[i] = three(entry(kGridIq3s, i)); two_xs[i] = two(entry(kGridIq2xs, i)); }
+        for (uint32_t i = 0; i < 1024; ++i) two_s[i] = two(entry(kGridIq2s, i));
+        for (uint32_t i = 0; i < 256; ++i) {
+            three_xxs[i] = three(entry(kGridIq3xxs, i)); two_xxs[i] = two(entry(kGridIq2xxs, i));
+            for (uint32_t t = 0; t < 8; ++t) signs[i] |= uint64_t((i >> t & 1) << 3) << 8 * t;
+        }
+        for (uint32_t i = 0; i < 128; ++i) even_signs[i] = signs[even(i) & 255];
+        for (uint32_t i = 0; i < 4096; ++i) for (uint32_t t = 0; t < 8; ++t) {
+            const int v = 8 * (int(entry(kGridIq1, i & 2047) >> 2 * t & 3) - 1) + (i >> 11 ? -1 : 1), size = v < 0 ? -v : v;
+            one[i] |= uint64_t((size == 1 ? 0 : size == 7 ? 1 : 2) | (v < 0 ? 8 : 0)) << 8 * t;
         }
     }
+};
+inline const Grids& grids() {
+    static const Wide w;
+    static const Grids g{w.three_s.data(), w.three_xxs.data(), w.two_s.data(), w.two_xs.data(), w.two_xxs.data(), w.one.data(), w.signs.data(), w.even_signs.data()};
+    return g;
+}
+
+inline Form form_of(Q q) {
+    return q == Q::IQ3_S ? Form::iq3_s : q == Q::IQ3_XXS ? Form::iq3_xxs : q == Q::IQ2_S ? Form::iq2_s : q == Q::IQ2_XS ? Form::iq2_xs : q == Q::IQ2_XXS ? Form::iq2_xxs : Form::iq1_m;
+}
+// The two scale codes of each of a block's eight groups, a byte a group, as group_codes gives them.
+inline uint64_t block_scales(Q q, const uint8_t* p) {
+    const auto twice = [](uint64_t v) {   // eight half bytes to eight bytes with that number in both halves
+        v = (v | v << 16) & 0x0000ffff0000ffff;
+        v = (v | v << 8) & 0x00ff00ff00ff00ff;
+        return ((v | v << 4) & 0x0f0f0f0f0f0f0f0f) * 17;
+    };
+    uint64_t v = 0;
+    switch (q) {
+    case Q::IQ3_S: return twice(at<uint32_t>(p + 106));
+    case Q::IQ2_S: return at<uint64_t>(p + 74);
+    case Q::IQ2_XS: return at<uint64_t>(p + 66);
+    case Q::IQ3_XXS: for (uint32_t g = 0; g < 8; ++g) v |= uint64_t(p[69 + 4 * g] >> 4) << 4 * g; return twice(v);
+    case Q::IQ2_XXS: for (uint32_t g = 0; g < 8; ++g) v |= uint64_t(p[9 + 8 * g] >> 4) << 4 * g; return twice(v);
+    default:
+        for (uint32_t g = 0; g < 8; ++g) {
+            const uint32_t both = at<uint16_t>(p + 48 + 2 * (g >> 1)) >> 6 * (g & 1);
+            v |= uint64_t((both & 7) | (both >> 3 & 7) << 4) << 8 * g;
+        }
+        return v;
+    }
+}
+
+// The buffer's rows from first to first + 3 as the four streams of one strip.
+inline void strip_of(const Weights& w, const Grids& t, const Kernels& kernel, Q q, size_t block_bytes, uint32_t lines, uint64_t first, uint8_t* codes, uint8_t* scales, uint16_t* d) {
+    const Form form = form_of(q);
+    const uint8_t* row[4];
+    for (uint32_t k = 0; k < 4; ++k) { row[k] = w.row(first + k); kernel.unpack(t, form, row[k], lines / 8, block_bytes, codes + 16 * k); }
+    for (uint32_t b = 0; b < lines / 8; ++b, scales += 32) {
+        uint64_t of[4];
+        for (uint32_t k = 0; k < 4; ++k) { const uint8_t* block = row[k] + b * block_bytes; of[k] = block_scales(q, block); d[b * 4 + k] = block_scale(q, block); }
+#if defined(_M_X64) || defined(__x86_64__)
+        const auto half_of = [&](uint32_t k) { return _mm_unpacklo_epi8(_mm_cvtsi64_si128(int64_t(of[k])), _mm_cvtsi64_si128(int64_t(of[k + 1]))); };
+        const __m128i ab = half_of(0), cd = half_of(2);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(scales), _mm_unpacklo_epi16(ab, cd));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(scales + 16), _mm_unpackhi_epi16(ab, cd));
+#else
+        for (uint32_t g = 0; g < 8; ++g) for (uint32_t k = 0; k < 4; ++k) scales[4 * g + k] = uint8_t(of[k] >> 8 * g);
+#endif
+    }
+}
+// Strip s: the buffer's rows 4s to 4s + 3.
+inline void pack_strip(const Weights& w, Q q, size_t block_bytes, uint32_t lines, size_t s, uint8_t* codes_at, uint8_t* scales_at, uint16_t* d_at) {
+    strip_of(w, grids(), kernels(), q, block_bytes, lines, 4 * uint64_t(s), codes_at + s * lines * 64, scales_at + s * lines * 4, d_at + s * (lines / 8) * 4);
 }
 
 // ------------------------------------------------------------------------------------------------ codes

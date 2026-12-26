@@ -954,6 +954,65 @@ void main() {
     }
 }
 
+#elif defined(BLOCKSCORE) && defined(MANY)   // the same for many tokens, 4 heads of 128 numbers: a workgroup scores 64 blocks for 32
+// tokens. A lane takes 8 queries (2 tokens) and 4 blocks, so that three reads of shared memory feed 32 products. Each sum is added in
+// BLOCKSCORE's order, though the last bit may round another way (4 in 10 do, MEASURED on an RTX 3090): that starts at another number for every 8 blocks, 4 starts in all, so a workgroup takes the blocks of one start.
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) readonly buffer A { vec4 q[]; };
+layout(std430, binding = 1) readonly buffer B { vec4 key[]; };
+layout(std430, binding = 2) writeonly buffer C { float s[]; };
+shared vec4 query[32 * 33];   // [number][query / 4], 32 of the 128 numbers at a time; the queries are [token][head]
+shared vec4 block_[32 * 17];   // [number][block / 4]
+void main() {
+    uint me = gl_LocalInvocationIndex, T = p.u[0], t0 = gl_WorkGroupID.y * 32, start = gl_WorkGroupID.x & 3;
+    uint j0 = (gl_WorkGroupID.x >> 2) * 256 + start * 8;
+#define BLOCK(n) (j0 + ((n) >> 3) * 32 + ((n) & 7))
+    vec4 d[8];
+    [[unroll]] for (uint g = 0; g < 8; ++g) d[g] = vec4(0);
+    for (uint part = 0; part < 4; ++part) {
+        uint from = ((part + start) & 3) * 8;
+        vec4 a[4], b[2];
+        [[unroll]] for (uint i = 0; i < 4; ++i) {
+            uint at = me + i * 256, g = at >> 3, t = t0 + (g >> 2);
+            a[i] = t < T ? q[((g & 3) * T + t) * 32 + from + (at & 7)] : vec4(0);
+        }
+        [[unroll]] for (uint i = 0; i < 2; ++i) {
+            uint at = me + i * 256, j = BLOCK(at >> 3);
+            b[i] = j < p.u[5] ? key[j * 32 + from + (at & 7)] : vec4(0);
+        }
+        barrier();   // the part before has been used
+        [[unroll]] for (uint i = 0; i < 4; ++i) {
+            uint at = me + i * 256, g = at >> 3;
+            [[unroll]] for (uint c = 0; c < 4; ++c) query[((at & 7) * 4 + c) * 33 + (g >> 2)][g & 3] = a[i][c];
+        }
+        [[unroll]] for (uint i = 0; i < 2; ++i) {
+            uint at = me + i * 256, n = at >> 3;
+            [[unroll]] for (uint c = 0; c < 4; ++c) block_[((at & 7) * 4 + c) * 17 + (n >> 2)][n & 3] = b[i][c];
+        }
+        barrier();
+        [[unroll]] for (uint i = 0; i < 8; ++i) {
+            vec4 leaf[8];
+            [[unroll]] for (uint c = 0; c < 4; ++c) {
+                vec4 k = block_[(i * 4 + c) * 17 + (me & 15)], q0 = query[(i * 4 + c) * 33 + (me >> 4) * 2], q1 = query[(i * 4 + c) * 33 + (me >> 4) * 2 + 1];
+                [[unroll]] for (uint g = 0; g < 8; ++g) {
+                    float one = g < 4 ? q0[g] : q1[g - 4];
+                    leaf[g] = c == 0 ? k * one : fma(k, vec4(one), leaf[g]);
+                }
+            }
+            [[unroll]] for (uint g = 0; g < 8; ++g) d[g] += leaf[g];
+        }
+    }
+    [[unroll]] for (uint i = 0; i < 2; ++i) {
+        uint t = t0 + (me >> 4) * 2 + i;
+        if (t >= T) continue;
+        vec4 sum = max(d[i * 4], 0.0) + max(d[i * 4 + 1], 0.0) + max(d[i * 4 + 2], 0.0) + max(d[i * 4 + 3], 0.0);
+        [[unroll]] for (uint n = 0; n < 4; ++n) {
+            uint j = BLOCK((me & 15) * 4 + n);
+            if (j < (p.u[3] + t + 1) / p.u[4]) s[t * p.u[5] + j] = sum[n];
+        }
+    }
+}
+
 #elif defined(BLOCKSCORE)   // s[token][block] = sum over the query heads of max(0, q . key), for the blocks the token has all words of
 // u: tokens, heads, width, first position, words a block, blocks a token
 layout(local_size_x = 64) in;

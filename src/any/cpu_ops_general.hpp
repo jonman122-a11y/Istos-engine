@@ -13,6 +13,7 @@
 // a program writes lies over what it reads in another place than its own (which the engine never asks for, and which a card
 // leaves undefined), the rows go one after another from the first, so that the answer does not depend on the threads.
 #pragma once
+#include "cpu_kernels.hpp"
 #include "cpu_run.hpp"
 #include <algorithm>
 #include <cmath>
@@ -235,20 +236,9 @@ inline void writenorm(const Run& r) {
         const float shared = apart ? open / (1.0f + std::exp(-gl_clamp(made[2 * T * n + t], -80.0f, 80.0f))) : 0.0f;
         float* state = x + row * n;
         const float *own = made + t * n, *more = apart ? made + (T + t) * n : nullptr, *w = weight + row % streams * n;
-        for (size_t i = 0; i < n; ++i) {
-            float v = state[i] + open * own[i];
-            if (apart) v += shared * more[i];
-            state[i] = v;
-        }
-        float sum, squares;
-        sum16(state, n, sum, squares);
+        const float squares = kernels().blend(state, own, open, more, shared, n);
         const float scale = inversesqrt(squares / float(n) + eps);
-        float* out = y + row * n;
-        for (size_t i = 0; i < n; ++i) out[i] = state[i] * scale * w[i];
-        if (short_) {
-            uint16_t* h = yh + (short_ - 1) * 4 + row * n;
-            for (size_t i = 0; i < n; ++i) h[i] = shorter(out[i]);
-        }
+        kernels().scaled(state, scale, w, y + row * n, short_ ? yh + (short_ - 1) * 4 + row * n : nullptr, n);
     });
 }
 

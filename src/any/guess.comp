@@ -1,0 +1,122 @@
+// The output head in two passes. The first guesses every score from a copy of the matrix in 2 bits a weight, which is a third of the
+// bytes; the rows that can be among the best 64 by that guess are then multiplied exactly (mulfew.comp, LIST) and the others leave.
+//   LENGTH  each input's length, and an empty list
+//   (none)  the guess, TT inputs in one pass
+//   KEEP    the rows whose guess, and MARGIN times what it is usually off, reaches the bar that nearest.comp made of the guesses
+// This is not a bound: a guess is off by about |w - m| |x| / sqrt(n), and MARGIN is how often that may be exceeded.
+//
+// A row of the copy is n0 / 32 groups: two words of codes, then behind all of the row's codes a half's scale for each group. Code c of
+// 0 to 3 stands for (c - 1.5) * scale. Weight 4s + b of a word's sixteen lies at bit 8b + 2s, so that a shift and a mask give four bytes.
+// The inputs are the bytes that ops.comp makes (BYTES): 3 uvec4 to 32 of them.
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_integer_dot_product : require
+#ifndef TT
+#define TT 1
+#endif
+#ifndef ROWS
+#define ROWS 8
+#endif
+#ifndef LANES
+#define LANES 256
+#endif
+#define MARGIN 5.0
+#define LEFT_OUT -1e30   // a number: nearest.comp takes an infinite score for a broken one
+layout(push_constant) uniform Push { uint u[8]; float f[8]; } p;   // rows, n0, inputs, words of a row of the copy
+int squares(uvec4 b) {
+    return dotPacked4x8EXT(int(b.x), int(b.x)) + dotPacked4x8EXT(int(b.y), int(b.y)) + dotPacked4x8EXT(int(b.z), int(b.z)) + dotPacked4x8EXT(int(b.w), int(b.w));
+}
+
+#if defined(LENGTH)
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer X { uvec4 x[]; };
+layout(std430, binding = 1) writeonly buffer L { float length_[]; };
+layout(std430, binding = 2) writeonly buffer K { uint kept[]; };
+shared float part[16];
+void main() {
+    uint t = gl_WorkGroupID.x, n = p.u[1] / 32;
+    float all = 0.0;
+    for (uint g = gl_LocalInvocationIndex; g < n; g += 64) {
+        uint at = (t * n + g) * 3;
+        uvec4 h = x[at + 2];
+        float a = uintBitsToFloat(h.x), b = uintBitsToFloat(h.w);
+        all += a * a * float(squares(x[at])) + b * b * float(squares(x[at + 1]));
+    }
+    all = subgroupAdd(all);
+    if (subgroupElect()) part[gl_SubgroupID] = all;
+    barrier();
+    if (gl_LocalInvocationIndex != 0) return;
+    all = 0.0;
+    for (uint k = 0; k < gl_NumSubgroups; ++k) all += part[k];
+    length_[t] = sqrt(all / float(p.u[1]));
+    if (t == 0) kept[0] = 0;
+}
+
+#elif defined(KEEP)
+layout(local_size_x = 128) in;
+layout(std430, binding = 0) buffer A { float s[]; };
+layout(std430, binding = 1) readonly buffer B { uint bar[]; };      // as BAR leaves it, 4 words to an input
+layout(std430, binding = 2) readonly buffer L { float length_[]; };
+layout(std430, binding = 3) buffer K { uint kept[]; };              // how many, then the rows
+layout(std430, binding = 4) readonly buffer R { float rest[]; };    // a row's length less its copy's
+void main() {
+    uint row = gl_GlobalInvocationID.x;
+    if (row >= p.u[0]) return;
+    bool keep = false;
+    float off = MARGIN * rest[row];
+    for (uint t = 0; t < p.u[2]; ++t) keep = keep || !(s[t * p.u[0] + row] + off * length_[t] < uintBitsToFloat(bar[t * 4 + 2]));
+    if (keep) kept[1 + atomicAdd(kept[0], 1)] = row;
+    else for (uint t = 0; t < p.u[2]; ++t) s[t * p.u[0] + row] = LEFT_OUT;
+}
+
+#else   // a row is spread over 32 lanes, two groups each for the 2,048 inputs it is built for
+layout(local_size_x = LANES) in;
+layout(std430, binding = 0) readonly buffer W { uint w[]; };
+layout(std430, binding = 0) readonly buffer W4 { uvec4 w4[]; };
+layout(std430, binding = 1) readonly buffer X { uvec4 x[]; };
+layout(std430, binding = 2) writeonly buffer Y { float y[]; };
+void main() {
+    uint side = gl_SubgroupSize / 32, lane = gl_SubgroupInvocationID % 32, n = p.u[1] / 32, t0 = gl_WorkGroupID.y * TT;
+    uint first = ((gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID) * side + gl_SubgroupInvocationID / 32) * ROWS;
+    uvec4 a[TT][2][2];
+    vec2 unit[TT][2];
+    float less[TT][2];
+    [[unroll]] for (uint t = 0; t < TT; ++t) [[unroll]] for (uint g = 0; g < 2; ++g) {
+        uint at = (min(t0 + t, p.u[2] - 1) * n + 2 * lane + g) * 3;
+        a[t][g][0] = x[at];
+        a[t][g][1] = x[at + 1];
+        uvec4 h = x[at + 2];
+        unit[t][g] = vec2(uintBitsToFloat(h.x), uintBitsToFloat(h.w));
+        less[t][g] = 1.5 * (uintBitsToFloat(h.y) + uintBitsToFloat(h.z));
+    }
+    uvec4 codes[ROWS];
+    uint scales[ROWS];
+    [[unroll]] for (uint r = 0; r < ROWS; ++r) {   // all asked for before any is used
+        uint at = min(first + r, p.u[0] - 1) * p.u[3];
+        codes[r] = w4[(at >> 2) + lane];
+        scales[r] = w[at + 2 * n + lane];
+    }
+    float sum[ROWS * TT];
+    [[unroll]] for (uint i = 0; i < ROWS * TT; ++i) sum[i] = 0.0;
+    [[unroll]] for (uint r = 0; r < ROWS; ++r) {
+        vec2 scale = unpackHalf2x16(scales[r]);
+        [[unroll]] for (uint g = 0; g < 2; ++g) {
+            uvec4 c0 = (uvec4(codes[r][2 * g]) >> uvec4(0, 2, 4, 6)) & 0x03030303u, c1 = (uvec4(codes[r][2 * g + 1]) >> uvec4(0, 2, 4, 6)) & 0x03030303u;
+            [[unroll]] for (uint t = 0; t < TT; ++t) {
+                int d0 = dotPacked4x8EXT(int(c0.x), int(a[t][g][0].x)) + dotPacked4x8EXT(int(c0.y), int(a[t][g][0].y))
+                       + dotPacked4x8EXT(int(c0.z), int(a[t][g][0].z)) + dotPacked4x8EXT(int(c0.w), int(a[t][g][0].w));
+                int d1 = dotPacked4x8EXT(int(c1.x), int(a[t][g][1].x)) + dotPacked4x8EXT(int(c1.y), int(a[t][g][1].y))
+                       + dotPacked4x8EXT(int(c1.z), int(a[t][g][1].z)) + dotPacked4x8EXT(int(c1.w), int(a[t][g][1].w));
+                sum[r * TT + t] += scale[g] * (float(d0) * unit[t][g].x + float(d1) * unit[t][g].y - less[t][g]);
+            }
+        }
+    }
+    [[unroll]] for (uint i = 0; i < ROWS * TT; ++i) sum[i] = subgroupClusteredAdd(sum[i], 32);
+    if (lane != 0) return;
+    [[unroll]] for (uint r = 0; r < ROWS; ++r) if (first + r < p.u[0])
+        [[unroll]] for (uint t = 0; t < TT; ++t) if (t0 + t < p.u[2]) y[(t0 + t) * p.u[0] + first + r] = sum[r * TT + t];
+}
+#endif

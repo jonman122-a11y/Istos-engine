@@ -74,6 +74,7 @@ public:
         else if (words.empty()) for (const double w : own->second.numbers) words.push_back(U(w));
         const auto* output = model_.find("output.weight");
         out_rows_ = rows_of(output ? *output : *embed_, words);
+        dev_.loaded();
 
         std::vector<float> wave(size_t(context_) * turned_);
         const double base = number("rope.freq_base");
@@ -116,6 +117,12 @@ public:
             dev_.upload(wave_, wave.data(), wave.size() * 4);
         }
         plan_ = pictures;
+    }
+    std::vector<Span> cells(U count) const {   // as Model::cells()
+        std::vector<Span> all;
+        const size_t each = size_t(size_) * 2;
+        for (const int buf : {kc_, vc_}) for (U h = 0; h < stored_; ++h) all.push_back({buf, size_t(h) * context_ * each, size_t((std::min)(count, context_)) * each});
+        return all;
     }
     size_t on_card() const { return card_; }
     size_t off_card() const { return host_; }
@@ -327,14 +334,11 @@ private:
             dev_.soft->weights(m.buf, int(m.f->id), t.data, size_t(t.row_bytes()), rows, m.n0, which.empty() ? m.n1 : 1, which.empty() ? nullptr : which.data(), which.size());
             return m;
         }
-        std::vector<U> packed(size_t(rows) * m.row);
-        for (uint64_t r = 0; r < rows; ++r) {
-            const uint64_t from = which.empty() ? r : which[size_t(r)];
-            need(from < t.rows(), "a word of the short list is outside the model's vocabulary");
-            align_row(*m.f, t.data + from * t.row_bytes(), packed.data() + r * m.row, m.n0);
-        }
-        m.buf = room(packed.size(), away);
-        dev_.upload(m.buf, packed.data(), packed.size() * 4);
+        for (const U from : which) need(from < t.rows(), "a word of the short list is outside the model's vocabulary");
+        m.buf = room(size_t(rows) * m.row, away);
+        dev_.load(m.buf, size_t(m.row) * 4, size_t(rows), [f = m.f, n0 = m.n0, words = size_t(m.row), t = &t, which](void* to, size_t first, size_t count) {
+            for (size_t r = first; r < first + count; ++r) align_row(*f, t->data + (which.empty() ? r : which[r]) * t->row_bytes(), static_cast<U*>(to) + (r - first) * words, n0);
+        });
         return m;
     }
     Mat mat(const std::string& name, bool away = false) { return rows_of(draft_.get(name + ".weight"), {}, away); }
@@ -641,7 +645,7 @@ private:
 // Reads words[from..from+count) the model's usual way and gives the drafter the cells of those positions, except that of the last
 // word of the text: the word after it is not known yet. Returns the scores after the last word read; row: where its state is in
 // the model's states.
-inline const std::vector<float>& read_followed(Model& m, Drafter& f, const std::vector<U>& words, size_t from, size_t count, U& row) {
+inline const std::vector<float>& read_followed(Model& m, Drafter& f, const std::vector<U>& words, size_t from, size_t count, U& row, U more = 0) {
     need(count && from + count <= words.size(), "nothing to read");
     const auto before = m.progress;
     size_t done = 0;
@@ -657,7 +661,7 @@ inline const std::vector<float>& read_followed(Model& m, Drafter& f, const std::
         if (before) before(now, count);
     };
     const std::vector<float>* scores = nullptr;
-    try { scores = &m.read(words.data() + from, U(count), U(from)); }
+    try { scores = &m.read(words.data() + from, U(count), U(from), more); }
     catch (...) { m.progress = before; throw; }
     m.progress = before;
     row = last - 1;

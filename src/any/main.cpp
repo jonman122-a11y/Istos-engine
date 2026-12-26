@@ -10,11 +10,13 @@
 //   istos-any --families                               the model families it can run
 //   istos-any --cpu-test                               check the processor's kernels against their plain reference, without a card or a model
 //   istos-any --self-test                              check every program on this card, without a model
-//   options: --max-context N  --gpu N  --keep-mib N  --stop IDS  --profile (time by program)  --slow (only programs that every card has)  --few 0|1 (tests: how a few words are multiplied)
+//   options: --max-context N  --gpu N  --keep-mib N  --park-mib N (--serve: system memory for texts that others took the place of; 0 = none; not given: a quarter of what is free, 3072 at most)  --stop IDS  --profile (time by program)  --slow (only programs that every card has)  --few 0|1 (tests: how a few words are multiplied)
 //            --experts-by OUT.experts (when the model does not fit, keep the experts chosen most often on the card)
 //            --experts-kib N (tests: at most so much of experts on the card)
 //            --whole-inputs (windows of a few words read their inputs in full precision: slower)
 //            --no-int-inputs (large 4 to 6-bit matrices of a few words read half-precision inputs, not 8-bit ones: slower, other words)
+//            --whole-head (the output head is multiplied whole, not guessed from a 2-bit copy first: slower, the same words)
+//            --quick-head-check (tests: with --score and --by, both heads, compared)
 //            --baseline (the preset that changes no words: whole inputs, and nothing timed at load, so that two loads give the same bits)
 //            --stand-in DIR (tests: the programs in DIR, made by tools/any/variant.py, stand in for the built-in ones in this run)
 //            --all-scores (with --time: every score leaves the card, not only the best)
@@ -46,6 +48,8 @@
 #include "cut.hpp"
 #include "variants.hpp"
 #include "draft.hpp"
+#include "parked.hpp"
+#include "devices.hpp"
 #include "selftest.hpp"
 #include "hooks/watch.hpp"
 
@@ -501,6 +505,7 @@ int score(any::Model& m, const std::string& path, U by, bool held) {
     any::need(by <= any::Model::window, "--by is at most " + std::to_string(any::Model::window));
     if (held) any::need(by > 1 && m.set_cuttable(by), "--held needs --by of 2 or more and a model whose words can be taken back");
     std::fflush(stderr);
+    if (any::Model::quick_check && by) m.send_few(true);   // only then does a step take the quick head; the scores below are the whole head's
     std::ifstream file(path);
     any::need(file.good(), "cannot read " + path);
     std::string line, why;
@@ -528,7 +533,8 @@ int score(any::Model& m, const std::string& path, U by, bool held) {
             const U some = (std::min)(by, U(text.size()) - at), mine = held ? 1 + round % some : some;
             std::vector<U> guess(text.begin() + std::ptrdiff_t(at), text.begin() + std::ptrdiff_t(at + some));
             for (U i = mine; i < some; ++i) guess[i] = (guess[i] + 1) % m.vocab;
-            each(at, mine, m.read_each(guess.data(), some, at).data());
+            const auto& got = m.read_each(guess.data(), some, at);
+            each(at, mine, got.empty() ? m.scores(0) : got.data());
             if (held) m.keep_words(mine - 1);
             at += mine;
         }
@@ -560,7 +566,7 @@ bool show(any::Model& m, const std::vector<int64_t>& ids, const std::string& pat
     return false;
 }
 
-int serve(any::Model& m, const std::set<U>& stops, int64_t pad, Drafted* draft) {
+int serve(any::Model& m, const std::set<U>& stops, int64_t pad, Drafted* draft, std::optional<size_t> park) {   // park: see Parked
     namespace qp = qe::protocol;
     qp::InfoFields info;
     info.context = m.context;
@@ -576,20 +582,24 @@ int serve(any::Model& m, const std::set<U>& stops, int64_t pad, Drafted* draft) 
     std::vector<U> held;   // The tokens whose state is on the card.
     std::vector<uint64_t> marks;   // And, under a picture, what each of those cells held.
     qe::hooks::ImagePlan pictures;   // The request's: the model reads it until the next one.
-    struct Kept { size_t at; int slot; };
-    std::vector<Kept> kept;   // Recurrent models: states to return to, oldest first.
+    struct Quiet { any::Model& m; ~Quiet() { m.drop_ahead(); } } quiet{m};   // goes before the pictures do, however this ends
+    std::vector<any::Parked::State> kept;   // Recurrent models: states to return to, oldest first.
     const auto forget = [&](size_t after) {   // States of text that is gone.
         for (size_t i = kept.size(); i-- > 0;) if (kept[i].at > after) { m.let_go(kept[i].slot); kept.erase(kept.begin() + std::ptrdiff_t(i)); }
     };
     const auto keep = [&](size_t at) {
         for (const auto& k : kept) if (k.at == at) return;
         int slot = -1;
+        while (kept.size() > 6) { m.let_go(kept[1].slot); kept.erase(kept.begin() + 1); }   // a text taken back brings its own
         if (kept.size() == 6) {   // The first is the opening that conversations share, so the next one goes.
             slot = kept[1].slot;
             kept.erase(kept.begin() + 1);
         }
         kept.push_back({at, m.keep(slot)});
     };
+    any::Parked parked(m, draft ? &draft->drafter : nullptr, park);
+    bool live = true;   // the recurrent state is that after all of `held`
+    size_t had = 0;   // words of the last request: what follows them in `held` is its reply
     std::string line;
     // The pages of what the card holds go in the first quiet spell, on a thread of their own. Taking them out takes a second
     // for a large model: during the load it made the load that much longer, and right after it the first request.
@@ -599,11 +609,12 @@ int serve(any::Model& m, const std::set<U>& stops, int64_t pad, Drafted* draft) 
             m.give_back_pages();
             if (draft) draft->drafter.give_back_pages();
         });
+        while (parked.holds() && lines.quiet(std::chrono::seconds(5))) parked.make_room();   // another program may need the memory while nothing is asked here
         if (!lines.next(line)) break;
         auto c = qp::parse_command(line);
         if (c.kind == qp::CommandKind::Quit) break;
         if (c.kind == qp::CommandKind::Stop) continue;
-        if (c.kind == qp::CommandKind::Reset) { held.clear(); marks.clear(); forget(0); m.go_back(-1); say("RESET ok\n"); continue; }
+        if (c.kind == qp::CommandKind::Reset) { held.clear(); marks.clear(); forget(0); parked.clear(); m.go_back(-1); say("RESET ok\n"); continue; }
         if (!c.error.empty()) { say(qp::err_line(c.error)); continue; }
         if (c.kind != qp::CommandKind::Gen) { say(qp::err_line("this engine only writes text")); continue; }
         const auto& g = c.gen;
@@ -611,7 +622,7 @@ int serve(any::Model& m, const std::set<U>& stops, int64_t pad, Drafted* draft) 
         std::vector<float> bias;
         if (why.empty() && g.adapter) why = "this engine has no adapters";
         if (why.empty() && g.logit_bias) qp::parse_logit_bias(*g.logit_bias, m.vocab, bias, why);
-        m.see(nullptr);
+        m.see(nullptr);   // waits for what a stopped read may still be making ready from the pictures
         pictures = {};
         if (why.empty() && g.image) show(m, g.ids, g.embeddings_path, pad, pictures, why);
         if (draft) draft->drafter.see(why.empty() && g.image ? &pictures : nullptr);
@@ -622,17 +633,51 @@ int serve(any::Model& m, const std::set<U>& stops, int64_t pad, Drafted* draft) 
             const std::vector<U> ask(g.ids.begin(), g.ids.end());
             std::vector<uint64_t> asked(ask.size());
             for (size_t i = 0; i < ask.size(); ++i) asked[i] = mark(pictures, i, m.width);
+            if (parked.on()) {   // Another text takes this one's place: it is put away, and the new one taken back if it was here before.
+                parked.make_room();
+                const size_t with = any::Parked::shared(held, marks, ask, asked);
+                const auto back = parked.find(ask, asked, with == held.size() ? with : parked.start(kept, held.size(), with));
+                bool away = (std::min)(had, held.size()) >= with + any::Parked::least;   // more than its reply would be lost
+                const auto t = Clock::now();
+                const size_t was = held.size();
+                const bool came = back != parked.none();
+                if (away) {
+                    any::Parked::Text old;
+                    if (m.recurrent()) {
+                        for (const auto& k : kept) if (k.at > with && k.at < held.size()) old.states.push_back(k);
+                        std::erase_if(kept, [&](const auto& k) { return k.at > with; });
+                        while (old.states.size() > 2) { m.let_go(old.states.front().slot); old.states.erase(old.states.begin()); }
+                        old.states.push_back({held.size(), m.keep(-1)});
+                    }
+                    old.words = held;
+                    old.marks = marks;
+                    away = parked.put(std::move(old), back);
+                }
+                if (came) {
+                    auto old = parked.take(back);
+                    const size_t both = any::Parked::shared(held, marks, old.words, old.marks);
+                    forget(both);     // the states of what the two begin with hold for either
+                    if (m.recurrent()) for (const auto& s : old.states) { if (std::none_of(kept.begin(), kept.end(), [&](const auto& k) { return k.at == s.at; })) kept.push_back(s); else m.let_go(s.slot); }
+                    held = std::move(old.words);
+                    marks = std::move(old.marks);
+                    live = false;
+                }
+                if (away || came) std::fprintf(stderr, "istos-any: %s in %.0f ms; %zu texts are put away\n",
+                                                (std::string(away ? std::to_string(was) + " words put away" : "") + (away && came ? ", " : "") + (!came ? "" : std::to_string(held.size()) + " taken back")).c_str(), ms(t), parked.count());
+            }
+            had = ask.size();
             size_t same = 0;
             while (same < held.size() && same + 1 < ask.size() && held[same] == ask[same] && marks[same] == asked[same]) ++same;
             if (held.size() - same > m.slack()) same = 0;
             const size_t parted = same;   // Where this text leaves the last one: likely the end of a shared opening.
-            if (m.recurrent() && same < held.size()) {
+            if (m.recurrent() && (same < held.size() || !live)) {
                 int slot = -1;
                 size_t best = 0;
                 for (const auto& k : kept) if (k.at <= same && k.at > best) { best = k.at; slot = k.slot; }
                 m.go_back(slot);
                 forget(same);
                 same = best;
+                live = true;
             }
             held.resize(same);
             marks.resize(same);
@@ -642,17 +687,28 @@ int serve(any::Model& m, const std::set<U>& stops, int64_t pad, Drafted* draft) 
             bool cut = false;
             Chooser choose(m, g, bias, g.seed ? g.seed : std::random_device{}());
             U row = 0;     // with drafts: where the state of the last word read is
-            for (size_t at = same; at < ask.size() && !cut;) {
+            // The end of the first message, which holds the instructions: the next conversation opens with the same ones, and has only
+            // to read what follows if the state is kept here now.
+            size_t opening = 0;
+            while (opening < ask.size() && !stops.count(ask[opening])) ++opening;
+            opening = opening + 1 < ask.size() && opening >= 128 ? opening + 1 : 0;
+            const auto until = [&](size_t at) {
                 size_t stop = ask.size();
                 if (m.recurrent()) {   // Stop where a later text is likely to part: here, shortly before the end, and at the end.
                     const size_t early = ask.size() > 1024 ? ask.size() - 512 : 0;
                     stop = at + 1 < ask.size() ? ask.size() - 1 : ask.size();
                     if (at < early) stop = early;
                     if (at < parted && parted < stop) stop = parted;
+                    if (at < opening && opening < stop) stop = opening;
                 }
-                const U n = U((std::min)(size_t(m.chunk) * 4, stop - at));
-                if (draft) any::read_followed(m, draft->drafter, ask, at, n, row);
-                else m.read(ask.data() + at, n, U(at));
+                return stop;
+            };
+            const auto piece = [&](size_t at) { return U(at < ask.size() ? (std::min)(size_t((std::min)(m.chunk * 4, (std::max)(m.chunk, 4096u))), until(at) - at) : 0); };
+            for (size_t at = same; at < ask.size() && !cut;) {
+                const size_t stop = until(at);
+                const U n = piece(at), more = piece(at + n);
+                if (draft) any::read_followed(m, draft->drafter, ask, at, n, row, more);
+                else m.read(ask.data() + at, n, U(at), more);
                 at += n;
                 held.insert(held.end(), ask.begin() + std::ptrdiff_t(at - n), ask.begin() + std::ptrdiff_t(at));
                 marks.insert(marks.end(), asked.begin() + std::ptrdiff_t(at - n), asked.begin() + std::ptrdiff_t(at));
@@ -734,15 +790,23 @@ int main(int argc, char** argv) {
     std::set<U> stops;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
-        if (a == "--serve" || a == "--slow" || a == "--kv8" || a == "--self-test" || a == "--speed" || a == "--profile" || a == "--families" || a == "--whole-inputs" || a == "--no-int-inputs" || a == "--all-scores" || a == "--baseline" || a == "--no-kept" || a == "--all-cells" || a == "--window-together" || a == "--cpu" || a == "--cpu-test") o[a] = "1";
-        else if (i + 1 < argc && (a == "--model" || a == "--check" || a == "--score" || a == "--steps" || a == "--max-context" || a == "--gpu" || a == "--few" || a == "--keep-mib" || a == "--stop" ||
+        if (a == "--serve" || a == "--slow" || a == "--kv8" || a == "--self-test" || a == "--speed" || a == "--profile" || a == "--families" || a == "--whole-inputs" || a == "--no-int-inputs" || a == "--whole-head" || a == "--quick-head-check" || a == "--all-scores" || a == "--baseline" || a == "--no-kept" || a == "--all-cells" || a == "--window-together" || a == "--cpu" || a == "--cpu-test" || a == "--devices") o[a] = "1";
+        else if (i + 1 < argc && (a == "--model" || a == "--check" || a == "--score" || a == "--steps" || a == "--max-context" || a == "--gpu" || a == "--few" || a == "--keep-mib" || a == "--park-mib" || a == "--stop" ||
                                  a == "--watch" || a == "--to" || a == "--kept-most" || a == "--cut" || a == "--layers" || a == "--unpack" || a == "--tables" || a == "--stand-in" || a == "--chunk" || a == "--by" || a == "--held" || a == "--time" || a == "--variants" || a == "--rounds" || a == "--ids" || a == "--pictures" || a == "--draft" || a == "--drafts" || a == "--sure" || a == "--draft-away" || a == "--copy" || a == "--match" || a == "--experts-by" || a == "--experts-kib" || a == "--count-experts")) o[a] = argv[++i];
             else if (a == "--paths") o[a] = "1";
         else { std::fprintf(stderr, "unknown argument %s\n", a.c_str()); return 2; }
     }
+#ifdef _MSC_VER   // opened at its first use (CMakeLists.txt), which without the file would end the program without a word
+    if (!o.count("--cpu") && !o.count("--cpu-test") && !o.count("--families") && !LoadLibraryA("vulkan-1.dll")) {
+        if (o.count("--devices")) return 0;   // none
+        std::fprintf(stderr, "this PC has no Vulkan driver (vulkan-1.dll); --cpu runs without a graphics card\n");
+        return 1;
+    }
+#endif
     try {
         const auto number = [&](const char* k, int other) { return o.count(k) ? std::stoi(o[k]) : other; };
         if (o.count("--families")) { for (const auto& f : any::families()) std::printf("%s\n", f.first.c_str()); return 0; }
+        if (o.count("--devices")) return any::list_devices();
         if (o.count("--cpu-test")) return any::cpu::check_kernels() ? 1 : 0;
         if (o.count("--self-test")) return any::self_test(number("--gpu", 0));
         if (o.count("--speed")) return any::speed_test(number("--gpu", 0));
@@ -763,6 +827,8 @@ int main(int argc, char** argv) {
         any::Model::listed_reads = !o.count("--all-cells");
         any::Model::window_together = o.count("--window-together") != 0;
         if (o.count("--kept-most")) any::Keeping::most = size_t((std::max)(1, number("--kept-most", 4096)));
+        any::Model::quick_check = o.count("--quick-head-check") != 0;
+        any::Model::quick_head = !o.count("--whole-head");
         any::Model::half_inputs = !o.count("--whole-inputs") && !any::Model::baseline;
         any::Model::int_inputs = any::Model::half_inputs && !o.count("--no-int-inputs");   // whole inputs are not rounded to bytes either
         const size_t keep = size_t(number("--keep-mib", 1024)) + (!o.count("--draft") ? 0 : number("--draft-away", -1) == 0 ? 1024 : any::Drafter::least_room(U(number("--max-context", 8192))) >> 20);     // the drafter's room
@@ -773,8 +839,8 @@ int main(int argc, char** argv) {
         m.profile = o.count("--profile") != 0;
         // The token that stands for a picture's cells.
         const auto pad = int64_t(any::File(o["--model"]).number(m.arch + ".ple.image_token_id", qe::protocol::kImagePadToken));
-        std::fprintf(stderr, "%s on %s: %u layers, context %u, %zu MiB on the card, %zu MiB in system memory, loaded in %.1f s%s\n",
-                     m.arch.c_str(), m.device.c_str(), m.layers, m.context, m.on_card >> 20, m.off_card >> 20, ms(t) / 1000, ways(m).c_str());
+        std::fprintf(stderr, "%s on %s: %u layers, context %u, %zu MiB on the card, %zu MiB in system memory, loaded in %.1f s (weights %.1f, trials of matrices %.1f, programs and trials of words %.1f)%s\n",
+                     m.arch.c_str(), m.device.c_str(), m.layers, m.context, m.on_card >> 20, m.off_card >> 20, ms(t) / 1000, m.load_s[0], m.load_s[1], m.load_s[2], ways(m).c_str());
         if (o.count("--watch")) {
             any::need(o.count("--to") != 0, "--to PREFIX is needed");
             struct Seen : qe::hooks::Watched {
@@ -811,7 +877,7 @@ int main(int argc, char** argv) {
         }
         if (o.count("--time")) m.send_few(!o.count("--all-scores"));     // as replies are written
         if (o.count("--time")) return timing(m, o["--time"], o.count("--ids") ? o["--ids"] : "");
-        if (o.count("--score")) return score(m, o["--score"], U(number("--by", 0)), number("--held", 0) != 0);
+        if (o.count("--score")) { const int done = score(m, o["--score"], U(number("--by", 0)), number("--held", 0) != 0); m.say_quick(); return done; }
         std::unique_ptr<Drafted> draft;
         any::need(o.count("--draft") || !(o.count("--copy") || o.count("--match")), "--copy and --match need --draft");
         if (o.count("--draft")) {
@@ -830,7 +896,7 @@ int main(int argc, char** argv) {
             // Holds 6 GiB of the PC's memory free (QE_WS_TRIM_BELOW_GIB) by letting go of the files' pages: the word table's gather with use.
             // What give_back_pages() returns after a load it returns whatever is free. Not with --cpu, which computes from those pages.
             if (!o.count("--cpu")) qe::ws_trim::start();
-            return serve(m, stops, pad, draft.get());
+            return serve(m, stops, pad, draft.get(), o.count("--park-mib") ? std::optional(size_t((std::max)(0, number("--park-mib", 0))) << 20) : std::nullopt);
         }
         if (!draft && !o.count("--paths")) return check(m, o.count("--check") ? o["--check"] : "1", number("--steps", 1));
         std::vector<int64_t> found;

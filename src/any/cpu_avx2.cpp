@@ -350,8 +350,87 @@ void group_sums(const float* x, uint32_t groups, float* sx) {
     }
 }
 
+// The loops between the products. Lengths that sixteen does not divide are rare and go to the plain kernels.
+float blend(float* state, const float* own, float open, const float* more, float shared, size_t n) {
+    if (n % 16) return scalar_kernels.blend(state, own, open, more, shared, n);
+    __m256 q[2] = {_mm256_setzero_ps(), _mm256_setzero_ps()};
+    const __m256 a = _mm256_set1_ps(open), b = _mm256_set1_ps(shared);
+    for (size_t i = 0; i < n; i += 16) for (int h = 0; h < 2; ++h) {
+        const size_t at = i + 8 * h;
+        __m256 v = _mm256_add_ps(_mm256_loadu_ps(state + at), _mm256_mul_ps(a, _mm256_loadu_ps(own + at)));
+        if (more) v = _mm256_add_ps(v, _mm256_mul_ps(b, _mm256_loadu_ps(more + at)));
+        _mm256_storeu_ps(state + at, v);
+        q[h] = _mm256_add_ps(q[h], _mm256_mul_ps(v, v));
+    }
+    return fold(q[0], q[1]);
+}
+
+void scaled(const float* x, float scale, const float* w, float* out, uint16_t* halves, size_t n) {
+    if (n % 16) return scalar_kernels.scaled(x, scale, w, out, halves, n);
+    const __m256 by = _mm256_set1_ps(scale), top = _mm256_set1_ps(65504.0f), low = _mm256_set1_ps(-65504.0f), part = _mm256_set1_ps(1.0f / 32.0f);
+    const __m256i whole = _mm256_set1_epi32(0x7f800000), up = _mm256_set1_epi32(0x1000), cut = _mm256_set1_epi32(int(0xffffe000u));
+    for (size_t i = 0; i < n; i += 8) {
+        const __m256 v = _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(x + i), by), _mm256_loadu_ps(w + i));
+        _mm256_storeu_ps(out + i, v);
+        if (!halves) continue;
+        const __m256i odd = _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_castps_si256(v), whole), whole);
+        const __m256 c = _mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(v, part), low), top);
+        const __m256i bits = _mm256_and_si256(_mm256_add_epi32(_mm256_castps_si256(c), up), cut);
+        const __m128i h = _mm256_cvtps_ph(_mm256_castsi256_ps(bits), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        const __m128i which = _mm_packs_epi32(_mm256_castsi256_si128(odd), _mm256_extracti128_si256(odd, 1));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(halves + i), _mm_blendv_epi8(h, _mm_set1_epi16(0x7e00), which));
+    }
+}
+
+void decay(float* s, float keep, const float* k, const float* q, size_t n, float* known, float* said) {
+    if (n % 16) return scalar_kernels.decay(s, keep, k, q, n, known, said);
+    __m256 a[2] = {_mm256_setzero_ps(), _mm256_setzero_ps()}, b[2] = {_mm256_setzero_ps(), _mm256_setzero_ps()};
+    const __m256 by = _mm256_set1_ps(keep);
+    for (size_t i = 0; i < n; i += 16) for (int h = 0; h < 2; ++h) {
+        const size_t at = i + 8 * h;
+        const __m256 v = _mm256_mul_ps(_mm256_loadu_ps(s + at), by);
+        _mm256_storeu_ps(s + at, v);
+        a[h] = _mm256_add_ps(a[h], _mm256_mul_ps(v, _mm256_loadu_ps(k + at)));
+        b[h] = _mm256_add_ps(b[h], _mm256_mul_ps(v, _mm256_loadu_ps(q + at)));
+    }
+    *known = fold(a[0], a[1]);
+    *said = fold(b[0], b[1]);
+}
+
+void add(float* s, float step, const float* k, size_t n) {
+    if (n % 16) return scalar_kernels.add(s, step, k, n);
+    const __m256 by = _mm256_set1_ps(step);
+    for (size_t i = 0; i < n; i += 8) _mm256_storeu_ps(s + i, _mm256_add_ps(_mm256_loadu_ps(s + i), _mm256_mul_ps(by, _mm256_loadu_ps(k + i))));
+}
+
+// A group of 32 weights at a time, the look-ups as gathers, where that is faster than one after another: 2.1 against 2.8 ns a group of
+// IQ3_S, 1.4 against 1.6 of IQ2_S, but 2.8 against 1.7 of IQ3_XXS and 2.2 against 1.2 of IQ2_XXS (MEASURED, 9800X3D, one thread).
+void unpack(const Grids& t, Form form, const uint8_t* p, uint32_t blocks, size_t block_bytes, uint8_t* codes) {
+    if (form != Form::iq3_s && form != Form::iq2_s) return scalar_kernels.unpack(t, form, p, blocks, block_bytes, codes);
+    const auto word = [](const uint8_t* q) { int v; std::memcpy(&v, q, 4); return v; };
+    const __m256i spread = _mm256_set_epi64x(0x0303030303030303, 0x0202020202020202, 0x0101010101010101, 0), bit = _mm256_set1_epi64x(int64_t(0x8040201008040201));
+    const auto put = [&](__m256i v, int negative, uint8_t* to) {
+        const __m256i mine = _mm256_and_si256(_mm256_shuffle_epi8(_mm256_set1_epi32(negative), spread), bit);
+        v = _mm256_or_si256(v, _mm256_and_si256(_mm256_cmpeq_epi8(mine, bit), _mm256_set1_epi8(8)));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(to), _mm_or_si128(_mm256_castsi256_si128(v), _mm_slli_epi16(_mm256_extracti128_si256(v, 1), 4)));   // no code is above 15
+    };
+    if (form == Form::iq3_s) {
+        for (; blocks; --blocks, p += block_bytes) for (uint32_t g = 0; g < 8; ++g, codes += 64) {
+            const __m256i high = _mm256_and_si256(_mm256_sllv_epi32(_mm256_set1_epi32(p[66 + g]), _mm256_setr_epi32(8, 7, 6, 5, 4, 3, 2, 1)), _mm256_set1_epi32(256));
+            const __m256i i = _mm256_or_si256(high, _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(p + 2 + 8 * g))));
+            put(_mm256_i32gather_epi32(reinterpret_cast<const int*>(t.iq3_s), i, 4), word(p + 74 + 4 * g), codes);
+        }
+        return;
+    }
+    for (; blocks; --blocks, p += block_bytes) for (uint32_t g = 0; g < 8; ++g, codes += 64) {
+        const __m128i high = _mm_and_si128(_mm_srlv_epi32(_mm_set1_epi32(int(p[66 + g]) << 8), _mm_setr_epi32(0, 2, 4, 6)), _mm_set1_epi32(0x300));
+        const __m128i i = _mm_or_si128(high, _mm_cvtepu8_epi32(_mm_cvtsi32_si128(word(p + 2 + 4 * g))));
+        put(_mm256_i32gather_epi64(reinterpret_cast<const long long*>(t.iq2_s), i, 8), word(p + 34 + 4 * g), codes);
+    }
+}
+
 }  // namespace
 
-const Kernels avx2_kernels = {"avx2", dot, sums, rows, floats, group_sums};
+const Kernels avx2_kernels = {"avx2", unpack, dot, sums, rows, floats, group_sums, blend, scaled, decay, add};
 
 }  // namespace any::cpu

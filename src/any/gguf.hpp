@@ -12,6 +12,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
+#include "from_drive.hpp"
 #include "grids.h"
 #include "half.hpp"
 #include <bit>
@@ -267,20 +268,7 @@ struct Tensor {
 
 // Takes the whole pages of a tensor that has been copied to where it is used out of the working set: the file stays mapped,
 // and what is read again comes back from the file cache or the file.
-inline void give_back(const Tensor& t) {
-#ifdef _WIN32
-    const uintptr_t page = 4096;
-#else
-    const uintptr_t page = uintptr_t(sysconf(_SC_PAGESIZE));
-#endif
-    const uintptr_t from = (uintptr_t(t.data) + page - 1) / page * page, to = (uintptr_t(t.data) + t.row_bytes() * t.rows()) / page * page;
-    if (to <= from) return;
-#ifdef _WIN32
-    VirtualUnlock(reinterpret_cast<void*>(from), to - from);   // of pages that are not locked, this only does that
-#else
-    madvise(reinterpret_cast<void*>(from), to - from, MADV_DONTNEED);
-#endif
-}
+inline void give_back(const Tensor& t) { let_go({t.data, size_t(t.row_bytes() * t.rows())}); }
 
 // The file's bytes in memory. An object of its own, so that they are let go too when File refuses what it reads.
 class Mapped {

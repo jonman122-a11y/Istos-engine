@@ -20,7 +20,46 @@ layout(std430, binding = 2) writeonly buffer Y { float y[]; };
 layout(std430, binding = 3) readonly buffer Ids { uint ids[]; };
 layout(push_constant) uniform Push { uint n0, n1, T, x0, y0, xStep, yStep, rowWords, expertWords, share, cycle; } p;
 #include "weights.glsl"
-#ifdef TILE
+#ifdef SQUARE   // TILE for 64 inputs a workgroup, each lane a square of 4 rows by 4 inputs: two reads of shared memory feed 16 products.
+// The next 32 columns are asked for before these are used. The sums are added in TILE's order, but the last bit may round another way. The first half of the workgroup's reads are
+// weights, so 32 rows and 64 inputs of 8 groups of four numbers are 6 reads a lane.
+shared vec4 sw[32 * 9], sx[32 * 17];   // [column][row / 4], [column][input / 4]: columns start in different banks
+void main() {
+    uint me = gl_LocalInvocationIndex, row0 = gl_WorkGroupID.x * 32, t0 = gl_WorkGroupID.y * 64, wide = p.n0 >> 2;
+    uint r = me & 7u, t = me >> 3;
+    vec4 a[4], next_[6];
+    [[unroll]] for (uint c = 0; c < 4; ++c) a[c] = vec4(0);
+#define ASK(k) [[unroll]] for (uint i = 0; i < 6; ++i) { \
+        uint at = me + i * 128, n = (at >> 3) & 63u, j = (k) + (at & 7u); \
+        if (i < 2) next_[i] = row0 + n < p.n1 && j < wide ? uintBitsToFloat(w4[(row0 + n) * (p.rowWords >> 2) + j]) : vec4(0); \
+        else { n = (at - 256) >> 3; next_[i] = t0 + n < p.T && j < wide ? x[p.x0 + (t0 + n) * p.xStep + j] : vec4(0); } }
+    ASK(0)
+    for (uint k = 0; k < wide; k += 8) {
+        vec4 got[6] = next_;
+        barrier();   // the columns before have been used
+        [[unroll]] for (uint i = 0; i < 6; ++i) [[unroll]] for (uint c = 0; c < 4; ++c) {
+            uint at = me + (i < 2 ? i : i - 2) * 128, n = at >> 3, col = (at & 7u) * 4 + c;
+            if (i < 2) sw[col * 9 + (n >> 2)][n & 3u] = got[i][c];
+            else sx[col * 17 + (n >> 2)][n & 3u] = got[i][c];
+        }
+        if (k + 8 < wide) ASK(k + 8)
+        barrier();
+        [[unroll]] for (uint j = 0; j < 8; ++j) {
+            vec4 leaf[4];
+            [[unroll]] for (uint c = 0; c < 4; ++c) {
+                vec4 u = sw[(j * 4 + c) * 9 + r], v = sx[(j * 4 + c) * 17 + t];
+                [[unroll]] for (uint i = 0; i < 4; ++i) leaf[i] = c == 0 ? u * v[i] : fma(u, vec4(v[i]), leaf[i]);
+            }
+            [[unroll]] for (uint i = 0; i < 4; ++i) a[i] += leaf[i];
+        }
+    }
+    [[unroll]] for (uint i = 0; i < 4; ++i) {
+        if (t0 + t * 4 + i >= p.T) break;
+        uint at = p.y0 + (t0 + t * 4 + i) * p.yStep + row0 + r * 4;
+        [[unroll]] for (uint n = 0; n < 4; ++n) if (row0 + r * 4 + n < p.n1) y[at + n] = a[i][n];
+    }
+}
+#elif defined(TILE)
 shared vec4 sw[32 * 8], sx[32 * 8];
 void main() {
     uint me = gl_LocalInvocationIndex, row0 = gl_WorkGroupID.x * 32, t0 = gl_WorkGroupID.y * 32;
