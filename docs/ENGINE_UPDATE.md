@@ -2,6 +2,14 @@
 
 This update expands Qwen4 decoding and adds a standalone vision encoder, CPU model inspection tools and recovery tests. It includes source and synthetic fixtures. Bring your own compatible checkpoints, tokenizer, packs and profiles.
 
+## Windows Desktop Preview 3.8
+
+[Download the Windows ZIP and checksum](https://github.com/jonman122-a11y/Istos-engine/releases/tag/v0.1.0-preview.3.8). Preview 3.7 offers it by itself. From older versions, extract the entire ZIP into a new folder and open **Istos.exe**. Models and settings stay where they are.
+
+- **Built-in Qwen4 without an NVIDIA card**, on the processor or on AMD or Intel graphics. Istos times what the PC has once and keeps the fastest. Not tried on a PC with 16 GB or on a separate AMD or Intel card.
+- **Two engines on NVIDIA cards.** With the drafter downloaded, Automatic keeps the one that finishes a reply sooner.
+- **Web search without a key**, several chats at once, thinking levels, and words that show while they are written.
+
 ## Windows Desktop Preview 3.7
 
 [Download the Windows ZIP and checksum](https://github.com/jonman122-a11y/Istos-engine/releases/tag/v0.1.0-preview.3.7). Extract the entire ZIP into a new folder and open **Istos.exe**. Models and settings from 3.6 stay where they are. The engine programs are the same as in 3.6.
