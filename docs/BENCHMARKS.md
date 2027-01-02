@@ -4,6 +4,71 @@ The project measured these builds on Windows 11 with a Ryzen 7 9800X3D and one 2
 
 ## Qwen4 on an RTX 3090
 
+### Desktop 3.9 matched comparison
+
+**CUDA was faster to the first token. Vulkan generated the rest of the reply faster.** With 119,054 input tokens and 1,792 output tokens per pass, prompt processing dominated total time. The result can change with shorter prompts or longer replies.
+
+| Engine | Drafting | 4,096-token input (tok/s) | Decode (tok/s) | Full set (s) |
+| --- | --- | ---: | ---: | ---: |
+| CUDA | Off | 4,532.5 | 168.6 | 35.68 |
+| CUDA | On | 4,471.9 | 266.9 | 31.95 |
+| Vulkan | Off | 3,478.3 | 186.0 | 42.83 |
+| Vulkan | On | 3,376.1 | 311.7 | 40.07 |
+
+#### Prompt processing in input tokens per second
+
+The column labels indicate whether drafting was enabled. Both engines reported zero reused tokens.
+
+| Prompt length | CUDA off | CUDA on | Vulkan off | Vulkan on |
+| ---: | ---: | ---: | ---: | ---: |
+| 3,000 | 4,270.6 | 4,218.5 | 3,504.8 | 3,389.2 |
+| 4,096 | 4,532.5 | 4,471.9 | 3,478.3 | 3,376.1 |
+| 20,000 | 4,788.8 | 4,776.6 | 3,627.2 | 3,540.5 |
+| 64,862 | 4,796.5 | 4,759.0 | 3,611.6 | 3,486.4 |
+
+#### Time to first token in milliseconds
+
+Measured at the client from sending the input to receiving the first token. Lower is faster.
+
+| Prompt length | CUDA off | CUDA on | Vulkan off | Vulkan on |
+| ---: | ---: | ---: | ---: | ---: |
+| 3,000 | 703 | 712 | 871 | 902 |
+| 4,096 | 904 | 916 | 1,198 | 1,241 |
+| 20,000 | 4,177 | 4,189 | 5,556 | 5,711 |
+| 64,862 | 13,524 | 13,630 | 17,982 | 18,630 |
+
+#### Generation in output tokens per second
+
+Measured from the first token to the last, excluding the first token from the count.
+
+| Prompt length | CUDA off | CUDA on | Vulkan off | Vulkan on |
+| ---: | ---: | ---: | ---: | ---: |
+| 3,000 | 170.4 | 253.6 | 187.1 | 335.0 |
+| 4,096 | 170.8 | 290.4 | 186.4 | 358.9 |
+| 20,000 | 168.3 | 288.3 | 186.9 | 299.5 |
+| 64,862 | 161.2 | 221.4 | 181.2 | 236.3 |
+
+#### Total seconds per request
+
+With drafting on, Vulkan narrowly led at 3,000 tokens on average. That lead came from the planning prompt. CUDA finished the 3,000-token code request sooner and led on both tasks at 4,096 and 20,000 tokens. The longest prompt had only a planning task.
+
+| Prompt length | CUDA off | CUDA on | Vulkan off | Vulkan on |
+| ---: | ---: | ---: | ---: | ---: |
+| 3,000 | 2.20 | 1.72 | 2.23 | 1.66 |
+| 4,096 | 2.40 | 1.80 | 2.57 | 1.95 |
+| 20,000 | 5.69 | 5.07 | 6.92 | 6.56 |
+| 64,862 | 15.11 | 14.78 | 19.39 | 19.71 |
+
+#### How we tested
+
+- We ran the two [Windows Preview 3.9](https://github.com/IstosEngine/Istos-engine/releases/tag/v0.1.0-preview.3.9) workers on the same RTX 3090 (driver 610.88), one request at a time. Both used SC117 Qwen4-35B-A3B IQ3_XXS, the same token IDs and lookup tables, greedy generation, a 73,728-token window and int8 KV.
+- Each pass used one synthetic planning task and one Python task at each of 3,000, 4,096 and 20,000 tokens, plus a 64,862-token planning task. Each request had a distinct first token and zero reused prefix tokens. All 56 replies reached 256 tokens. We excluded model loading and a 1,024-token warm-up prompt per load.
+- We tested CUDA off, Vulkan on, CUDA on and Vulkan off, then reversed both the settings order and prompt order with fresh loads. Rates divide pooled tokens by total time. The full-set column averages the two sums of request times. All generation rates use the same client clock. Prompt rates use the worker timers, which can differ slightly in where they stop.
+- CUDA used the same 9,400 expert-cache setting and optimized kernels in both settings. Its native MTP drafter could propose three extra tokens. Vulkan used a 1,024 MiB reserve and its trained 40,000-token drafter with up to three proposals and the default context-copy option. Qwen4 verified proposals in both engines. The drafting comparison includes the different helpers each engine ships with.
+- All seven generated token sequences matched between drafting on and off for each engine in both passes. None matched across engines. This test measures speed and repeatability. We did not grade answers.
+
+## Earlier Qwen4 development measurements
+
 These measurements come from development builds of Istos running Qwen4-35B-A3B. They describe single-stream engine speed after loading. Desktop startup, tool calls and time to a correct answer are separate measurements. The CUDA and Vulkan experiments used different workloads, context windows and drafters.
 
 ### CUDA with native multi-token prediction

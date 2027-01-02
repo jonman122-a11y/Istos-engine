@@ -6,7 +6,7 @@
 </h1>
 
 <p align="center">
-  Chat with local models on Windows using CUDA, Vulkan or an AVX2 CPU.
+  Run local models on Windows with Vulkan, CUDA or an AVX2 CPU.
 </p>
 
 <p align="center">
@@ -16,22 +16,22 @@
   <a href="docs/ENGINE_UPDATE.md">Updates</a>
 </p>
 
+**Run Qwen4 without CUDA.** Istos includes a [Vulkan engine](src/any/README.md) for compatible NVIDIA, AMD and Intel GPUs. It needs Vulkan 1.1 or later, compute subgroup arithmetic, `VK_EXT_memory_budget` and enough memory for the chosen model. We tested Desktop 3.9 on an RTX 3090. Qwen4 also ran on an AMD integrated GPU in development. Discrete Radeon and Intel GPUs still need testing.
+
 <a name="qwen4-decoding-with-speculative-verification"></a>
 
 ## Qwen4-35B-A3B · RTX 3090
 
-**Qwen4 generated 312.8 tokens/s with drafting and 180.0 without it** in our CUDA IQ3_XXS test. With or without drafting, Qwen4 produced the same tokens for each of the eight prompts. A drafter proposes extra tokens and Qwen4 checks them before returning the answer.
+**CUDA read prompts faster. Vulkan generated replies faster.** With drafting on, Vulkan generated 17% more tokens per second. CUDA finished the full set 20% sooner because the prompts were long. We ran [Desktop 3.9](#get-started) with the same IQ3_XXS weights and seven prompts on one 24 GB RTX 3090.
 
-| Generation speed (tokens/s) | Drafting off | Drafting on |
-| --- | ---: | ---: |
-| CUDA · IQ3_XXS · short prompts | 180.0 | **312.8** |
-| CUDA · UD-Q4_K_M · short prompts | 160.1 | **260.3** |
-| Vulkan · IQ3_XXS · everyday questions | 189.5–195.7 | **297.5–304.7** |
-| Vulkan · IQ3_XXS · code | 190.9–196.2 | **379.5–387.5** |
+| Engine | Drafting | 4,096-token input (tok/s) | Decode (tok/s) | Full set (s) |
+| --- | --- | ---: | ---: | ---: |
+| CUDA | Off | 4,532.5 | 168.6 | 35.68 |
+| CUDA | On | 4,471.9 | 266.9 | 31.95 |
+| Vulkan | Off | 3,478.3 | 186.0 | 42.83 |
+| Vulkan | On | 3,376.1 | 311.7 | 40.07 |
 
-**Prompt processing** averaged **4,270 input tokens/s** on a separate 4,096-token CUDA IQ3_XXS test.
-
-We measured development builds on one 24 GB RTX 3090 and a Ryzen 7 9800X3D running Windows 11, one request at a time. CUDA shows averages and Vulkan shows the range of two runs. Compare drafting off and on within each row because the engines used different prompts and drafters. [Test settings and limits](docs/BENCHMARKS.md#qwen4-on-an-rtx-3090)
+The decode column pools all seven prompts, with 256 new tokens each. Full set time includes reading the prompts and writing the replies, averaged over two runs. Both engines reproduced their own answers with drafting on and off. Their answers differed from each other. [All four prompt lengths, first-token times and test settings](docs/BENCHMARKS.md#qwen4-on-an-rtx-3090)
 
 ## Get started
 
