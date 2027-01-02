@@ -24,7 +24,7 @@
 | [**Vulkan**](src/any/README.md) | **NVIDIA, AMD and Intel** | RTX 3090 in Desktop 3.9 and AMD integrated graphics in development |
 | **CUDA** | **NVIDIA only** | RTX 3090 in the comparison below |
 
-**Qwen4 IQ3_XXS runs on Vulkan without CUDA.** Istos 3.9 uses one GPU per model and cannot pool VRAM across cards. Discrete Radeon and Intel GPUs still need testing.
+**Qwen4 IQ3_XXS runs on Vulkan without CUDA.** Desktop lists each detected GPU and its available memory under **This computer**. Integrated graphics can share system RAM. Istos uses one GPU per model and cannot pool VRAM across cards. Discrete Radeon and Intel GPUs still need testing.
 
 Vulkan requires version 1.1 or newer, compute subgroup arithmetic, `VK_EXT_memory_budget` and enough memory for the model.
 
@@ -32,7 +32,7 @@ Vulkan requires version 1.1 or newer, compute subgroup arithmetic, `VK_EXT_memor
 
 ## Qwen4-35B-A3B · RTX 3090
 
-**CUDA read prompts faster. Vulkan generated replies faster.** With drafting on, Vulkan generated 17% more tokens per second. CUDA finished the full set 20% sooner because the prompts were long. We ran [Desktop 3.9](#get-started) with the same IQ3_XXS weights and seven prompts on one 24 GB RTX 3090.
+**CUDA read prompts faster. Vulkan generated replies faster.** With drafting on, Vulkan generated 17% more tokens per second. CUDA finished the full set 20% sooner because the prompts were long. We ran [Desktop 3.9](https://github.com/IstosEngine/Istos-engine/releases/tag/v0.1.0-preview.3.9) with the same IQ3_XXS weights and seven prompts on one 24 GB RTX 3090. Desktop 3.10 ships the same inference binaries.
 
 | Engine | Drafting | 4,096-token input (tok/s) | Decode (tok/s) | Full set (s) |
 | --- | --- | ---: | ---: | ---: |
@@ -45,9 +45,13 @@ The decode column pools all seven prompts, with 256 new tokens each. Full set ti
 
 ## Get started
 
-**[Download Istos Desktop 3.9 for Windows x64](https://github.com/IstosEngine/Istos-engine/releases/download/v0.1.0-preview.3.9/Istos-Desktop-0.1.0-preview.3.9-windows-x64.zip)** · [Release notes and checksum](https://github.com/IstosEngine/Istos-engine/releases/tag/v0.1.0-preview.3.9)
+**[Download Istos Desktop 3.10 for Windows x64](https://github.com/IstosEngine/Istos-engine/releases/download/v0.1.0-preview.3.10/Istos-Desktop-0.1.0-preview.3.10-windows-x64.zip)** · [Release notes and checksum](https://github.com/IstosEngine/Istos-engine/releases/tag/v0.1.0-preview.3.10)
+
+**Notes are on by default.** Desktop saves short excerpts of requests and visible replies as readable Markdown in **Chat Notes** beside the app. In Code it saves your request before editing. To turn this off for this chat and future chats, choose **Notes → Stop saving** before your first message. Keep this folder private.
 
 Extract the entire ZIP into a new folder, open **Istos.exe** and run **System tests → Run quick checks**. This unsigned Windows x64 preview needs an AVX2 CPU and [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/). Istos opens in its own window. Test sharing starts off. Istos can check GitHub for newer versions and offer **Restart to update**. You can turn that off.
+
+**Choose a model folder.** Downloads default to **Models** beside Istos. With the model unloaded, select **Change folder** to use another drive. Existing files stay where they are. For local Qwen4 files, open **Advanced** to browse for the GGUF, expert pack, lookup table and optional MTP folder.
 
 **Already have a GGUF?** Open **Model finder → Browse**, choose a trusted single-file model and click **Add**. This saves a local shortcut. You can also search Hugging Face from Model finder. Review the publisher and license before downloading. Fit and speed ranges are estimates. When several options work, **Automatic** favors the GPU. The CPU has to decode more than 5% faster on both passes to win. You can override this under **Kernel settings**.
 

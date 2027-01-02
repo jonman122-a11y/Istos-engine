@@ -1,5 +1,14 @@
 # What changed in Istos Engine
 
+## Windows Desktop Preview 3.10
+
+[Windows ZIP, checksum and release notes](https://github.com/IstosEngine/Istos-engine/releases/tag/v0.1.0-preview.3.10)
+
+- **Local Notes start on first send.** Open **Notes → Stop saving** before your first message to turn off saving for this chat and future chats. Other attached chats keep their own notes. Summaries and Code checkpoints are readable Markdown files in **Chat Notes**. Keep them private.
+- **Check available memory per adapter.** Desktop lists the GPUs Vulkan detects, including busy cards and integrated graphics. The header distinguishes an Automatic comparison from the selected engine. This release uses the same inference binaries as 3.9.
+- **Pick a drive for model downloads.** New files go into **Models** beside the application by default. With the model unloaded, use **Change folder** to choose a different drive. Existing files stay in place.
+- **Select local model files.** Open **Advanced** to browse for the model, expert pack, lookup table and optional MTP folder. A failed drafter replacement now keeps a recovery copy if Windows blocks restoration.
+
 ## Windows Desktop Preview 3.9
 
 [Windows ZIP, checksum and release notes](https://github.com/IstosEngine/Istos-engine/releases/tag/v0.1.0-preview.3.9)
