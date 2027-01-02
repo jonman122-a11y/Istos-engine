@@ -1,6 +1,37 @@
 # Benchmark record
 
-The project measured these builds on Windows 11 with a Ryzen 7 9800X3D and one 24 GB RTX 3090. The December 5 snapshot and subsequent development runs used different builds. Jump to the [Qwen4 decode experiments](#qwen4-decode-experiments), [code and prose test](#qwen4-code-and-prose) or [serving checks](#qwen4-serving-checks) for the recent IQ3_XXS results. The tables preserve aggregate results. Exact replay of the reasoning scores requires the original held-out prompts, grading keys and experimental Pack A weights.
+The project measured these builds on Windows 11 with a Ryzen 7 9800X3D and one 24 GB RTX 3090. The December 5 snapshot and subsequent development runs used different builds. Start with the [Qwen4 CUDA and Vulkan results](#qwen4-on-an-rtx-3090). See also the [Qwen4 decode experiments](#qwen4-decode-experiments), [code and prose test](#qwen4-code-and-prose) or [serving checks](#qwen4-serving-checks) for the recent IQ3_XXS results. The tables preserve aggregate results. Exact replay of the reasoning scores requires the original held-out prompts, grading keys and experimental Pack A weights.
+
+## Qwen4 on an RTX 3090
+
+These measurements come from development builds of Istos running Qwen4-35B-A3B. They describe single-stream engine speed after loading. Desktop startup, tool calls and time to a correct answer are separate measurements. The CUDA and Vulkan experiments used different workloads, context windows and drafters.
+
+### CUDA with native multi-token prediction
+
+On December 23, 2026, each run used eight 64-token prompts with greedy generation capped at 256 new tokens per prompt. The benchmark divided the total tokens after the first token of each reply by total decode time, then averaged the run rates. Ranges in parentheses show the slowest and fastest runs.
+
+| Weights | Runs per setting | Drafting off (tokens/s) | Drafting on (tokens/s) |
+| --- | ---: | ---: | ---: |
+| IQ3_XXS | 4 | 180.0 (174.3–186.4) | 312.8 (302.2–324.6) |
+| UD-Q4_K_M | 2 | 160.1 (159.3–160.9) | 260.3 (258.4–262.2) |
+
+The engine used an 8,192-token window and an int8 KV cache. IQ3_XXS used the 9,400 expert-cache setting. UD-Q4_K_M kept 7,000 of 10,240 experts on the card. Native MTP proposed up to three extra tokens per step (`--spec 4`, `QE_SPEC_CUM=0.5`). The control used `--spec 2` with MTP, suffix drafting and lookup chains disabled.
+
+IQ3_XXS produced matching token hashes with and without drafting. UD-Q4_K_M produced different hashes between the two settings. These are throughput tests. They did not grade the answers.
+
+For prompt processing, the engine first read 4,096 tokens, then read a shuffled version of those tokens to limit reuse. The second reads averaged **4,270 input tokens/s** (4,151–4,402) over the four IQ3_XXS runs with drafting enabled.
+
+### Vulkan with the trained Qwen4 drafter
+
+On December 28, 2026, the general Vulkan engine ran IQ3_XXS with an int8 KV cache, a 73,728-token window and a 1,024 MiB reserve. We ran the engine with and without a trained drafter that uses a 40,000-token vocabulary, then reversed the order. Each fresh load started with a short warm-up. The engine reset the conversation before every prompt.
+
+| Workload | Drafting off, runs 1 / 2 | Drafting on, runs 1 / 2 |
+| --- | ---: | ---: |
+| Three everyday questions | 189.5 / 195.7 tokens/s | 297.5 / 304.7 tokens/s |
+| Two coding prompts | 190.9 / 196.2 tokens/s | 379.5 / 387.5 tokens/s |
+| Read 20,000 input tokens | 4.9 / 4.9 s | 5.0 / 5.1 s |
+
+Each everyday and coding reply had a 100-token cap. The generation rates divide the total reported output tokens by the total generation time for each category. The coding result covers two short samples. Longer projects and different prompts can produce different draft acceptance rates and speeds.
 
 ## Flash-Next correctness and time to answer
 

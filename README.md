@@ -12,7 +12,7 @@
 <p align="center">
   <a href="#get-started">Get started</a> ·
   <a href="#supported-models">Models</a> ·
-  <a href="docs/BENCHMARKS.md#qwen4-decode-experiments">Benchmarks</a> ·
+  <a href="docs/BENCHMARKS.md#qwen4-on-an-rtx-3090">Benchmarks</a> ·
   <a href="docs/ENGINE_UPDATE.md">Updates</a>
 </p>
 
@@ -20,24 +20,26 @@
 
 ## Qwen4-35B-A3B · RTX 3090
 
-Istos generated **229.0 tokens/s** with IQ3_XXS weights and native multi-token prediction (MTP). The grouped router lifted throughput from 223.6 tokens/s. It was faster in **all eight paired runs**, with identical output tokens.
+**Qwen4 generated 312.8 tokens/s with drafting and 180.0 without it** in our CUDA IQ3_XXS test. With or without drafting, Qwen4 produced the same tokens for each of the eight prompts. A drafter proposes extra tokens and Qwen4 checks them before returning the answer.
 
-| Workload | Tokens/s | Test |
-| --- | ---: | --- |
-| [Decode](docs/BENCHMARKS.md#qwen4-decode-experiments) | **229.0** | Two greedy and two sampled requests per run, 256-token cap |
-| [Python](docs/BENCHMARKS.md#qwen4-code-and-prose) | **243.8** | One quicksort prompt, fixed seed, 800-token cap |
-| [Prose](docs/BENCHMARKS.md#december-24-serving-check) | **274** | Two runs of one essay request through the server, thinking off |
-| [Prefill](docs/BENCHMARKS.md#december-24-serving-check) | **4,929** | One 64,862-token prompt, correct recall of a planted fact |
+| Generation speed (tokens/s) | Drafting off | Drafting on |
+| --- | ---: | ---: |
+| CUDA · IQ3_XXS · short prompts | 180.0 | **312.8** |
+| CUDA · UD-Q4_K_M · short prompts | 160.1 | **260.3** |
+| Vulkan · IQ3_XXS · everyday questions | 189.5–195.7 | **297.5–304.7** |
+| Vulkan · IQ3_XXS · code | 190.9–196.2 | **379.5–387.5** |
 
-Measured in separate development runs on **one 24 GB RTX 3090**, a Ryzen 7 9800X3D and Windows 11. Prefill measures input speed. The other rows measure generation. The first two rows are from an older build than the last two. [Test settings and limitations](docs/BENCHMARKS.md#qwen4-decode-experiments)
+**Prompt processing** averaged **4,270 input tokens/s** on a separate 4,096-token CUDA IQ3_XXS test.
+
+We measured development builds on one 24 GB RTX 3090 and a Ryzen 7 9800X3D running Windows 11, one request at a time. CUDA shows averages and Vulkan shows the range of two runs. Compare drafting off and on within each row because the engines used different prompts and drafters. [Test settings and limits](docs/BENCHMARKS.md#qwen4-on-an-rtx-3090)
 
 ## Get started
 
-**[Download Istos Desktop 3.8 for Windows x64](https://github.com/jonman122-a11y/Istos-engine/releases/download/v0.1.0-preview.3.8/Istos-Desktop-0.1.0-preview.3.8-windows-x64.zip)** · [Release notes and checksum](https://github.com/jonman122-a11y/Istos-engine/releases/tag/v0.1.0-preview.3.8)
+**[Download Istos Desktop 3.9 for Windows x64](https://github.com/IstosEngine/Istos-engine/releases/download/v0.1.0-preview.3.9/Istos-Desktop-0.1.0-preview.3.9-windows-x64.zip)** · [Release notes and checksum](https://github.com/IstosEngine/Istos-engine/releases/tag/v0.1.0-preview.3.9)
 
-Extract the entire ZIP into a new folder, open **Istos.exe** and run **System tests → Run quick checks**. This unsigned Windows x64 preview needs an AVX2 CPU and [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/). Istos opens in its own window. Test sharing starts off. From 3.7 on, Istos looks for newer versions on GitHub and offers **Restart to update**. You can turn that off.
+Extract the entire ZIP into a new folder, open **Istos.exe** and run **System tests → Run quick checks**. This unsigned Windows x64 preview needs an AVX2 CPU and [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/). Istos opens in its own window. Test sharing starts off. Istos can check GitHub for newer versions and offer **Restart to update**. You can turn that off.
 
-**Already have a GGUF?** Open **Model finder → Browse**, choose a trusted single-file model and click **Add**. This saves a local shortcut. You can also search Hugging Face from Model finder. Review the publisher and license before downloading. Fit and speed ranges are estimates. Istos tries its own [general Vulkan engine](src/any/README.md) and the CPU on your PC and keeps the faster one that works.
+**Already have a GGUF?** Open **Model finder → Browse**, choose a trusted single-file model and click **Add**. This saves a local shortcut. You can also search Hugging Face from Model finder. Review the publisher and license before downloading. Fit and speed ranges are estimates. When several options work, **Automatic** favors the GPU. The CPU has to decode more than 5% faster on both passes to win. You can override this under **Kernel settings**.
 
 **Starting with Qwen4?** Choose **IQ3_XXS** and leave **Automatic** selected. The model card shows the proposed engine and memory settings before the 25.2 GiB download. Allow about 27.2 GiB of disk space for CPU setup or 56.4 GiB for GPU preparation. The first reply checks whether the model runs. Memory estimates are advisory.
 
@@ -47,25 +49,23 @@ Extract the entire ZIP into a new folder, open **Istos.exe** and run **System te
 
 **Working in a folder (optional).** With a built-in Qwen4 preset you can connect one folder. With Tools on, Qwen can then read, search and change its files. Turn off the writing switch if it should only read. Running commands is a separate switch that starts off. Commands are not confined to the folder. They run with your Windows account, so read each one before you approve it. Connect only folders you have a copy of.
 
+**Build a project in Code.** Load a built-in Qwen4 preset with at least 8,192 context tokens. Turn on **Tools**, connect a folder under **Project**, allow edits and select **Code → Build**. Describe the change and follow edits, test results and retries in **Activity**. Install the project’s dependencies and test tools first.
+
 **Memory.** Istos can remember facts from your chats in a file on this PC. It is on at first. Open **Memory** to read, delete or pause it.
 
-| IQ3_XXS hardware | Automatic plan |
-| --- | --- |
-| NVIDIA SM 8.6, 8.9 or 12.0 | CUDA 13 with a cache and context sized for available memory. Blackwell is experimental. |
-| [6 GiB GTX 1060](docs/BUILD.md#gtx-1060-with-6-gib) | Experimental CUDA 12 hybrid with a 4,096-token window. The CPU runs experts missing from the GPU cache. |
-| 3 GiB GTX 1060, unsupported or unrecognized GPU | [AVX2 CPU](src/cpu/README.md), 1,024-token window and greedy text generation |
+**Choosing an engine.** The model card shows which CUDA, [Vulkan](src/any/README.md) or [CPU](src/cpu/README.md) options your machine can use. On a [6 GiB GTX 1060](docs/BUILD.md#gtx-1060-with-6-gib), the experimental hybrid path can run experts on the CPU when they do not fit on the card.
 
-**UD-Q4_K_M** requires a supported modern GPU. Model weights and the MTP draft used in the speed benchmarks are separate from the ZIP. For a hardware plan without a model download, run `.\Istos.exe doctor --json | Out-String` in PowerShell.
+**UD-Q4_K_M** requires a supported modern GPU. The ZIP includes a 65 MB component of the optional IQ3_XXS drafter. Setup can download up to 1.6 GiB more for it. Choose **Skip drafter** to use the model alone. For a hardware plan without a model download, run `.\Istos.exe doctor --json | Out-String` in PowerShell.
 
 **Local API** is optional. Load a built-in Qwen4 preset, enable the API in Chat and copy the temporary key into a local client. The base URL is `http://127.0.0.1:8080/v1`. Use Bearer authentication for `GET /models` and text-only `POST /chat/completions` with JSON or streaming replies. Disabling the API or unloading the model revokes the key.
 
-[Developer guide](docs/BUILD.md) · [Qwen4 setup](docs/MODEL_AREAS.md#serve-a-prepared-qwen4-pack) · [MTP setup](tools/mtp/README.md) · [Report an issue](https://github.com/jonman122-a11y/Istos-engine/issues)
+[Developer guide](docs/BUILD.md) · [Qwen4 setup](docs/MODEL_AREAS.md#serve-a-prepared-qwen4-pack) · [MTP setup](tools/mtp/README.md) · [Report an issue](https://github.com/IstosEngine/Istos-engine/issues)
 
 ## Supported models
 
 Qwen4 selects eight of 256 experts per layer for each token. Istos keeps frequently used experts in VRAM, holds others in a configurable host RAM budget and loads the rest from SSD. The scheduler can run an expert as soon as its weights arrive while other transfers continue.
 
-With `--spec 3`, the MTP draft layer proposes up to two additional tokens. Qwen4 checks them together with the current token. Both builds in the router comparison accepted 62.82% of proposals.
+In the CUDA engine, native multi-token prediction (MTP) proposes up to two extra tokens with `--spec 3` or three with `--spec 4`. Qwen4 checks them together with the current token. The [earlier router comparison](docs/BENCHMARKS.md#qwen4-decode-experiments) used `--spec 3` and accepted 62.82% of proposals on both builds.
 
 | Model | What Istos supports |
 | --- | --- |

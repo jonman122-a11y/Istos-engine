@@ -11,7 +11,7 @@ Build the native Istos backend from source. For a first check without weights or
 Open an x64 Developer PowerShell for Visual Studio 2022 with C++ build tools, Git, CMake 3.26 or newer and Ninja. For the RTX 3090 build below, install CUDA Toolkit 13.0 with `nvcc` on `PATH`. Keep both repositories in the same parent directory. Run the commands below in one shell so that each build uses the same pinned llama.cpp checkout.
 
 ```powershell
-git clone https://github.com/jonman122-a11y/Istos-engine.git
+git clone https://github.com/IstosEngine/Istos-engine.git
 git clone https://github.com/ggml-org/llama.cpp.git
 git -C llama.cpp switch --detach 3cf03257f219afbe7334045ff7c6a06ac68c627d
 Set-Location Istos-engine

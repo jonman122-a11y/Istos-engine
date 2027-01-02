@@ -1,10 +1,17 @@
 # What changed in Istos Engine
 
-This update expands Qwen4 decoding and adds a standalone vision encoder, CPU model inspection tools and recovery tests. It includes source and synthetic fixtures. Bring your own compatible checkpoints, tokenizer, packs and profiles.
+## Windows Desktop Preview 3.9
+
+[Windows ZIP, checksum and release notes](https://github.com/IstosEngine/Istos-engine/releases/tag/v0.1.0-preview.3.9)
+
+- **Build a project in Code.** Connect a project folder and follow the model’s edits, checks and corrections in Activity. Command execution requires separate permission.
+- **Trace a failure to a change.** Istos can pair a failing example with a recent edit, offer candidate locations for an ambiguous edit and ask for a fresh check after changes. Activity distinguishes passed checks from unfinished work.
+- **Try a trained Qwen4 drafter.** The IQ3_XXS preset offers an optional helper that proposes tokens for Qwen4 to verify. Automatic times the available choices on your PC.
+- **Keep one previous version.** After a successful managed update, Istos retains the previous working version and retires older managed copies.
 
 ## Windows Desktop Preview 3.8
 
-[Download the Windows ZIP and checksum](https://github.com/jonman122-a11y/Istos-engine/releases/tag/v0.1.0-preview.3.8). Preview 3.7 offers it by itself. From older versions, extract the entire ZIP into a new folder and open **Istos.exe**. Models and settings stay where they are.
+[Download the Windows ZIP and checksum](https://github.com/IstosEngine/Istos-engine/releases/tag/v0.1.0-preview.3.8).
 
 - **Built-in Qwen4 without an NVIDIA card**, on the processor or on AMD or Intel graphics. Istos times what the PC has once and keeps the fastest. Not tried on a PC with 16 GB or on a separate AMD or Intel card.
 - **Two engines on NVIDIA cards.** With the drafter downloaded, Automatic keeps the one that finishes a reply sooner.
@@ -12,7 +19,7 @@ This update expands Qwen4 decoding and adds a standalone vision encoder, CPU mod
 
 ## Windows Desktop Preview 3.7
 
-[Download the Windows ZIP and checksum](https://github.com/jonman122-a11y/Istos-engine/releases/tag/v0.1.0-preview.3.7). Extract the entire ZIP into a new folder and open **Istos.exe**. Models and settings from 3.6 stay where they are. The engine programs are the same as in 3.6.
+[Download the Windows ZIP and checksum](https://github.com/IstosEngine/Istos-engine/releases/tag/v0.1.0-preview.3.7). Extract the entire ZIP into a new folder and open **Istos.exe**. Models and settings from 3.6 stay where they are. The engine programs are the same as in 3.6.
 
 - **Restart to update.** Istos looks for newer versions on GitHub twice a day, checks the download and offers a button. It can be turned off. Preview 3.6 and older cannot do this.
 - **Faster Qwen4 on small NVIDIA cards.** An RTX 3070 with 8 GB went from 65 to about 86 tokens/s with the new starting settings. Its chat window grows from 4,096 to 32,768 tokens.
@@ -22,7 +29,7 @@ This update expands Qwen4 decoding and adds a standalone vision encoder, CPU mod
 
 ## Windows Desktop Preview 3.6
 
-[Download the Windows ZIP and checksum](https://github.com/jonman122-a11y/Istos-engine/releases/tag/v0.1.0-preview.3.6). Extract the entire ZIP into a new folder and open **Istos.exe**. Models and settings from 3.5 stay where they are.
+[Download the Windows ZIP and checksum](https://github.com/IstosEngine/Istos-engine/releases/tag/v0.1.0-preview.3.6). Extract the entire ZIP into a new folder and open **Istos.exe**. Models and settings from 3.5 stay where they are.
 
 - **Faster Qwen4 on smaller NVIDIA cards.** With IQ3_XXS and Automatic, the experts in use move to the card while Qwen writes. An RTX 3090 filled until an 8 GB card's free memory was left wrote 102 tokens/s instead of 57. No 8 or 12 GB card was tested. It does not apply with MTP files added.
 - **System memory.** Below 6 GiB free, Istos gives memory back. This now also covers the general Vulkan engine's model file pages, and the new small-card setting.
@@ -34,7 +41,7 @@ This update expands Qwen4 decoding and adds a standalone vision encoder, CPU mod
 
 ## Windows Desktop Preview 3.5
 
-[Download the Windows ZIP and checksum](https://github.com/jonman122-a11y/Istos-engine/releases/tag/v0.1.0-preview.3.5). Extract the entire ZIP into a new folder and open **Istos.exe**. Models and settings from 3.4 stay where they are.
+[Download the Windows ZIP and checksum](https://github.com/IstosEngine/Istos-engine/releases/tag/v0.1.0-preview.3.5). Extract the entire ZIP into a new folder and open **Istos.exe**. Models and settings from 3.4 stay where they are.
 
 - **More models on any graphics card.** Model finder now runs GGUF files on Istos's [general Vulkan engine](../src/any/README.md), for NVIDIA, AMD and Intel graphics. It reads the tokenizer and chat template from the file and has an 8,192-token window. The CPU worker remains as a fallback.
 - **Kernel settings.** On the first load of such a model Istos asks ten short questions on each engine that works and keeps the faster one. You can override the choice.
@@ -52,16 +59,16 @@ This update expands Qwen4 decoding and adds a standalone vision encoder, CPU mod
 
 ## Windows Desktop Preview 3.4
 
-[Download the Windows ZIP and checksum](https://github.com/jonman122-a11y/Istos-engine/releases/tag/v0.1.0-preview.3.4). Extract the entire ZIP into a new folder and open **Istos.exe**. The [quick start](../README.md#get-started) covers in-app chat and optional tools.
+[Download the Windows ZIP and checksum](https://github.com/IstosEngine/Istos-engine/releases/tag/v0.1.0-preview.3.4). Extract the entire ZIP into a new folder and open **Istos.exe**. The [quick start](../README.md#get-started) covers in-app chat and optional tools.
 
 - **Model finder** saves shortcuts to trusted local GGUF files and searches the public Hugging Face catalog on request. It estimates memory needs and prompt and generation speeds. Support is checked at load time.
 - **Text chat** runs inside Istos. The [GGUF worker](../src/gguf/README.md) handles supported templates on CPU. Qwen3-8B Q6_K can also use [Direct Vulkan](../src/vulkan_direct/README.md). Both finder paths are text-only. Use a built-in Qwen4 preset for tools and the optional local API.
 - **CPU and memory** updates include aligned prompt reuse, a pressure-sensitive free-RAM target and cooling feedback on supporting workers. [The IQ3_XXS backend guide](../src/cpu/README.md) covers the optional Vulkan worker and its limits. The standard CUDA 13 executables are unchanged from 3.3. The Pascal executable was rebuilt.
-- **Privacy** controls keep file tools scoped to the current selection. Test sharing starts off. The ZIP contains no models. Read the [release notes](https://github.com/jonman122-a11y/Istos-engine/releases/tag/v0.1.0-preview.3.4) for verification details and hardware limits.
+- **Privacy** controls keep file tools scoped to the current selection. Test sharing starts off. The ZIP contains no models. Read the [release notes](https://github.com/IstosEngine/Istos-engine/releases/tag/v0.1.0-preview.3.4) for verification details and hardware limits.
 
 ## Windows Desktop Preview 3.3
 
-[Download the Windows ZIP and checksum](https://github.com/jonman122-a11y/Istos-engine/releases/tag/v0.1.0-preview.3.3). Extract everything into a new folder and launch **Istos.exe**. On the IQ3_XXS card, Automatic selects a modern CUDA, 6 GiB Pascal or AVX2 CPU engine. The card and `.\Istos.exe doctor --json | Out-String` in PowerShell use the same estimates. A hardware check cannot guarantee that a model fits.
+[Download the Windows ZIP and checksum](https://github.com/IstosEngine/Istos-engine/releases/tag/v0.1.0-preview.3.3). Extract everything into a new folder and launch **Istos.exe**. On the IQ3_XXS card, Automatic selects a modern CUDA, 6 GiB Pascal or AVX2 CPU engine. The card and `.\Istos.exe doctor --json | Out-String` in PowerShell use the same estimates. A hardware check cannot guarantee that a model fits.
 
 Desktop includes per-tool controls and an optional local text API that shares the loaded model. Enable it after loading and use the displayed model ID and temporary key. Disabling the API revokes the key. The API and test sharing each start off. See [Get started](../README.md#get-started) for limits and setup.
 
