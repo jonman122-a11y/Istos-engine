@@ -11,12 +11,22 @@
 
 <p align="center">
   <a href="#get-started">Get started</a> ·
+  <a href="#qwen4-gpu-support">GPU support</a> ·
   <a href="#supported-models">Models</a> ·
   <a href="docs/BENCHMARKS.md#qwen4-on-an-rtx-3090">Benchmarks</a> ·
   <a href="docs/ENGINE_UPDATE.md">Updates</a>
 </p>
 
-**Run Qwen4 without CUDA.** Istos includes a [Vulkan engine](src/any/README.md) for compatible NVIDIA, AMD and Intel GPUs. It needs Vulkan 1.1 or later, compute subgroup arithmetic, `VK_EXT_memory_budget` and enough memory for the chosen model. We tested Desktop 3.9 on an RTX 3090. Qwen4 also ran on an AMD integrated GPU in development. Discrete Radeon and Intel GPUs still need testing.
+## Qwen4 GPU support
+
+| Engine | Compatible GPUs | Tested hardware |
+| --- | --- | --- |
+| [**Vulkan**](src/any/README.md) | **NVIDIA, AMD and Intel** | RTX 3090 in Desktop 3.9 and AMD integrated graphics in development |
+| **CUDA** | **NVIDIA only** | RTX 3090 in the comparison below |
+
+**Qwen4 IQ3_XXS runs on Vulkan without CUDA.** Istos 3.9 uses one GPU per model and cannot pool VRAM across cards. Discrete Radeon and Intel GPUs still need testing.
+
+Vulkan requires version 1.1 or newer, compute subgroup arithmetic, `VK_EXT_memory_budget` and enough memory for the model.
 
 <a name="qwen4-decoding-with-speculative-verification"></a>
 
